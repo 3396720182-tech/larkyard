@@ -267,7 +267,8 @@ class ProjectsTest(unittest.TestCase):
         out = _merge(base, tid="T0002", outcome="failed", decisions=[("别的", "")],
                      bans=["别的禁区"], status="现状 B", overturn=[("D1", "x")])
         a, b = projects.parse(base), projects.parse(out)
-        self.assertEqual(b["version"], a["version"] + 1)
+        self.assertEqual(b["version"], a["version"])  # 非 ready 不动版本
+        self.assertEqual(b["last_merge"], "T0001")
         for name in ("现状", "禁区", "已定的决定", "现状历史"):
             self.assertEqual(b["sections"][name], a["sections"][name], name)
         self.assertEqual(b["sections"]["相关工单"], [
@@ -278,6 +279,37 @@ class ProjectsTest(unittest.TestCase):
         c = projects.parse(_merge(out, tid="T0002", outcome="dropped"))
         self.assertEqual(c["sections"]["相关工单"][1], "- T0002 测试：dropped（/tmp/w/结果.md）")
         self.assertEqual(len(c["sections"]["相关工单"]), 2)
+
+    def test_last_merge_roundtrip(self):
+        plain = _new()
+        self.assertNotIn("最近合并", plain)
+        self.assertIsNone(projects.parse(plain)["last_merge"])
+        self.assertEqual(projects.render(projects.parse(plain)), plain)
+        merged = _merge(plain, tid="T0007", status="现状")
+        self.assertIn("- 已用编号：D0 X0\n- 最近合并：T0007\n", merged)
+        self.assertEqual(projects.parse(merged)["last_merge"], "T0007")
+        self.assertEqual(projects.render(projects.parse(merged)), merged)
+        self.assertEqual(projects.parse(_merge(merged, tid="T0008", outcome="failed"))["last_merge"], "T0007")
+
+    def test_check_result_own_previous_merge_is_not_stale(self):
+        import tempfile
+        from pathlib import Path
+        from ticketd import core
+        a = _merge(_new(), tid="T0001", status="现状")
+        self.assertEqual(projects.parse(a)["version"], 2)
+        d = Path(tempfile.mkdtemp())
+        ar, rs = d / "a.md", d / "结果.md"
+        ar.write_text(a, encoding="utf-8")
+        rs.write_text("## 本单决定\n- 无\n\n## 禁区\n- 无\n\n## 项目现状\n基于档案版本：1\n新\n", encoding="utf-8")
+        projects.check_result(rs, ar, "T0001")
+        with self.assertRaises(core.TicketError):
+            projects.check_result(rs, ar, "T0002")
+        with self.assertRaises(core.TicketError):
+            projects.check_result(rs, ar)
+        # 没有最近合并行的老档案：严格相等
+        ar.write_text(a.replace("- 最近合并：T0001\n", ""), encoding="utf-8")
+        with self.assertRaises(core.TicketError):
+            projects.check_result(rs, ar, "T0001")
 
     def test_parse_rejects_non_archive(self):
         with self.assertRaises(ValueError):

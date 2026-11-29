@@ -48,7 +48,7 @@ RESULT_FORMAT = """## 本单决定
 <不超过 40 行，整段替换档案里的现状>"""
 
 _TITLE_RE = re.compile(r"^# 项目档案：(?P<name>.+)$")
-_HEAD_RE = re.compile(r"^- (?P<key>关键词|目录|版本|已用编号)：(?P<val>.*)$")
+_HEAD_RE = re.compile(r"^- (?P<key>关键词|目录|版本|已用编号|最近合并)：(?P<val>.*)$")
 _SECTION_RE = re.compile(r"^## (?P<title>.+)$")
 _ENTRY_RE = re.compile(r"^- (?P<id>[DX]\d+) (?P<body>.*)$")
 _SRC_RE = re.compile(r"（(?P<src>T\d{4,})\s(?P<date>\d{4}-\d{2}-\d{2})(?:；(?P<retired>.*))?）$")
@@ -86,7 +86,7 @@ def parse(text: str) -> dict:
     if not m:
         raise ValueError("不是项目档案：第一行应是「# 项目档案：<名>」")
     a: dict = {"name": m.group("name").strip(), "keywords": [], "dirs": [], "version": None,
-               "used": {"D": 0, "X": 0}, "sections": OrderedDict(), "head_extra": []}
+               "used": {"D": 0, "X": 0}, "sections": OrderedDict(), "head_extra": [], "last_merge": None}
     i = first + 1
     while i < len(lines) and not _SECTION_RE.match(lines[i]):
         line = lines[i]
@@ -96,6 +96,8 @@ def parse(text: str) -> dict:
                 a["version"] = int(h.group("val").strip())
             except ValueError:
                 raise ValueError("项目档案的版本号不是整数") from None
+        elif h and h.group("key") == "最近合并":
+            a["last_merge"] = h.group("val").strip() or None
         elif h and h.group("key") == "已用编号":
             for kind, n in re.findall(r"([DX])(\d+)", h.group("val")):
                 a["used"][kind] = int(n)
@@ -143,7 +145,10 @@ def render(a: dict) -> str:
             "- 目录：%s" % ("、".join(a["dirs"]) or "无"),
             "- 版本：%d" % a["version"]]
     used = a.get("used") or {}
-    head += ["- 已用编号：D%d X%d" % (used.get("D", 0), used.get("X", 0))] + list(a.get("head_extra") or [])
+    head += ["- 已用编号：D%d X%d" % (used.get("D", 0), used.get("X", 0))]
+    if a.get("last_merge"):
+        head.append("- 最近合并：%s" % a["last_merge"])  # 最近一次 ready 合并的工单：它自己的追问轮不算「被别的单改过」
+    head += list(a.get("head_extra") or [])
     blocks = ["\n".join(head)]
     for title, lines in _ordered_sections(a["sections"]).items():
         blocks.append("\n".join(["## " + title] + lines))
@@ -313,10 +318,11 @@ def merge(text: str, *, tid: str, title: str, outcome: str, result_path: str,
           sections: dict, today: str) -> str:
     """把一张单的结果并进档案。sections 的形状见 parse_result：decisions / overturn / bans / lift / status。"""
     a = parse(text)
-    a["version"] += 1
     _set_ticket_line(a, tid, "- %s %s：%s（%s）" % (tid, _one_line(title), outcome, _one_line(result_path)))
     if outcome != "ready":
-        return render(a)
+        return render(a)  # 失败 / 放弃只更新相关工单行，不动版本：否则会让项目里所有在跑的单白白过期
+    a["version"] += 1
+    a["last_merge"] = tid
     decisions = ["%s —— %s" % (_one_line(d), _one_line(w)) if _one_line(w) else _one_line(d)
                  for d, w in sections.get("decisions") or []]
     _append_entries(a, "D", decisions, tid, today)
@@ -353,6 +359,8 @@ def revert(text: str, tid: str) -> str:
         secs["现状"] = blocks.pop(0)[1] if blocks else []
     secs["现状历史"] = _join_blocks(pre, [b for _, b in blocks])
     _set_ticket_line(a, tid, None)
+    if a.get("last_merge") == tid:
+        a["last_merge"] = None
     return render(a)
 
 
@@ -417,7 +425,7 @@ def parse_result(text: str) -> dict:
     return r
 
 
-def check_result(result_path: Path, archive_path: Path) -> None:
+def check_result(result_path: Path, archive_path: Path, ticket_id: Optional[str] = None) -> None:
     """worker 报 ready 前的检查：三个小节齐全、基于最新档案版本、现状不超长、推翻 / 解除的编号存在。"""
     a = parse(Path(archive_path).read_text(encoding="utf-8"))
     try:
@@ -432,7 +440,7 @@ def check_result(result_path: Path, archive_path: Path) -> None:
     n, m = a["version"], r["base_version"]
     if m is None:
         raise TicketError("「项目现状」第一行要写「基于档案版本：<n>」（当前档案版本 %d）。" % n)
-    if m != n:
+    if m != n and not (ticket_id and a.get("last_merge") == ticket_id):  # 版本是被自己上一次 ready 抬高的：不算过期
         raise TicketError("项目档案在你开工后已更新到版本 %d（你基于版本 %d）：重新读 %s，按新现状重写「项目现状」，"
                           "第一行改成「基于档案版本：%d」，然后再报 ready。" % (n, m, archive_path, n))
     if r["_status_lines"] > STATUS_MAX_LINES:

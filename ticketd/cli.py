@@ -656,7 +656,7 @@ def _check_project_result(workdir: str, archive: str) -> None:
     except (OSError, ValueError):
         print("提示：读不了项目档案 %s，跳过检查" % archive, file=sys.stderr)
         return
-    projects.check_result(Path(workdir) / "结果.md", Path(archive))
+    projects.check_result(Path(workdir) / "结果.md", Path(archive), os.environ.get("TICKETD_TICKET"))
 
 
 def main(argv=None) -> int:

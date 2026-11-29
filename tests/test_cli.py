@@ -231,6 +231,25 @@ class ReportProjectCheckTest(TicketdTestCase):
         return subprocess.run([TICKET, "report"] + list(args),
                               cwd=workdir, env=env, capture_output=True, text=True)
 
+    def test_ready_with_stale_base_accepted_for_last_merger(self):
+        from ticketd import projects
+        wd = self.tmp / "work" / "T0001-x"
+        wd.mkdir(parents=True)
+        archive = self.tmp / "控制台.md"
+        archive.write_text(projects.merge(
+            projects.new_archive("控制台", ["控制台"], []), tid="T0001", title="t", outcome="ready",
+            result_path="/x/结果.md", today="2026-11-29",
+            sections={"decisions": [], "overturn": [], "bans": [], "lift": [], "status": "现状"}), encoding="utf-8")
+        (wd / "结果.md").write_text(
+            "## 本单决定\n- 无\n## 禁区\n- 无\n## 项目现状\n基于档案版本：1\n新\n", encoding="utf-8")
+        ready = ("--status", "ready", "--summary", "好了")
+        p = self.run_report(str(wd), str(archive), *ready)  # TICKETD_TICKET=T0001 就是最近合并的单
+        self.assertEqual(p.returncode, 0, p.stderr)
+        env = dict(os.environ, TICKETD_SPOOL=str(wd / ".reports"), TICKETD_TICKET="T0002",
+                   TICKETD_PROJECT_ARCHIVE=str(archive))
+        p = subprocess.run([TICKET, "report"] + list(ready), cwd=str(wd), env=env, capture_output=True, text=True)
+        self.assertEqual(p.returncode, 2)
+
     def test_worker_side_ready_rejected_without_sections(self):
         from ticketd import projects
         wd = self.tmp / "work" / "T0001-x"
