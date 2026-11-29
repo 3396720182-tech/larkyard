@@ -653,8 +653,19 @@ def _env_file(path: Path) -> dict:
     for line in text.splitlines():
         if "=" in line and not line.lstrip().startswith("#"):
             k, v = line.split("=", 1)
-            out[k.strip()] = v.strip()
+            out[k.strip()] = _env_value(v)
     return out
+
+
+def _env_value(v: str) -> str:
+    """shell 风格的值：引号里原样；不在引号里时，前面有空白的 # 起是行尾注释（abc#def 里的 # 不是）。"""
+    v = v.strip()
+    if v[:1] in ("'", '"'):
+        end = v.find(v[0], 1)
+        if end > 0:
+            return v[1:end]
+    m = re.search(r"\s#", v)
+    return (v[:m.start()] if m else v).strip()
 
 
 def _sha256_file(path: Path) -> str:

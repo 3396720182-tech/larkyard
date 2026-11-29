@@ -482,3 +482,24 @@ class TrimFeedTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class EnvFileTest(unittest.TestCase):
+    """deploy.local.env 是 shell 风格：行尾 `  # 说明` 是注释，不能算进值里（0.3.14 发版时域名带上注释，healthz 连不上）。"""
+
+    def test_trailing_comment_and_quotes_are_stripped(self):
+        tmp = Path(tempfile.mkdtemp(prefix="ticketd-envfile-")).resolve()
+        self.addCleanup(shutil.rmtree, str(tmp), True)
+        f = tmp / "deploy.local.env"
+        f.write_text("# 整行注释\n"
+                     "ECS_PUBLIC_IP=203.0.113.7\n"
+                     "CONSOLE_DOMAIN=console.example.com   # 整个域名，不带 https://\n"
+                     "QUOTED=\"a b # 不是注释\"  # 是注释\n"
+                     "SINGLE='x'\n"
+                     "HASH_IN_VALUE=abc#def\n", encoding="utf-8")
+        env = release._env_file(f)
+        self.assertEqual(env["ECS_PUBLIC_IP"], "203.0.113.7")
+        self.assertEqual(env["CONSOLE_DOMAIN"], "console.example.com")
+        self.assertEqual(env["QUOTED"], "a b # 不是注释")
+        self.assertEqual(env["SINGLE"], "x")
+        self.assertEqual(env["HASH_IN_VALUE"], "abc#def")  # shell 里 # 前面没有空白就不是注释
