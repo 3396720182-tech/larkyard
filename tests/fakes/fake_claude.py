@@ -96,6 +96,28 @@ elif mode == "reassign_b":
     else:
         subprocess.run(["ticket", "project", "set", "B"], check=True)
         report("--status", "progress", "--summary", "已申请改到 B")
+elif mode == "reassign_same":
+    # 申请改到本来就在的项目 A：报 progress 结束本轮；下一轮拿到「不用改归属」的通知后报 ready
+    if "不用改归属" in card:
+        v = re.search(r"^- 版本：(\d+)$", Path(os.environ["TICKETD_PROJECT_ARCHIVE"]).read_text(encoding="utf-8"), re.M)
+        Path("结果.md").write_text("## 本单决定\n- 无\n\n## 禁区\n- 无\n\n## 项目现状\n基于档案版本：%s\n按 A 做完\n"
+                                 % v.group(1), encoding="utf-8")
+        report("--status", "ready", "--summary", "按 A 接着做完了")
+    else:
+        subprocess.run(["ticket", "project", "set", "A"], check=True)
+        report("--status", "progress", "--summary", "已申请改到 A")
+elif mode == "reassign_b_crash":
+    # 改了归属、报了 progress，随后模型接口出错退出：要按临时故障重试，不能当成正常的交接轮
+    if "改到项目「B」" in card:
+        v = re.search(r"^- 版本：(\d+)$", Path(os.environ["TICKETD_PROJECT_ARCHIVE"]).read_text(encoding="utf-8"), re.M)
+        Path("结果.md").write_text("## 本单决定\n- 无\n\n## 禁区\n- 无\n\n## 项目现状\n基于档案版本：%s\n按 B 做完\n"
+                                 % v.group(1), encoding="utf-8")
+        report("--status", "ready", "--summary", "重试后按 B 做完了")
+    else:
+        subprocess.run(["ticket", "project", "set", "B"], check=True)
+        report("--status", "progress", "--summary", "已申请改到 B")
+        sys.stderr.write("API Error: 529 overloaded\n")
+        sys.exit(1)
 elif mode == "progress":
     report("--status", "progress", "--summary", "写核心代码")
     emit({"type": "assistant", "message": {"content": [
