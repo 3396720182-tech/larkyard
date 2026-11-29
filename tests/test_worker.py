@@ -26,6 +26,26 @@ class WorkerTest(TicketdTestCase):
         self.assertEqual(card.count("把 A 改成 B"), 1)
         self.assertIn("ticket report", card)
 
+    def test_card_lists_paradigm_paths(self):
+        from ticketd import paradigms
+        tid = self.new_ticket(request="写个小网站", cat="code")
+        t = self.core.get(self.con, tid)
+        inputs = self.con.execute("SELECT * FROM inputs WHERE ticket_id=?", (tid,)).fetchall()
+        card = self.w.compose_card(t, [], inputs, include_assignment=True)
+        self.assertIn("## 本单建议先读的工作范式", card)
+        self.assertIn(str(paradigms.path_of("fullstack-split")), card)
+        self.assertTrue(str(paradigms.path_of("fullstack-split")).endswith("fullstack-split.md"))
+        card = self.w.compose_card(t, [], inputs, include_assignment=False)
+        self.assertNotIn("本单建议先读的工作范式", card)
+
+    def test_card_without_paradigms_has_no_extra_blank_lines(self):
+        tid = self.new_ticket(request="做海报", cat="media")
+        t = self.core.get(self.con, tid)
+        card = self.w.compose_card(t, [], [], include_assignment=True)
+        self.assertNotIn("工作范式", card)
+        self.assertNotIn("\n\n\n", card)
+        self.assertIn("## 派单备注（只是背景，不是需求）\n无\n\n", card)
+
     def test_card_followup_only(self):
         tid = self.new_ticket()
         self.core.send_followup(self.con, tid, "om_2", "再加一行")

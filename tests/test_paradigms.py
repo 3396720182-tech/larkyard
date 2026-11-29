@@ -46,6 +46,27 @@ class ParadigmsTest(TicketdTestCase):
         for name in ("claude", "codex"):
             self.assertTrue(executors.prompt_text(name).endswith(paradigms.index_text()), name)
 
+    def test_pick_code_frontend_app(self):
+        self.assertEqual(paradigms.pick("code", "做个记账小工具", "要有网页界面"),
+                         ["change-grading", "tdd", "review", "honest-delivery", "frontend-components", "fullstack-split"])
+
+    def test_pick_non_code_is_empty(self):
+        self.assertEqual(paradigms.pick("media", "海报", "做个网页风格的海报"), [])
+        self.assertEqual(paradigms.pick(None, "x", "修 bug"), [])
+
+    def test_pick_bug(self):
+        self.assertIn("root-cause", paradigms.pick("code", "修 bug", "登录报错"))
+
+    def test_pick_normalizes_width_and_case(self):
+        self.assertIn("frontend-components", paradigms.pick("code", "x", "用 ＲＥＡＣＴ 写"))
+        self.assertIn("privacy", paradigms.pick("code", "x", "推到 GitHub"))
+
+    def test_card_section(self):
+        self.assertEqual(paradigms.card_section([]), "")
+        text = paradigms.card_section(["tdd"])
+        self.assertTrue(text.startswith("## 本单建议先读的工作范式"))
+        self.assertIn("- tdd：%s" % paradigms.path_of("tdd"), text)
+
 
 if __name__ == "__main__":
     unittest.main()

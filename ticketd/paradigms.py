@@ -4,6 +4,7 @@
 """
 from __future__ import annotations
 
+import unicodedata
 from pathlib import Path
 from typing import Dict, List, NamedTuple, Optional
 
@@ -63,3 +64,38 @@ def path_of(name: str) -> Optional[Path]:
         if p.name == name:
             return p.path
     return None
+
+
+SECTION_TITLE = "## 本单建议先读的工作范式"
+
+_CODE_ALWAYS = ["change-grading", "tdd", "review", "honest-delivery"]
+# 只在 cat == "code" 时生效；文本是标题加原话，NFKC + 小写后做子串匹配
+_RULES = [
+    ("root-cause", ("bug", "报错", "修复", "崩溃", "不工作", "修一下")),
+    ("frontend-components", ("前端", "页面", "网页", "组件", "界面", "ui", "react", "vue", "html", "css")),
+    ("fullstack-split", ("小软件", "小工具", "网站", "应用", "app", "系统", "平台", "后台", "小程序")),
+    ("privacy", ("github", "开源", "公开", "推送", "push", "pr")),
+    ("spec-first", ("设计文档", "spec", "规格", "改行为")),
+]
+
+
+def pick(cat: Optional[str], title: str, request: str) -> List[str]:
+    if cat != "code":
+        return []
+    text = unicodedata.normalize("NFKC", "%s\n%s" % (title or "", request or "")).lower()
+    names = list(_CODE_ALWAYS)
+    for name, words in _RULES:
+        if any(w in text for w in words):
+            names.append(name)
+    return names
+
+
+def card_section(names: List[str]) -> str:
+    lines = []
+    for n in names:
+        path = path_of(n)
+        if path:
+            lines.append("- %s：%s" % (n, path))
+    if not lines:
+        return ""
+    return "\n".join([SECTION_TITLE] + lines)

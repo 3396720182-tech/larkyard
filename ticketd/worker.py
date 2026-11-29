@@ -6,7 +6,7 @@ import re
 from pathlib import Path
 from typing import List, Optional
 
-from . import config, gateway, safefs, templates
+from . import config, gateway, paradigms, safefs, templates
 
 ASSIGNMENT = """# 工单 {id}：{title}
 
@@ -18,7 +18,7 @@ ASSIGNMENT = """# 工单 {id}：{title}
 {request}
 
 ## 派单备注（只是背景，不是需求）
-{note}"""
+{note}{paradigms}"""
 
 FOLLOWUP = """## 用户追问（消息 {mid}）
 {text}
@@ -123,11 +123,14 @@ def last_step(d: dict) -> Optional[str]:
 def compose_card(ticket, grant_paths: List[str], inputs, include_assignment: bool) -> str:
     parts = []
     if include_assignment:
+        cat = ticket["cat"] if "cat" in ticket.keys() else None
+        section = paradigms.card_section(paradigms.pick(cat, ticket["title"], ticket["request_text"]))
         parts.append(ASSIGNMENT.format(
             id=ticket["id"], title=ticket["title"], workdir=ticket["workdir"],
             scope="、".join([ticket["workdir"]] + list(grant_paths)) if grant_paths
             else templates.scope_text([]) + "（%s）" % ticket["workdir"],
-            request=ticket["request_text"], note=ticket["router_note"] or "无", sandbox=_sandbox_line(ticket)))
+            request=ticket["request_text"], note=ticket["router_note"] or "无", sandbox=_sandbox_line(ticket),
+            paradigms="\n\n" + section if section else ""))
     for i in inputs:
         if i["kind"] == "assignment":
             continue
