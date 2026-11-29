@@ -108,6 +108,11 @@ def grant_net(con: sqlite3.Connection, ticket_id: str, local: bool = False, sock
     return what
 
 
+# 改归属带来的输入：新项目的摘要 / 移出项目的通知、改归属失败的说明。
+# 它们只在 worker 本轮是「报了 progress 等下一轮」时才单独触发一轮（scheduler._launch），已做完的单留给下一次追问
+PROJECT_INPUT_KINDS = ("project_brief", "project_set_failed")
+
+
 def add_input(con: sqlite3.Connection, ticket_id: str, kind: str, text: str,
               source_message_id: Optional[str] = None) -> None:
     con.execute("INSERT INTO inputs(ticket_id, kind, text, source_message_id, created_at) VALUES(?,?,?,?,?)",
@@ -117,7 +122,8 @@ def add_input(con: sqlite3.Connection, ticket_id: str, kind: str, text: str,
 def create_ticket(con: sqlite3.Connection, *, chat_id: str, message_id: str, title: str, slug: str,
                   request_text: str, ack_text: str, note: Optional[str] = None,
                   grant_paths: Iterable[str] = (), sender: Optional[str] = None,
-                  executor: Optional[str] = None, cat: Optional[str] = None) -> str:
+                  executor: Optional[str] = None, cat: Optional[str] = None,
+                  project: Optional[str] = None) -> str:
     if sender is not None:
         if not config.owner():
             raise TicketError("没有配置主用户：在 %s 里写 TICKETD_OWNER=<你的 open_id>" % config.config_file())
@@ -144,10 +150,10 @@ def create_ticket(con: sqlite3.Connection, *, chat_id: str, message_id: str, tit
         t = db.now()
         con.execute(
             "INSERT INTO tickets(id, slug, title, chat_id, origin_message_id, request_text, router_note,"
-            " ack_text, workdir, session_id, state, card_wanted, created_at, updated_at, executor, cat)"
-            " VALUES(?,?,?,?,?,?,?,?,?,?,?,1,?,?,?,?)",
+            " ack_text, workdir, session_id, state, card_wanted, created_at, updated_at, executor, cat, project)"
+            " VALUES(?,?,?,?,?,?,?,?,?,?,?,1,?,?,?,?,?)",
             (tid, slug, title, chat_id, message_id, request_text, note, ack_text, workdir,
-             str(uuid.uuid4()), "queued", t, t, executor, cat))
+             str(uuid.uuid4()), "queued", t, t, executor, cat, project or None))
         for p in paths:
             con.execute("INSERT INTO grants VALUES(?,?,?)", (tid, p, t))
         con.execute("INSERT INTO bindings VALUES(?,?)", (message_id, tid))
@@ -253,6 +259,21 @@ def write_spool(spool_dir: str, status: str, summary: str, artifacts: Iterable[s
     return final
 
 
+def write_spool_project(spool_dir: str, name: str) -> Path:
+    """worker 沙箱里申请改归属：只写一个 kind=project_set 的待收件文件，由 ticketd 收件时执行。"""
+    if name != "none":
+        from . import projects
+        projects._check_name(name)
+    d = Path(spool_dir)
+    d.mkdir(parents=True, exist_ok=True)
+    fname = "%020d-%d.json" % (time.time_ns(), os.getpid())
+    tmp = d / (".tmp-" + fname)
+    tmp.write_text(json.dumps({"kind": "project_set", "project": name}, ensure_ascii=False), encoding="utf-8")
+    final = d / fname
+    os.replace(str(tmp), str(final))
+    return final
+
+
 SPOOL_MAX_BYTES = 64 * 1024
 SPOOL_MAX_FILES = 10
 _STR_MAX = 2000
@@ -261,6 +282,13 @@ _STR_MAX = 2000
 def _check_spool_schema(d) -> None:
     if not isinstance(d, dict):
         raise TypeError("not a dict")
+    if d.get("kind") == "project_set":
+        from . import projects
+        name = d.get("project")
+        if (not isinstance(name, str) or len(name) > 40
+                or not (name == "none" or projects.NAME_RE.fullmatch(name))):
+            raise TypeError("bad project")
+        return
     status, summary, ask, arts = d.get("status"), d.get("summary"), d.get("ask"), d.get("artifacts")
     if not isinstance(status, str) or not isinstance(summary, str) or len(summary) > _STR_MAX:
         raise TypeError("bad status/summary")
@@ -318,6 +346,27 @@ def ingest_spool(con: sqlite3.Connection, ticket_id: str, spool_dir: str, limit:
             try:
                 data = _read_spool_file(dfd, claimed)
                 _check_spool_schema(data)
+                if data.get("kind") == "project_set":
+                    from . import metrics, projects
+                    try:
+                        projects.reassign(con, ticket_id, None if data["project"] == "none" else data["project"])
+                    except (TicketError, OSError, sqlite3.Error) as e:
+                        metrics.record(con, ticket_id, "project_set_failed", str(e))
+                        try:  # 下一轮告诉 worker 没改成，不然它以为已经换了项目
+                            with db.tx(con):
+                                add_input(con, ticket_id, "project_set_failed",
+                                          "改归属到「%s」没改成：%s。本单还按原来的归属处理；项目不存在时请用户先建项目或确认项目名。"
+                                          % (data["project"], e))
+                        except sqlite3.Error:
+                            pass
+                        mark_bad(name, claimed)
+                        continue
+                    try:
+                        os.unlink(claimed, dir_fd=dfd)
+                    except OSError:
+                        pass
+                    n += 1
+                    continue
                 add_report(con, ticket_id, data["status"], data["summary"],
                            data.get("artifacts") or [], data.get("ask"), run=data.get("run"))
             except (OSError, ValueError, KeyError, TypeError, TicketError):
@@ -350,6 +399,13 @@ def add_report(con: sqlite3.Connection, ticket_id: str, status: str, summary: st
     arts = list(artifacts)
     if run is not None and not ask:
         ask = RUN_DEFAULT_ASK
+    _add_report(con, ticket_id, status, summary, arts, ask, run)
+    if status in ("ready", "failed", "dropped"):
+        from . import projects  # 事务已结束；projects 在模块顶部导入 core，这里只能延迟导入
+        projects.on_final_report(con, ticket_id, status)
+
+
+def _add_report(con, ticket_id, status, summary, arts, ask, run) -> None:
     with db.tx(con):
         t = get(con, ticket_id)
         now = db.now()

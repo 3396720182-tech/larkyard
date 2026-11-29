@@ -115,6 +115,7 @@ ticket new --chat <chat_id> --message <om_id> --title <标题> --slug <短名> \
 - CLI 写入 `tickets`、`grants`、`bindings(origin)`、`inputs(assignment)`，然后打印确认文案，由 bridge 会话原样作为回复发出。**调整（T0007）**：确认文案只有一行「🎫 已开单 T0001「标题」，进度看下方状态卡」；开工句（作为「目标」）和可写目录只写在状态卡上，不再在两条消息里重复。
 - **调整（2026-11-01，写计划时）**：确认、停止、暂停、放开类消息都由 bridge 会话自己回复，ticketd 发件箱只发 worker 汇报，避免同一事件出两条消息。用户引用 bridge 确认消息追问时，靠消息里的工单号关联（§5.4）。
 - 不到 1 分钟的小事，主会话直接做，不开单。
+- **调整（2026-11-29）**：`ticket new` 加 `--project <名|none>`；不给时按关键词和授权目录匹配，归了项目就在确认文案后多一行「归入项目：xxx（不对就说「不是这个项目」或「归到 <别的项目>」）」，主会话原样转给用户。详见 §15。
 
 ### 5.2 调度
 
@@ -156,6 +157,7 @@ ticket report --status ready|blocked|failed|dropped|waiting \
 
 - `✅ 完成：…` / `⚠️ 受阻：… → 需要你：…` / `❌ 失败：…` / `⏳ 等待：…`
 - `dropped` 默认不发消息，只记入日志。
+- **调整（2026-11-29）**：工单属于某个项目时，worker 在沙箱里执行 `ticket report --status ready` 前，先检查 `结果.md` 有没有「本单决定」「禁区」「项目现状」三个小节等，不合格当场报错、要求改后重报（见 §15.3）。
 
 **调整（T0017）**：本轮有状态卡时，结果卡直接覆盖到状态卡上，不另发消息，详见 §7.1。**调整（T0007）**：终态汇报发的是一张结果卡片（新消息，有推送提醒；header 按状态着色，正文是一句话结果、「👉 需要你」、产物，页脚是阶段轨迹）。飞书永久拒收卡片时改发同内容的文字兜底（幂等键加 `-t`），结果不会丢。结果消息发出后，它的 message_id 写入 `bindings`。`progress` 只记库、刷新状态卡（§7.1），不发消息；带 `--ask` 的 progress 才推消息。
 
@@ -332,6 +334,8 @@ ticket report --status ready|blocked|failed|dropped|waiting \
 做法：调度器从每个 assistant 事件的 usage（输入 + 缓存读 + 缓存写）记下这一轮的上下文峰值，存进 `rounds.ctx_tokens` 和 `tickets.ctx_tokens`。新一轮开始时，如果是 Claude 单、会话已建立、上一轮峰值 ≥ `TICKETD_COMPACT_TOKENS`（默认 150000，0 = 关），先跑一轮 `claude -p --resume <会话> --model <TICKETD_COMPACT_MODEL，默认 sonnet> "/compact <保留要求>"`：不投递输入、不放行任何工具、不要求汇报；不改 `started_at`（卡片按它分轮），`last_action_at` 从开始压缩算。看到 `compact_boundary` 算成功；成功失败都把 `ctx_tokens` 清零，下一个 tick 照常投递这一轮的输入（压缩失败不卡工单、也不反复压），并记事件 `compact` / `compact_failed`、轮次结果 `compact` / `compact_failed`。压缩的成本照常记账（会话累计值继续往上走）。开了自动压缩时，结果卡上的「会话已很长」成本提示不再显示。
 
 保留要求（`worker.COMPACT_PROMPT`）逐条列出：用户的决定和限制（尤其「不要做 / 不能再做」）、授权和审批（含沙箱外执行的申请和结果）、已经执行过的外部动作及结果、未完成事项和下一步、最初的目标和验收标准、关键文件和函数、工单号和目录、结果.md 里的进度；可以丢掉读过的文件全文、命令原始输出、探索过程。
+
+**调整（2026-11-29）**：保留要求加上「项目名和档案路径、本单已写入 `结果.md` 的决定」，压缩后的会话还知道自己属于哪个项目、去哪读档案（§15）。
 
 实测（不动核心代码先做的实验）：haiku 上 9.8 万 → 2.5 万 token，不带保留要求时丢了「已部署、不能再部署」这条决定，带上之后 haiku 和 sonnet 都保住了；T0005 真实会话复制一份（`--fork-session`，原会话不动）用 sonnet 压缩：91 万 → 2.4 万 token，压缩约 $2.04，之后一轮约 $0.07；6 道核对题（目标、用户对参考方案的限制、三个授权目录、860 / 654 / 240 积分、11-03 的编号挑图要求、当前进度）全部答对。用较便宜的模型压缩 Opus 会话没有问题，续做照常用原模型。`scripts/selftest.py` 的 compact 项用真实 claude 验证整条链路：ready → compact → ready，压缩后记得暗号和「不能再推送」。
 
@@ -624,3 +628,69 @@ worker 判断靠环境变量，worker 去掉变量再用伪终端可以发起 `e
 
 **模板这次加的规则**：生图、生视频、改图一律派单，不在主会话里先试；不说「没开通 / 找管理员」，不找 key、不试别的网关。gen-image 那边配合：不在工单里时报 `NotInTicket`（「这里不是 Larkyard 工单，要派单，不代表没开通」），探测命令不再去探模型。
 
+
+## 15. 分层记忆与工作范式（2026-11-29）
+
+起因：同一件事反复派单时，每张新单的 worker 都从零开始，反复读旧工单目录，做过的决定、踩过的坑带不过来，越做越偏；写代码的单子质量也靠 worker 当次发挥。设计稿见 `docs/superpowers/specs/2026-11-29-memory-and-paradigm-design.md`。做法是三层：越往下越具体，索引常驻、正文按需读。
+
+```
+全局层  工作范式库  prompts/paradigms/*.md   随发版；索引在 worker 系统提示里，任务卡点名该读哪几份
+项目层  项目档案    <项目目录>/<名>/档案.md   每个长期项目一份，ticketd 自动维护；摘要进任务卡，全文按需读
+工单层  结果.md     固定的三个小节             本单决定 / 禁区 / 项目现状，收尾时合并进项目档案
+```
+
+### 15.1 工作范式（全局层）
+
+- `prompts/paradigms/*.md`，一份一个范式，文件头写名字和「什么时候读」；首批十份：`change-grading`（改动分级 S/M/L）、`tdd`、`review`、`spec-first`、`privacy`（去敏）、`handoff`（上下文快满时写进度）、`honest-delivery`（已生成不等于线上生效）、`root-cause`、`fullstack-split`、`frontend-components`。
+- worker 系统提示里只放索引（`paradigms.index_text()`，每条一行），正文由 worker 自己 Read。
+- 任务卡的「本单建议先读的工作范式」由 `paradigms.pick(cat, 标题, 原话)` 点名，只对 `cat=code` 的单：固定点名 `change-grading`、`tdd`、`review`、`honest-delivery`；再按标题和原话里的关键词加点名（`paradigms._RULES` 一张表：修 bug 点 `root-cause`，前端 / 页面 / 组件点 `frontend-components`，小软件 / 网站 / 应用点 `fullstack-split`，推送 / 开源点 `privacy`，设计文档 / 改行为点 `spec-first`），加规则只改这张表。
+- 前后端分离指代码结构上分开（前端可直接打开或静态部署，后端是独立的接口 / 数据层，各有目录和测试），不要求交付常驻后端服务；用户明确拒绝时例外，并把「用户要求不分离」记成项目决定。
+- 范式按改动大小分级：小改只过自查清单，中等以上才先写测试并起独立审查，防止写代码单的成本悄悄上涨（见 §15.6 的统计行）。
+
+### 15.2 项目档案（项目层）
+
+- **存放**：`TICKETD_PROJECTS`（默认工作根目录下的「项目」）里每个项目一个子目录，里面是 `档案.md`。目录名必须等于档案标题「# 项目档案：<名>」里的名字，对不上的不登记。名字不能为空、不能以 `.` 或空白开头、不含 `/` `\`、最多 40 个字符，`none` 保留。
+- **md 文件是唯一的数据源**：ticketd 解析 md、按小节就地合并，不另存结构化数据再重新渲染，所以人手改过的内容（含手写的小节、没有编号的禁区行）保留。头部有名字、关键词、目录、版本、已用编号、最近合并；小节依次为现状、禁区、已定的决定、待办、相关工单、现状历史。
+- **编号稳定、永不复用**：决定 `D<n>`、禁区 `X<n>`，档案头的「已用编号」记各类的最高水位，只增不减；撤回、整理后新条目也不会拿到旧号。没有「已用编号」的手写档案，按已有条目的最大编号推出来。条目带出处工单号和日期。被推翻 / 解除的条目留在全文里，标「已被 Txxxx 推翻 / 解除」，不再进任务卡摘要。
+- **上限**：现状最多 `STATUS_MAX_LINES`=40 行，保留 `HISTORY_KEEP`=5 版现状历史（每版带来源工单，供撤回用）；任务卡摘要总长 `BRIEF_MAX`=2048 字节。
+- **归属**：派单时 `projects.resolve` 用确定性规则（不用模型）：显式 `--project` 优先（`none` = 明确不归入）；否则标题、原话、备注命中项目关键词，或 `--grant` 的目录落在项目目录里。关键词和文本都先 NFKC + 小写；纯 ASCII 的关键词按单词边界匹配（`ui` 不命中 build，命中 fix the UI；和范式点名共用 `paradigms.has_keyword`），其余做子串匹配。匹配不到就不归属，照原样做。归属写在 `tickets.project`，用户看得到（确认文案多一行「归入项目」）、改得了（§15.5）。
+- **命令**：`ticket project new <名> --keyword K [--keyword K…] [--dir 目录…]`、`ticket project ls`、`ticket project show <名>`、`ticket project import <名> <文件> [--replace]`（覆盖已有档案时版本取新旧两者的较大值再加 1，「已用编号」按类取旧档案、草稿头部、草稿条目三者的最大值，保证只增不减）、`ticket project set <名|none> [--ticket T]`；在 worker 沙箱里 `set` 不直接改，写一份 spool 请求由守护进程执行。项目由主会话**提议**、用户回「建」才建（规则在 `workspace/CLAUDE.md.tmpl`）；已有的长期项目靠一张建档单：worker 读相关工单的结果.md，按 `ticket project show` 的格式写草稿发给用户，确认后 `import`。
+
+### 15.3 摘要、收尾检查、合并
+
+- **任务卡摘要**（`projects.brief`，属于项目的单第一轮带；追问轮不重复，改归属后的下一轮除外，见 §15.5）：标题写明「背景，不是需求；和用户原话冲突时以原话为准」，内容按优先级分预算：有效禁区最多 `BRIEF_BANS`=600 字节 > 现状最多 `BRIEF_STATUS`=900 字节（整行截断）> 最近的有效决定（新的在前，至少 `BRIEF_DECISIONS_MIN`=3 条，每条最多 120 字节），再附档案全文路径和相关工单数。总长不超过 2048 字节。摘要里写明当时的档案版本，worker 的「项目现状」要基于它。
+- **ready 前检查**（`projects.check_result`，worker 在沙箱里执行 `ticket report --status ready` 时做，不过就报错、worker 改后重报）：① `结果.md` 有「本单决定」「禁区」「项目现状」三个小节（没有内容写「- 无」；没有仓库的项目、任何大类的单都一样要写）；② 「项目现状」第一行写「基于档案版本：<n>」，且 n 等于档案当前版本——档案在开工后被别的单改过就要求重读档案、重写现状再报，不让后完成的静默覆盖；例外：版本是这张单自己上一次 ready 抬高的（`最近合并` 是本单）不算过期；③ 现状不超过 40 行；④ 「推翻 D<n>：原因」「解除 X<n>：原因」写在哪个小节都认，按编号前缀分流（D → 推翻，X → 解除）；动词和前缀对不上（「推翻 X…」「解除 D…」）报错说明正确写法，合并时也不会把它当成新条目；编号必须存在；手写、没有出处的条目不能按编号推翻 / 解除（报「<id> 是手写条目……请用户直接改档案」）。
+- **合并**（`projects.on_final_report`，终态汇报之后在事务外做，确定性、不调模型；`write_archive` 在数据库事务里读改写、原子替换，守护进程和 CLI 靠它串行）：
+  - `ready`：决定和禁区按出处去重后追加（分配新编号）；推翻 / 解除按编号标注；现状整段替换并标来源，旧现状进现状历史；相关工单加一行（标题、结果、结果.md 路径）；版本加 1，「最近合并」记本单。
+  - **现状替换的把关**（调整 2026-11-29，终审 I1）：ready 检查在 worker 沙箱里做，和合并之间隔着一个收件周期，期间别的单可能已经合并；改归属后同一轮报的 ready 更是对着旧项目写的（两个档案的版本号可能碰巧相同）。所以守护进程合并时再查一次（`projects._status_blocked`）：只有「基于档案版本」等于档案当前版本、或「最近合并」就是本单时才替换现状；这张单还有没送到 worker 的 `project_brief` 输入（改归属后还没拿到新摘要）时一律不替换。不替换时决定、禁区、相关工单照常合并，记 `project_status_skipped`（原因写明基于版本和当前版本）。改归属时并入新档案的那次合并不把本单记成「最近合并」（它的结果.md 是对着原项目写的），所以之后不改结果.md 再报 ready 仍按版本检查。
+  - 非 ready 的终态（`failed`、`dropped`）：只在这张单还没有「相关工单」行时补一行（已有行——尤其是之前的 ready 行——不覆盖），不动决定、禁区和现状，**不抬版本**。
+  - 缺小节（旧单、或绕过了检查）：照空小节合并，记 `project_sections_missing`。
+  - 合并失败不影响汇报：只记 `project_merge_failed`。
+
+### 15.4 可撤回
+
+每条决定、禁区和每一版现状都记着来源工单，所以一张单写进档案的东西可以整份撤掉（`projects.revert`）：撤掉它加的决定和禁区，恢复它推翻 / 解除的条目，现状回到它写入之前的那一版，相关工单行去掉；撤回本身也算一次改动，版本加 1。
+
+### 15.5 改归属
+
+主会话执行 `ticket project set <名|none> --ticket <工单号>`；worker 里（引用工单卡片的追问由 bridge 交给工单）执行 `ticket project set <名|none>`，经 spool 由守护进程执行（`project_set` / `project_set_failed` 事件；spool 文件里 sqlite 出错的标坏、同批其他请求照常处理）。`projects.reassign` 的顺序固定：
+
+1. 旧项目的档案撤回（旧档案已不存在就跳过）；
+2. `UPDATE tickets SET project`；
+3. 这张单已报过 ready 的，把它现在的 `结果.md` 并进新档案（读不了按空小节合并）。**这一步从不替换新档案的现状**（那是对着旧项目写的），只并决定、禁区和相关工单行，记 `project_status_skipped`；worker 下一次对着新档案报 ready 时再写现状。
+
+三步各自一个事务。第 3 步失败不抛异常：记 `project_merge_failed`，返回「已把 T 改到「X」，但档案没写进去（…）；再执行一次同样的命令会补上」。**重跑即自愈**：目标就是当前归属、这张单已报过 ready 而新档案「相关工单」里没有它时，补写，不重复撤回。新项目不存在、名字不合法时直接报错，不动任何东西。
+
+**改完之后**（调整 2026-11-29，终审 I1 / I3）：
+- 第 2 步同一个事务里给这张单排一条 `project_brief` 输入：改到项目时写「本单已从「A」改到项目「B」……」，`worker.compose_card` 渲染成「系统通知（改归属）」并附上新项目的摘要（渲染时现读档案，同一批里只渲染最后一条；第一轮的任务卡本来就带摘要，只留通知）；移出项目时只通知「不再属于任何项目，不用写三个小节」。下一轮的 `TICKETD_PROJECT_ARCHIVE` 由 `worker_env` 按当时的 `tickets.project` 给，自然是新档案。
+- 改归属的输入（`core.PROJECT_INPUT_KINDS`：`project_brief`、`project_set_failed`）只在这张单最近一份汇报是 `progress`、或还没有汇报时才单独起一轮（`scheduler._launch`）；已做完或在等用户的单不为它花一轮，留给下一次追问一起送。
+- worker 改归属的约定（`prompts/worker.md`）：`ticket project set …` 之后执行 `ticket report --status progress …` 结束本轮，不报 ready。一轮里只报了 progress、且本轮留下了改归属的输入时，按正常结束处理（`scheduler._project_handoff`，不当成「未交汇报就退出」），下一轮带着新摘要和新档案接着做。
+- worker 沙箱里 `ticket project set <名>` 先查 `projects.archive_path(名)` 是不是文件（项目目录沙箱里读得到，不开库；`worker_env` 把 `TICKETD_PROJECTS` 传给 worker，免得沙箱里读不到 `config.env` 时算错目录），不存在就退出码 2：「没有项目「<名>」：先请用户建项目」。守护进程那边仍然失败的（`project_set_failed`），除了记事件，再给这张单排一条 `project_set_failed` 输入说明没改成，下一轮 worker 就知道。
+
+### 15.6 事件、统计、配置
+
+- 事件：`project_merge`、`project_sections_missing`、`project_merge_failed`、`project_status_skipped`（ready 合并没替换现状）、`project_brief_failed`（任务卡读不了档案，不放摘要照常开工）、`project_set`、`project_set_failed`。
+- `ticket stats` 加两行（`metrics._project_lines`）：`项目档案：<N> 个项目；本期合并 <M> 次，<K> 次缺小节[；档案该整理了：<名>（有效决定 <n> 条）]`，没有项目时不显示；整理提示的条件是有效（未被推翻）决定超过 `TIDY_DECISIONS`=40 条，或档案超过 `TIDY_BYTES`=32KB；`写代码单：<n> 张，平均每张 $<x>`，取窗口内新建、`cat='code'` 的工单的 `cost_usd`，没有就不显示（范式分级的成本护栏）。事件行不再重复列 `project_merge` / `project_sections_missing`。v1 不做自动整理：真要整理时开一张整理单，由 worker 读全文、合并重复决定，用户确认后再 `import --replace`。
+- 匿名统计（调整 2026-11-29，终审 M2）：`project_*` 事件不在 `events` 的白名单里，加键要升 schema，这一版先不计入（不落进 `other`）。
+- 配置：`TICKETD_PROJECTS`（项目档案根目录）。
+- 主会话约定（`workspace/CLAUDE.md.tmpl`「长期项目」一段）：提议建项目、`--project`、转述「归入项目」行、「不是这个项目」改归属、建档；旧版模板摘要已追加进 `CLAUDE.md.history`，停在旧版的电脑启动时自动换新（§14）。

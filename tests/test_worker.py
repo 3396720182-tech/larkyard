@@ -26,6 +26,85 @@ class WorkerTest(TicketdTestCase):
         self.assertEqual(card.count("把 A 改成 B"), 1)
         self.assertIn("ticket report", card)
 
+    def test_card_lists_paradigm_paths(self):
+        from ticketd import paradigms
+        tid = self.new_ticket(request="写个小网站", cat="code")
+        t = self.core.get(self.con, tid)
+        inputs = self.con.execute("SELECT * FROM inputs WHERE ticket_id=?", (tid,)).fetchall()
+        card = self.w.compose_card(t, [], inputs, include_assignment=True)
+        self.assertIn("## 本单建议先读的工作范式", card)
+        self.assertIn(str(paradigms.path_of("fullstack-split")), card)
+        self.assertTrue(str(paradigms.path_of("fullstack-split")).endswith("fullstack-split.md"))
+        card = self.w.compose_card(t, [], inputs, include_assignment=False)
+        self.assertNotIn("本单建议先读的工作范式", card)
+
+    def test_card_without_paradigms_has_no_extra_blank_lines(self):
+        tid = self.new_ticket(request="做海报", cat="media")
+        t = self.core.get(self.con, tid)
+        card = self.w.compose_card(t, [], [], include_assignment=True)
+        self.assertNotIn("工作范式", card)
+        self.assertNotIn("\n\n\n", card)
+        self.assertIn("## 派单备注（只是背景，不是需求）\n无\n\n", card)
+
+    def _project_ticket(self, **kw):
+        from ticketd import projects
+        projects.create("控制台", ["控制台"], [])
+        tid = self.new_ticket(request="改控制台", project="控制台", **kw)
+        return tid, self.core.get(self.con, tid)
+
+    def test_card_includes_project_brief_first_round_only(self):
+        tid, t = self._project_ticket()
+        card = self.w.compose_card(t, [], [], include_assignment=True)
+        self.assertIn("## 项目档案：控制台（背景，不是需求", card)
+        self.assertNotIn("\n\n\n", card)
+        card = self.w.compose_card(t, [], [], include_assignment=False)
+        self.assertNotIn("## 项目档案", card)
+
+    def test_card_project_section_codex(self):
+        tid, t = self._project_ticket(executor="codex")
+        card = self.w.compose_card(t, [], [], include_assignment=True)
+        self.assertIn("## 项目档案：控制台（背景，不是需求", card)
+        from ticketd import projects
+        self.assertEqual(self.w.worker_env(t)["TICKETD_PROJECT_ARCHIVE"], str(projects.archive_path("控制台")))
+
+    def test_card_project_archive_unreadable_omits_section_and_records(self):
+        from ticketd import projects
+        tid, t = self._project_ticket()
+        projects.archive_path("控制台").unlink()
+        card = self.w.compose_card(t, [], [], include_assignment=True, con=self.con)
+        self.assertNotIn("项目档案", card)
+        self.assertNotIn("\n\n\n", card)
+        ev = self.con.execute("SELECT kind FROM events WHERE ticket_id=?", (tid,)).fetchall()
+        self.assertEqual([r["kind"] for r in ev if r["kind"].startswith("project_")], ["project_brief_failed"])
+
+    def test_worker_env_exports_projects_dir(self):
+        from ticketd import config
+        tid = self.new_ticket()
+        self.assertEqual(self.w.worker_env(self.core.get(self.con, tid))["TICKETD_PROJECTS"], str(config.projects_dir()))
+
+    def test_worker_prompt_reassign_ends_round_with_progress(self):
+        from helpers import REPO
+        text = (REPO / "prompts" / "worker.md").read_text(encoding="utf-8")
+        line = next(l for l in text.splitlines() if "ticket project set" in l)
+        self.assertIn("--status progress", line)
+        self.assertNotIn("报 ready 或接着做", line)
+
+    def test_no_project_no_env_and_no_section(self):
+        tid = self.new_ticket()
+        t = self.core.get(self.con, tid)
+        self.assertNotIn("TICKETD_PROJECT_ARCHIVE", self.w.worker_env(t))
+        self.assertNotIn("项目档案", self.w.compose_card(t, [], [], include_assignment=True))
+
+    def test_compact_prompt_mentions_project(self):
+        self.assertIn("项目档案路径", self.w.COMPACT_PROMPT)
+
+    def test_worker_prompt_has_project_section_with_result_format(self):
+        from helpers import REPO
+        from ticketd import projects
+        text = (REPO / "prompts" / "worker.md").read_text(encoding="utf-8")
+        self.assertIn("\n## 项目档案\n", text)
+        self.assertIn(projects.RESULT_FORMAT, text)
+
     def test_card_followup_only(self):
         tid = self.new_ticket()
         self.core.send_followup(self.con, tid, "om_2", "再加一行")
