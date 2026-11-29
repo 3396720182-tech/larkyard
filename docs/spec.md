@@ -560,6 +560,7 @@ worker 判断靠环境变量，worker 去掉变量再用伪终端可以发起 `e
 - 存量机器补环境变量：bridge 服务文件只在 `ticket setup` / `ticket bridge adopt` 时生成，自动更新不重写，较早接管的机器上一直没有 `LARKYARD_TICKET_BIN`（会议纪要的「派成工单」靠 PATH 兜底才能用，快速通道则不会启用）。`bridge.refresh_service` 在每次 `ticket bridge restart`（含每天 `--if-stale` 的定时重启和升级后的重启）时检查：缺这个变量或路径不对就按现在的模板重写，原有的 PATH、`LARK_CHANNEL_HOME`、日志位置照旧，并用 `load`（macOS bootout + bootstrap，Linux daemon-reload + restart）让新环境生效——光 kickstart 读不到改过的 plist；即使 bridge 已是当前版本，`--if-stale` 也会为此重启一次。两个平台都有单测。
 - 还没覆盖：原生 Windows（PR #43）用的是 npm 上的上游 bridge，没有这条快速通道；以后 Windows 改用打包的 bridge 时，`ticket.cmd` 不能被 Node 直接 spawn（新版 Node 拒绝不经 shell 执行 .cmd / .bat），执行器要改成经 shell 调用，并在 windows-latest 上补测试。
 - 测试（先写测试）：fork 里意图判断、路由、真实进程的执行器的单测，以及经 `startChannel` 跑完整收消息流程、用真实可执行的假 `ticket` 验证主会话一次都没启动的集成测试；fork 全部 837 个测试、类型检查、构建通过。
+- **调整（2026-11-29）效果进统计**：`ticket stats` 加一行「快速通道：N 条直接交给 ticketd，主会话收到 M 条（快速通道占 x%）」，用来判断快速通道省了多少、要不要再扩规则。数据来自 bridge 日志（和「主会话当前累计」读同一批文件：`$LARK_CHANNEL_HOME/config.json` 的 activeProfile 下的 `logs/bridge-YYYYMMDD.jsonl`），按 intake 阶段的 `larkyard-fast-path`（交给 ticketd）和 `queued`（进主会话）计数，按消息 id 去重，窗口按每行的 `ts` 筛；斜杠命令两边都不算。两类都是 0、日志不存在或读不懂时不显示这一行，坏行跳过，不影响别的统计。日志路径两个平台相同，没有平台分支。
 
 ### 13.y 源码并入仓库、空闲换新（2026-11-28，T0112）
 

@@ -375,6 +375,58 @@ class BridgeCostTest(TicketdTestCase):
         self.assertNotIn("主会话", self.metrics.stats(self.con, 7))
 
 
+class FastPathStatsTest(TicketdTestCase):
+    """工单快速通道（spec §13.x）的效果：bridge 日志里 intake 阶段的 larkyard-fast-path（交给 ticketd）和 queued（进主会话）。"""
+
+    def setUp(self):
+        super().setUp()
+        from ticketd import metrics
+        self.metrics = metrics
+        home = Path(os.environ["LARK_CHANNEL_HOME"])
+        self.logs = home / "profiles" / "p1" / "logs"
+        self.logs.mkdir(parents=True)
+        (home / "config.json").write_text(json.dumps({"activeProfile": "p1"}))
+
+    def _write(self, when, evs):
+        p = self.logs / ("bridge-%s.jsonl" % time.strftime("%Y%m%d", time.localtime(when)))
+        ts = time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(when)) + ".123" + time.strftime("%z", time.localtime(when))
+        ts = ts[:-2] + ":" + ts[-2:]  # bridge 写的是 +08:00
+        with p.open("a", encoding="utf-8") as f:
+            for e in evs:
+                f.write(json.dumps(dict({"ts": ts, "phase": "intake"}, **e)) + "\n")
+
+    def test_counts_fast_path_and_main_session(self):
+        now = time.time()
+        self._write(now - 3600, [
+            {"event": "enter", "msgId": "om_1"}, {"event": "larkyard-fast-path", "msgId": "om_1"},
+            {"event": "enter", "msgId": "om_2"}, {"event": "queued", "msgId": "om_2"},
+            {"event": "enter", "msgId": "om_3"}, {"event": "queued", "msgId": "om_3"},
+            {"event": "queued", "msgId": "om_3"},  # 同一条消息重复记录只算一次
+            {"event": "enter", "msgId": "om_4"}, {"event": "command", "msgId": "om_4"},  # 斜杠命令两边都不算
+        ])
+        with (self.logs / ("bridge-%s.jsonl" % time.strftime("%Y%m%d", time.localtime(now - 3600)))).open("a") as f:
+            f.write("not json\n")
+        self.assertEqual(self.metrics.fast_path_counts(now - 86400), (1, 2))
+        self.assertIn("快速通道：1 条直接交给 ticketd，主会话收到 2 条（快速通道占 33%）",
+                      self.metrics.stats(self.con, 7))
+
+    def test_window_filters_by_timestamp(self):
+        now = time.time()
+        self._write(now - 10 * 86400, [{"event": "larkyard-fast-path", "msgId": "om_old"}])
+        self._write(now - 3600, [{"event": "larkyard-fast-path", "msgId": "om_new"}])
+        self.assertEqual(self.metrics.fast_path_counts(now - 7 * 86400), (1, 0))
+        # 同一个日志文件里，早于窗口起点的按 ts 排除
+        self._write(now - 60, [{"event": "queued", "msgId": "om_late"}])
+        self.assertEqual(self.metrics.fast_path_counts(now - 1800), (0, 1))
+
+    def test_no_messages_or_no_logs_skips_line(self):
+        self.assertEqual(self.metrics.fast_path_counts(0), (0, 0))
+        self.assertNotIn("快速通道", self.metrics.stats(self.con, 7))
+        os.environ["LARK_CHANNEL_HOME"] = str(self.tmp / "nope")
+        self.assertEqual(self.metrics.fast_path_counts(0), (0, 0))
+        self.assertNotIn("快速通道", self.metrics.stats(self.con, 7))
+
+
 class CompactTest(TicketdTestCase):
     """上一轮上下文到阈值：下一轮开始前先压缩会话（2026-11-09 实测 T0005 91 万 → 2.4 万 token）。"""
 
