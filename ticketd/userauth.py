@@ -20,7 +20,7 @@ import time
 from datetime import datetime
 from typing import Callable, List, Optional, Tuple
 
-from . import config, db, metrics, templates
+from . import config, db, host, metrics, templates
 
 # design D1：导入文档、覆盖改过的稿子、视频传云空间和查链接要用的权限。授权链接、终端授权都带上这一组
 SCOPES = (
@@ -95,8 +95,9 @@ _waiting = {"proc": None, "stopped": False}  # 正在等用户点链接的 lark-
 def _lark(args: List[str], timeout: float = CMD_TIMEOUT, wait: bool = False) -> Tuple[int, Optional[dict], str]:
     """跑 lark-cli，返回 (退出码, 输出里的 JSON, 原文)。跑不起来时退出码为 -1。"""
     try:
-        p = subprocess.Popen([config.lark_bin()] + args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                             errors="replace", stdin=subprocess.DEVNULL, env=_env())
+        # host.argv：Windows 上 npm 装的 lark-cli 是 .cmd 包装脚本，换成它真正调用的程序（参数不经 cmd.exe）；其他平台原样
+        p = subprocess.Popen(host.argv([config.lark_bin()] + args), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                             text=True, encoding="utf-8", errors="replace", stdin=subprocess.DEVNULL, env=_env())
     except OSError as e:
         return -1, None, "调用 lark-cli 失败：%s" % e
     if wait:

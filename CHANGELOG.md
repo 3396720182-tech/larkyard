@@ -1,5 +1,12 @@
 # Changelog
 
+## 未发布
+
+- 原生 Windows（10 / 11，第一版）：公司禁用 WSL2 时也能用。从仓库目录安装（`scripts\windows\install.ps1`），服务由计划任务托管（登录时启动、不限运行时长、用电池也跑；不让建计划任务时用「启动」文件夹），守护进程崩溃 10 秒后自动重拉。worker 和沙箱外执行各自在一个作业对象里，停止时整棵进程树一起结束。Claude worker 的每条 Bash 命令经 Anthropic 的 sandbox-runtime 隔离（要管理员装一次），读写工具照旧按权限规则拦，PowerShell 工具禁用；没装沙箱时 worker 不启动并说明怎么装。Codex 单用 Codex 自带的 Windows 沙箱。自动更新、打包的 bridge 在 Windows 上还不支持。还没在真机上跑过 worker，见 README「安装 → Windows」和 `docs/spec.md` §3.2。
+- 原生 Windows 一行安装：在 PowerShell 里执行 README「安装 → Windows」那一行（`irm …/scripts/windows/bootstrap.ps1 | iex`），缺的 Python / Git / Node / npm 工具 / Claude Code 自动装，接着登录 Claude、装 worker 沙箱（一次管理员确认）、扫码建飞书应用、写工作区约定、装服务、启动 bridge、认主人、自检。中途停了或要更新就重跑同一行，做过的步骤跳过。也可以在仓库里 `py -3 -m ticketd.winsetup`。装完会刷新这个窗口的 PATH，接着就能在同一个窗口执行控制台给的 `ticket enroll …`。README 的「安装」一开头按 macOS 和 Windows 分开，各给一行命令。
+- 新配置：`TICKETD_WIN_SANDBOX`、`TICKETD_SRT`、`TICKETD_CODEX_WIN_SANDBOX`（只在 Windows 上生效）。
+- 原生 Windows 上也能用长期项目档案和工作范式（worker 在沙箱里改归属、报 ready 前查结果.md 都能用；项目名在 Windows 上不能含 `< > : " | ? *`、不能以点或空格结尾、不能是 CON / NUL 这类设备名）。Windows 仍用 npm 装的 bridge，打包的 bridge 带来的工单快速通道、会议纪要修复和空闲换新在 Windows 上还没有。
+
 ## 0.3.14 — 2026-11-29
 
 - 沙箱外执行的申请卡会提示「脚本内容与 T0012 的 R34（11-27 批准）完全一致；它调用的其他文件不在比对范围内」（脚本内容和之前批准过的逐字节相同），或「与本单 R3 同名但内容有改动，请看完再批」；仍要你回复「执行」才会批准。

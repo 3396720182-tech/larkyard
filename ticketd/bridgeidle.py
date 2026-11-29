@@ -5,7 +5,7 @@
 （默认 15）没有收到消息和会话活动，就由守护进程在后台线程里做一次 `ticket bridge restart --if-stale`（同一个函数、同一套
 切回和私信）。每 5 分钟看一次，和控制台心跳同一节奏；只读文件，不发请求。每天的重启窗口照旧留着兜底。
 
-不换的时候：没到间隔、关掉了（0）、bridge 不是 Larkyard 管理的、Larkyard 还在试用期或正在装更新（update_hold）、
+不换的时候：原生 Windows（还用 npm 装的上游 bridge，spec §3.2）、没到间隔、关掉了（0）、bridge 不是 Larkyard 管理的、Larkyard 还在试用期或正在装更新（update_hold）、
 没有待生效的 bridge 也不缺服务环境、日志读不到、bridge 在忙或刚有人用过、同一个目标上次空闲换新失败还不到一天。
 """
 from __future__ import annotations
@@ -31,6 +31,8 @@ def due(now: Optional[float] = None, hold: bool = False) -> tuple:
     """现在该不该换：返回 (原因, profile, 目标)。原因是空串表示该换；不该换时 profile、目标为空。只读文件。"""
     from . import bridge, update
     now = time.time() if now is None else now
+    if not bridge.bundled_supported():
+        return "原生 Windows 还用 npm 装的 bridge，不做空闲换新", "", ""
     quiet = config.bridge_idle_minutes()
     if quiet <= 0:
         return "关掉了", "", ""
