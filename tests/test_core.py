@@ -315,6 +315,12 @@ class SpoolProjectSetTest(TicketdTestCase):
         self.assertEqual(self.proj(), "A")
         n = self.con.execute("SELECT COUNT(*) FROM events WHERE kind='project_set_failed'").fetchone()[0]
         self.assertEqual(n, 1)
+        # 下一轮要让 worker 知道没改成
+        rows = self.con.execute("SELECT text FROM inputs WHERE ticket_id=? AND kind='project_set_failed'"
+                                " AND status='pending'", (self.tid,)).fetchall()
+        self.assertEqual(len(rows), 1)
+        self.assertIn("没改成", rows[0][0])
+        self.assertIn("不存在", rows[0][0])
 
     def test_oserror_marks_bad_and_records_event(self):
         from ticketd import core, projects

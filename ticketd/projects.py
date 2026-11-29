@@ -737,8 +737,23 @@ def _read_result(workdir: str) -> Optional[str]:
     return data.decode("utf-8")
 
 
+def _status_blocked(con, ticket_id: str, text: str, base: Optional[int]) -> Optional[str]:
+    """ready 合并时能不能整段替换现状：结果.md 基于当前版本、或者当前版本是本单上一次 ready 抬高的，才能替换。
+    改归属后新项目的摘要还没送到 worker（结果.md 是对着旧项目写的）一律不替换——两个档案的版本号可能碰巧相同。
+    能替换返回 None，否则返回原因（记进 project_status_skipped）。"""
+    from . import core
+    if con.execute("SELECT 1 FROM inputs WHERE ticket_id=? AND status='pending' AND kind='project_brief' LIMIT 1",
+                   (ticket_id,)).fetchone():
+        return "改归属后还没拿到新项目的摘要，结果.md 是对着原来的项目写的"
+    a = parse(text)
+    if base == a["version"] or a.get("last_merge") == ticket_id:
+        return None
+    return "基于版本 %s，档案当前版本 %d" % (base if base is not None else "无", a["version"])
+
+
 def on_final_report(con, ticket_id: str, status: str) -> None:
-    """终态汇报之后（事务外）把结果.md 并进所属项目的档案。不抛异常：失败只记 project_merge_failed 事件。"""
+    """终态汇报之后（事务外）把结果.md 并进所属项目的档案。不抛异常：失败只记 project_merge_failed 事件。
+    现状只在 _status_blocked 放行时替换；不放行时决定、禁区、相关工单照常合并，记 project_status_skipped。"""
     from . import core, metrics
     try:
         if status not in ("ready", "failed", "dropped"):
@@ -760,9 +775,21 @@ def on_final_report(con, ticket_id: str, status: str) -> None:
         sections = {k: parsed.get(k) for k in ("decisions", "overturn", "bans", "lift", "status")}
         result_path = str(Path(t["workdir"]) / "结果.md")
         today = time.strftime("%Y-%m-%d")
-        write_archive(con, name, lambda text: merge(text, tid=ticket_id, title=t["title"], outcome=status,
-                                                    result_path=result_path, sections=sections, today=today))
+        skipped: List[str] = []
+
+        def fn(text: str) -> str:
+            sec = sections
+            if status == "ready" and _clean_status(sections.get("status")):
+                why = _status_blocked(con, ticket_id, text, parsed.get("base_version"))
+                if why:
+                    skipped.append(why)
+                    sec = dict(sections, status=None)
+            return merge(text, tid=ticket_id, title=t["title"], outcome=status,
+                         result_path=result_path, sections=sec, today=today)
+        write_archive(con, name, fn)
         metrics.record(con, ticket_id, "project_merge", "%s %s" % (name, status))
+        for why in skipped:
+            metrics.record(con, ticket_id, "project_status_skipped", why)
     except Exception as e:
         metrics.record(con, ticket_id, "project_merge_failed", str(e))
 
@@ -770,7 +797,8 @@ def on_final_report(con, ticket_id: str, status: str) -> None:
 # ---------- 改归属 ----------
 
 def _merge_ready(con, t, name: str) -> None:
-    """把一张已报过 ready 的单按它现在的结果.md 并进 name 的档案（结果.md 读不了就按空小节合并）。"""
+    """把一张已报过 ready 的单按它现在的结果.md 并进 name 的档案（结果.md 读不了就按空小节合并）。
+    现状从不替换：那是对着原来的项目写的（记 project_status_skipped）；worker 下一次 ready 时对着新档案重写。"""
     from . import metrics
     parsed: dict = {}
     try:
@@ -779,11 +807,13 @@ def _merge_ready(con, t, name: str) -> None:
             parsed = parse_result(text)
     except Exception as e:
         metrics.record(con, t["id"], "project_merge_failed", "读不了结果.md：%s" % e)
-    sections = {k: parsed.get(k) for k in ("decisions", "overturn", "bans", "lift", "status")}
+    sections = {k: parsed.get(k) for k in ("decisions", "overturn", "bans", "lift")}
     today = time.strftime("%Y-%m-%d")
     write_archive(con, name, lambda text: merge(text, tid=t["id"], title=t["title"], outcome="ready",
                                                 result_path=str(Path(t["workdir"]) / "结果.md"),
-                                                sections=sections, today=today))
+                                                sections=dict(sections, status=None), today=today))
+    if _clean_status(parsed.get("status")):
+        metrics.record(con, t["id"], "project_status_skipped", "改归属合并不写现状：结果.md 是对着原来的项目写的")
 
 
 def _has_ready(con, ticket_id: str) -> bool:
@@ -829,6 +859,11 @@ def reassign(con, ticket_id: str, name: Optional[str]) -> str:
             pass  # 旧档案已经没了：没有可撤的东西
     with db.tx(con):
         con.execute("UPDATE tickets SET project=? WHERE id=?", (name, ticket_id))
+        # 下一轮的任务卡带上新项目的摘要（worker.compose_card 渲染时现读档案）；移出项目时只说一声
+        core.add_input(con, ticket_id, "project_brief",
+                       "本单已从「%s」改到项目「%s」。下面是新项目的档案摘要：之后按它做，报 ready 前的三个小节对着新档案写。"
+                       % (old or "无", name) if name else
+                       "本单已移出项目「%s」，不再属于任何项目：之后不用写项目档案的三个小节。" % old)
     metrics.record(con, ticket_id, "project_set", "%s → %s" % (old or "无", name or "无"))
     if name and _has_ready(con, ticket_id):
         try:

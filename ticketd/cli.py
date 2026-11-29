@@ -687,7 +687,11 @@ def main(argv=None) -> int:
                       "退出码和输出会作为下一轮的输入交给你。" % run["path"])
             return 0
         if args.cmd == "project" and args.action == "set" and spool:
-            # worker 沙箱内：只登记申请，不开库；ticketd 收件时执行
+            # worker 沙箱内：只登记申请，不开库；ticketd 收件时执行。项目目录沙箱里读得到：先查档案在不在，免得静默失败
+            if args.name != "none":
+                from . import projects
+                if not projects.archive_path(args.name).is_file():
+                    raise core.TicketError("没有项目「%s」：先请用户建项目" % args.name)
             core.write_spool_project(spool, args.name)
             print("已登记改归属，ticketd 收件后生效")
             return 0

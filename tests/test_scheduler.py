@@ -71,6 +71,40 @@ class SchedulerTest(TicketdTestCase):
         self.assertTrue(any(l.startswith("- %s " % tid) for l in a["sections"]["相关工单"]))
         self.assertIn("project_merge", self._events(tid))
 
+    def test_project_brief_wakes_only_mid_work_ticket(self):
+        from ticketd import db, projects
+        projects.create("A", ["甲甲"], [])
+        projects.create("B", ["乙乙"], [])
+        ok = "## 本单决定\n- 无\n\n## 禁区\n- 无\n\n## 项目现状\n基于档案版本：1\n- 无\n"
+
+        def result_md(t):
+            wd = self.core.get(self.con, t)["workdir"]
+            os.makedirs(wd, exist_ok=True)
+            with open(os.path.join(wd, "结果.md"), "w", encoding="utf-8") as f:
+                f.write(ok)
+        tid = self.new_ticket(project="A")
+        result_md(tid)
+        self.wait(lambda: self.state(tid) == "idle", self.sched)
+        self.assertEqual(self.core.last_report(self.con, tid)["status"], "ready")
+        projects.reassign(self.con, tid, "B")  # 已做完的单：摘要留给下一次追问，不为它单独起一轮
+        for _ in range(3):
+            self.sched.tick()
+        self.assertEqual(len(self.argv_log(tid)), 1)
+        with db.tx(self.con):
+            self.core.add_input(self.con, tid, "followup", "再改改", "om_9")
+        self.wait(lambda: len(self.argv_log(tid)) == 2 and self.state(tid) == "idle", self.sched)
+        self.assertIn("## 项目档案：B", self.argv_log(tid)[1]["card"])
+        # worker 自己改归属后报 progress 结束本轮：不算「未交汇报」，摘要触发下一轮
+        tid2 = self.new_ticket(message="om_2", slug="s2", project="A", request="改 [[fake:reassign_b]]")
+        result_md(tid2)
+        log2 = os.path.join(self.core.get(self.con, tid2)["workdir"], ".fake_argv.jsonl")
+        self.wait(lambda: os.path.exists(log2) and len(self.argv_log(tid2)) == 2 and self.state(tid2) == "idle",
+                  self.sched)
+        self.assertIn("## 项目档案：B", self.argv_log(tid2)[1]["card"])
+        self.assertEqual([r["status"] for r in self.con.execute(
+            "SELECT status FROM reports WHERE ticket_id=? ORDER BY id", (tid2,))], ["progress", "ready"])
+        self.assertEqual(self.core.get(self.con, tid2)["project"], "B")
+
     def test_ready_without_sections_records_missing(self):
         from ticketd import projects
         projects.create("控制台", ["控制台"], [])

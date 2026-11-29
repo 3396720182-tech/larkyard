@@ -186,6 +186,8 @@ class CliSpoolTest(TicketdTestCase):
 
     def test_cli_project_set_in_sandbox_writes_spool(self):
         import json
+        from ticketd import projects
+        projects.create("B", ["乙乙"], [])
         spool, env = self.spool_env()
         p = self.run_cli("project", "set", "B", env=env)
         self.assertEqual(p.returncode, 0, p.stderr)
@@ -193,6 +195,16 @@ class CliSpoolTest(TicketdTestCase):
         files = list(spool.glob("*.json"))
         self.assertEqual(len(files), 1)
         self.assertEqual(json.loads(files[0].read_text(encoding="utf-8")), {"kind": "project_set", "project": "B"})
+
+    def test_cli_project_set_in_sandbox_unknown_project_exits_2(self):
+        spool, env = self.spool_env()
+        p = self.run_cli("project", "set", "没有的", env=env)
+        self.assertEqual(p.returncode, 2)
+        self.assertIn("没有项目「没有的」：先请用户建项目", p.stderr)
+        self.assertEqual(list(spool.glob("*.json")), [])
+        p = self.run_cli("project", "set", "none", env=env)  # none 不查
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(len(list(spool.glob("*.json"))), 1)
 
     def test_cli_project_set_in_sandbox_bad_name_exits_2(self):
         spool, env = self.spool_env()

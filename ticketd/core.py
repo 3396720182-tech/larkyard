@@ -108,6 +108,11 @@ def grant_net(con: sqlite3.Connection, ticket_id: str, local: bool = False, sock
     return what
 
 
+# 改归属带来的输入：新项目的摘要 / 移出项目的通知、改归属失败的说明。
+# 它们只在 worker 本轮是「报了 progress 等下一轮」时才单独触发一轮（scheduler._launch），已做完的单留给下一次追问
+PROJECT_INPUT_KINDS = ("project_brief", "project_set_failed")
+
+
 def add_input(con: sqlite3.Connection, ticket_id: str, kind: str, text: str,
               source_message_id: Optional[str] = None) -> None:
     con.execute("INSERT INTO inputs(ticket_id, kind, text, source_message_id, created_at) VALUES(?,?,?,?,?)",
@@ -347,6 +352,13 @@ def ingest_spool(con: sqlite3.Connection, ticket_id: str, spool_dir: str, limit:
                         projects.reassign(con, ticket_id, None if data["project"] == "none" else data["project"])
                     except (TicketError, OSError, sqlite3.Error) as e:
                         metrics.record(con, ticket_id, "project_set_failed", str(e))
+                        try:  # 下一轮告诉 worker 没改成，不然它以为已经换了项目
+                            with db.tx(con):
+                                add_input(con, ticket_id, "project_set_failed",
+                                          "改归属到「%s」没改成：%s。本单还按原来的归属处理；项目不存在时请用户先建项目或确认项目名。"
+                                          % (data["project"], e))
+                        except sqlite3.Error:
+                            pass
                         mark_bad(name, claimed)
                         continue
                     try:

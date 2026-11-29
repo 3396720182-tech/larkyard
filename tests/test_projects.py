@@ -704,5 +704,110 @@ class FinalFixRegistryTest(TicketdTestCase):
         self.assertEqual(projects.resolve(None, "改控制台按钮", "", None, []), ("控制台", []))
 
 
+class ReassignFlowTest(TicketdTestCase):
+    """I1：改归属后下一轮拿到新项目的摘要；改归属合并和过期的 ready 不覆盖新项目的现状。"""
+
+    def setUp(self):
+        super().setUp()
+        projects.create("A", ["甲甲"], [])
+        projects.create("B", ["乙乙"], [])
+        # B 已有别的单写的现状（版本 2，最近合并 T0099）
+        projects.write_archive(self.con, "B", lambda t: _merge(t, tid="T0099", status="乙的现状"))
+
+    def ticket(self, project="A", message="om_1", slug="s1", result=None):
+        tid = self.new_ticket(project=project, message=message, slug=slug)
+        wd = self.con.execute("SELECT workdir FROM tickets WHERE id=?", (tid,)).fetchone()[0]
+        os.makedirs(wd, exist_ok=True)
+        if result is not None:
+            with open(os.path.join(wd, "结果.md"), "w", encoding="utf-8") as f:
+                f.write(result)
+        return tid, wd
+
+    def text(self, name):
+        return projects.archive_path(name).read_text(encoding="utf-8")
+
+    def status(self, name):
+        return [l for l in projects.parse(self.text(name))["sections"]["现状"] if not l.startswith("<!--")]
+
+    def events(self, tid, kind):
+        return [r[0] for r in self.con.execute("SELECT detail FROM events WHERE ticket_id=? AND kind=?", (tid, kind))]
+
+    def pending(self, tid):
+        return self.con.execute("SELECT * FROM inputs WHERE ticket_id=? AND status='pending' AND kind<>'assignment'"
+                                " ORDER BY id", (tid,)).fetchall()
+
+    def test_reassign_queues_brief_for_next_followup_card(self):
+        from ticketd import worker
+        tid, _ = self.ticket()
+        projects.reassign(self.con, tid, "B")
+        inputs = self.pending(tid)
+        self.assertEqual([i["kind"] for i in inputs], ["project_brief"])
+        t = core.get(self.con, tid)
+        card = worker.compose_card(t, [], inputs, include_assignment=False, con=self.con)
+        self.assertIn("改到项目「B」", card)
+        self.assertIn("## 项目档案：B（背景，不是需求", card)
+        self.assertIn("乙的现状", card)
+        self.assertNotIn("## 项目档案：A", card)
+        self.assertEqual(worker.worker_env(t)["TICKETD_PROJECT_ARCHIVE"], str(projects.archive_path("B")))
+        # 第一轮（任务卡已经带了摘要）不重复
+        first = worker.compose_card(t, [], inputs, include_assignment=True, con=self.con)
+        self.assertEqual(first.count("## 项目档案：B"), 1)
+
+    def test_reassign_to_none_queues_notice(self):
+        from ticketd import worker
+        tid, _ = self.ticket()
+        projects.reassign(self.con, tid, None)
+        inputs = self.pending(tid)
+        self.assertEqual([i["kind"] for i in inputs], ["project_brief"])
+        self.assertIn("不再属于任何项目", inputs[0]["text"])
+        t = core.get(self.con, tid)
+        card = worker.compose_card(t, [], inputs, include_assignment=False, con=self.con)
+        self.assertIn("不再属于任何项目", card)
+        self.assertNotIn("## 项目档案", card)
+        self.assertNotIn("TICKETD_PROJECT_ARCHIVE", worker.worker_env(t))
+
+    def test_reassign_merge_never_replaces_status(self):
+        tid, _ = self.ticket(result=_result(1, dec="- 用蓝色 —— 好看", status="蓝色版完成"))
+        core.add_report(self.con, tid, "ready", "做完了")
+        self.assertEqual(self.status("A"), ["蓝色版完成"])
+        projects.reassign(self.con, tid, "B")
+        self.assertEqual(self.status("B"), ["乙的现状"])
+        self.assertIn("用蓝色", self.text("B"))
+        self.assertTrue(any(l.startswith("- %s " % tid) for l in projects.parse(self.text("B"))["sections"]["相关工单"]))
+        self.assertEqual(len(self.events(tid, "project_status_skipped")), 1)
+
+    def test_same_round_reassign_then_ready_keeps_new_status(self):
+        # 结果.md 是对着 A 写的；版本号碰巧和 B 当前版本相同（2），也不能覆盖 B 的现状
+        projects.write_archive(self.con, "A", lambda t: _merge(t, tid="T0098"))
+        tid, wd = self.ticket(result=_result(2, dec="- 用红色 —— 醒目", status="A 的新现状"))
+        spool = os.path.join(wd, ".reports")
+        core.write_spool_project(spool, "B")
+        core.write_spool(spool, "ready", "做完了")
+        self.assertEqual(core.ingest_spool(self.con, tid, spool), 2)
+        self.assertEqual(self.con.execute("SELECT project FROM tickets WHERE id=?", (tid,)).fetchone()[0], "B")
+        self.assertEqual(self.status("B"), ["乙的现状"])
+        self.assertIn("用红色", self.text("B"))
+        self.assertEqual(len(self.events(tid, "project_status_skipped")), 1)
+        self.assertNotIn("用红色", self.text("A"))
+
+    def test_stale_base_ready_does_not_replace_status(self):
+        tid, _ = self.ticket(project="B", result=_result(1, dec="- 决定甲", status="过期的现状"))
+        core.add_report(self.con, tid, "ready", "做完了")
+        self.assertEqual(self.status("B"), ["乙的现状"])
+        self.assertIn("决定甲", self.text("B"))
+        self.assertEqual(self.events(tid, "project_status_skipped"), ["基于版本 1，档案当前版本 2"])
+
+    def test_current_base_or_own_merge_replaces_status(self):
+        tid, wd = self.ticket(project="B", result=_result(2, status="新现状一"))
+        core.add_report(self.con, tid, "ready", "做完了")
+        self.assertEqual(self.status("B"), ["新现状一"])
+        # 追问轮：版本是自己上一次 ready 抬高的，照旧替换
+        with open(os.path.join(wd, "结果.md"), "w", encoding="utf-8") as f:
+            f.write(_result(2, status="新现状二"))
+        core.add_report(self.con, tid, "ready", "改好了")
+        self.assertEqual(self.status("B"), ["新现状二"])
+        self.assertEqual(self.events(tid, "project_status_skipped"), [])
+
+
 if __name__ == "__main__":
     unittest.main()

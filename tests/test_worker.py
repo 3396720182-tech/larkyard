@@ -75,7 +75,19 @@ class WorkerTest(TicketdTestCase):
         self.assertNotIn("项目档案", card)
         self.assertNotIn("\n\n\n", card)
         ev = self.con.execute("SELECT kind FROM events WHERE ticket_id=?", (tid,)).fetchall()
-        self.assertIn("project_merge_failed", [r["kind"] for r in ev])
+        self.assertEqual([r["kind"] for r in ev if r["kind"].startswith("project_")], ["project_brief_failed"])
+
+    def test_worker_env_exports_projects_dir(self):
+        from ticketd import config
+        tid = self.new_ticket()
+        self.assertEqual(self.w.worker_env(self.core.get(self.con, tid))["TICKETD_PROJECTS"], str(config.projects_dir()))
+
+    def test_worker_prompt_reassign_ends_round_with_progress(self):
+        from helpers import REPO
+        text = (REPO / "prompts" / "worker.md").read_text(encoding="utf-8")
+        line = next(l for l in text.splitlines() if "ticket project set" in l)
+        self.assertIn("--status progress", line)
+        self.assertNotIn("报 ready 或接着做", line)
 
     def test_no_project_no_env_and_no_section(self):
         tid = self.new_ticket()

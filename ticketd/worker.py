@@ -128,7 +128,7 @@ def _ticket_project(ticket) -> Optional[str]:
 
 
 def _project_section(ticket, con) -> str:
-    """任务卡里的项目档案摘要（含前导空行）；没有项目或档案读不了时是空串（读不了记 project_merge_failed）。"""
+    """任务卡里的项目档案摘要（含前导空行）；没有项目或档案读不了时是空串（读不了记 project_brief_failed）。"""
     name = _ticket_project(ticket)
     if not name:
         return ""
@@ -137,7 +137,7 @@ def _project_section(ticket, con) -> str:
         path = projects.archive_path(name)
         return "\n\n" + projects.brief(path.read_text(encoding="utf-8"), str(path))
     except Exception as e:  # 档案不在 / 损坏 / 名字不合法：不放这一节，工单照常开工
-        metrics.record(con, ticket["id"], "project_merge_failed", "任务卡读不了项目档案「%s」：%s" % (name, e))
+        metrics.record(con, ticket["id"], "project_brief_failed", "任务卡读不了项目档案「%s」：%s" % (name, e))
         return ""
 
 
@@ -153,10 +153,18 @@ def compose_card(ticket, grant_paths: List[str], inputs, include_assignment: boo
             request=ticket["request_text"], note=ticket["router_note"] or "无", sandbox=_sandbox_line(ticket),
             project=_project_section(ticket, con),
             paradigms="\n\n" + section if section else ""))
+    briefs = [i for i in inputs if i["kind"] == "project_brief"]
     for i in inputs:
         if i["kind"] == "assignment":
             continue
-        if i["kind"] == "followup":
+        if i["kind"] == "project_brief":
+            # 改归属：只渲染最后一次，摘要按现在的归属现读；第一轮的任务卡已经带了摘要，只留通知
+            if i is briefs[-1]:
+                brief = "" if include_assignment else _project_section(ticket, con)
+                parts.append("## 系统通知（改归属）\n%s%s" % (i["text"], brief))
+        elif i["kind"] == "project_set_failed":
+            parts.append("## 系统通知（改归属没成）\n%s" % i["text"])
+        elif i["kind"] == "followup":
             parts.append(FOLLOWUP.format(mid=i["source_message_id"], text=i["text"]))
         elif i["kind"] == "run_result":
             parts.append(i["text"])  # 自带标题
@@ -238,6 +246,7 @@ def worker_env(ticket) -> dict:
     for name in (gateway.ENV_TOKEN, gateway.ENV_URL, gateway.ENV_STATE):
         env.pop(name, None)  # 只认这一轮签的，不继承守护进程环境里的
     env.update(gateway.worker_env(ticket["id"]))  # 生图网关的子令牌（spec §12），没入网 / 没领到时为空
+    env["TICKETD_PROJECTS"] = str(config.projects_dir())  # 沙箱里 ticket project set 要查项目在不在；config.env 沙箱里未必读得到
     name = _ticket_project(ticket)
     if name:
         from . import projects
