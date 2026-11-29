@@ -342,6 +342,55 @@ def _read_spool_file(dfd: int, name: str) -> dict:
     return json.loads(raw.decode("utf-8"))
 
 
+# 两次用户消息之间，worker 自己最多申请几次改归属：每次申请（改成、没改成、改到原项目）都会起一轮付费的交接轮，
+# A↔B 来回改没有上限就会一直烧钱。用户追问后重新计数；用户自己（主会话）改归属不算
+WORKER_REASSIGN_MAX = 2
+_WORKER_SET_KINDS = ("project_set", "project_set_same", "project_set_failed")
+
+
+def _worker_set_count(con: sqlite3.Connection, ticket_id: str) -> int:
+    since = con.execute("SELECT COALESCE(MAX(created_at), 0) FROM inputs WHERE ticket_id=? AND kind='followup'",
+                        (ticket_id,)).fetchone()[0]
+    return con.execute("SELECT COUNT(*) FROM events WHERE ticket_id=? AND code='worker' AND kind IN (?,?,?)"
+                       " AND created_at>=?", (ticket_id,) + _WORKER_SET_KINDS + (since,)).fetchone()[0]
+
+
+def _worker_project_set(con: sqlite3.Connection, ticket_id: str, project: str) -> bool:
+    """收件：worker 申请改归属（project 为 "none" = 移出项目）。返回 False = 没改成（文件标 .bad）。
+    worker 申请完会报 progress 结束本轮（prompts/worker.md），所以每条路径都要给下一轮留一条输入，
+    否则 scheduler 找不到交接的输入，把这一轮判成「未交汇报就退出」。每次申请恰好记一条 code=worker 的事件（计数用）。"""
+    from . import metrics, projects
+    target = None if project == "none" else project
+    before = get(con, ticket_id)["project"] or None
+    n = _worker_set_count(con, ticket_id)
+    try:
+        if n >= WORKER_REASSIGN_MAX:
+            raise TicketError("你在用户上次说话之后已经申请过 %d 次改归属" % n)
+        projects.reassign(con, ticket_id, target, by_worker=True)
+    except (TicketError, OSError, sqlite3.Error) as e:
+        metrics.record(con, ticket_id, "project_set_failed", str(e), code="worker")
+        try:  # 下一轮告诉 worker 没改成，不然它以为已经换了项目
+            with db.tx(con):
+                add_input(con, ticket_id, "project_set_failed",
+                          "改归属到「%s」没改成：%s。本单还按原来的归属（%s）处理；项目不存在时请用户先建项目或确认项目名，"
+                          "归属拿不准就在汇报里问用户，不要再申请改归属。"
+                          % (project, e, "项目「%s」" % before if before else "不属于任何项目"))
+        except sqlite3.Error:
+            pass
+        return False
+    if target == before:
+        if _worker_set_count(con, ticket_id) == n:  # reassign 补写档案时自己记了 project_set，不重复计数
+            metrics.record(con, ticket_id, "project_set_same", project, code="worker")
+        try:
+            with db.tx(con):
+                add_input(con, ticket_id, "project_brief",
+                          "本单本来就在项目「%s」里，不用改归属：按下面的档案摘要接着做。" % target if target else
+                          "本单本来就不属于任何项目，不用改归属：接着做，不用写项目档案的三个小节。")
+        except sqlite3.Error:
+            pass  # 没排上通知：这一轮会被判「未交汇报就退出」（和修复前一样），不能让异常冲断同批收件
+    return True
+
+
 def ingest_spool(con: sqlite3.Connection, ticket_id: str, spool_dir: str, limit: int = SPOOL_MAX_FILES) -> int:
     # spool 目录由 worker 控制：一律当作敌对输入（不跟随符号链接、不读大文件、不按路径字符串改名/删除）。
     # 运行中每个 tick 都会调用：先把文件改名为点文件「认领」再入库；收完删掉，删不掉改名 .done-* 也不会被重复收件；
@@ -383,18 +432,7 @@ def ingest_spool(con: sqlite3.Connection, ticket_id: str, spool_dir: str, limit:
                 data = _read_spool_file(dfd, claimed)
                 _check_spool_schema(data)
                 if data.get("kind") == "project_set":
-                    from . import metrics, projects
-                    try:
-                        projects.reassign(con, ticket_id, None if data["project"] == "none" else data["project"])
-                    except (TicketError, OSError, sqlite3.Error) as e:
-                        metrics.record(con, ticket_id, "project_set_failed", str(e))
-                        try:  # 下一轮告诉 worker 没改成，不然它以为已经换了项目
-                            with db.tx(con):
-                                add_input(con, ticket_id, "project_set_failed",
-                                          "改归属到「%s」没改成：%s。本单还按原来的归属处理；项目不存在时请用户先建项目或确认项目名。"
-                                          % (data["project"], e))
-                        except sqlite3.Error:
-                            pass
+                    if not _worker_project_set(con, ticket_id, data["project"]):
                         mark_bad(name, claimed)
                         continue
                     _drop_claimed(dfd, claimed, name)

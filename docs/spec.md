@@ -781,10 +781,15 @@ bridge 对同一会话的消息先排队、防抖后一起交给主会话。原�
 - 改归属的输入（`core.PROJECT_INPUT_KINDS`：`project_brief`、`project_set_failed`）只在这张单最近一份汇报是 `progress`、或还没有汇报时才单独起一轮（`scheduler._launch`）；已做完或在等用户的单不为它花一轮，留给下一次追问一起送。
 - worker 改归属的约定（`prompts/worker.md`）：`ticket project set …` 之后执行 `ticket report --status progress …` 结束本轮，不报 ready。一轮里只报了 progress、且本轮留下了改归属的输入时，按正常结束处理（`scheduler._project_handoff`，不当成「未交汇报就退出」），下一轮带着新摘要和新档案接着做。
 - worker 沙箱里 `ticket project set <名>` 先查 `projects.archive_path(名)` 是不是文件（项目目录沙箱里读得到，不开库；`worker_env` 把 `TICKETD_PROJECTS` 传给 worker，免得沙箱里读不到 `config.env` 时算错目录），不存在就退出码 2：「没有项目「<名>」：先请用户建项目」。守护进程那边仍然失败的（`project_set_failed`），除了记事件，再给这张单排一条 `project_set_failed` 输入说明没改成，下一轮 worker 就知道。
+- **交接轮的边角**（调整 2026-11-29，记忆系统挂起的小问题）：
+  - worker 申请改到本来就在的项目（或不属于项目时申请 `none`）：`reassign` 没东西可改、不排输入，worker 照约定报 progress 结束后找不到交接的输入，原来会被判「未交汇报就退出」出失败卡。现在收件（`core._worker_project_set`）在归属没变时排一条 `project_brief`「本来就在项目「X」里，不用改归属」，下一轮照常接着做；记 `project_set_same`。
+  - 交接只认正常退出（退出码 0、result 事件不是错误）。原来报完 progress、留下改归属的输入后进程崩了也按正常结束处理：少一次退避重试，还会误记故障等待「已恢复」。现在这种情况走临时故障重试 / 故障等待，留着的输入随重试那一轮一起送。
+  - worker 自己改归属封顶：两次用户追问（`followup` 输入）之间，worker 经 spool 申请改归属最多 `core.WORKER_REASSIGN_MAX`=2 次（改成、改到原项目、没改成都算，每次都会起一轮付费的交接轮），超过的不改，排 `project_set_failed` 告诉它按现在的归属做、归属拿不准在汇报里问用户。这些事件带 `code=worker` 用来计数；主会话的 `ticket project set` 不算。
+  - 交接轮的轮次结果记 `handoff`（`ticket stats` 显示「🔀 改归属交接」），不再记成收尾后的工单状态 `idle`；匿名统计里仍落 `other`（`round_outcomes` 加键要升 schema）。
 
 ### 15.6 事件、统计、配置
 
-- 事件：`project_merge`、`project_sections_missing`、`project_merge_failed`、`project_status_skipped`（ready 合并没替换现状）、`project_brief_failed`（任务卡读不了档案，不放摘要照常开工）、`project_set`、`project_set_failed`。
+- 事件：`project_merge`、`project_sections_missing`、`project_merge_failed`、`project_status_skipped`（ready 合并没替换现状）、`project_brief_failed`（任务卡读不了档案，不放摘要照常开工）、`project_set`、`project_set_failed`、`project_set_same`（worker 申请改到原项目，§15.5）。
 - `ticket stats` 加两行（`metrics._project_lines`）：`项目档案：<N> 个项目；本期合并 <M> 次，<K> 次缺小节[；档案该整理了：<名>（有效决定 <n> 条）]`，没有项目时不显示；整理提示的条件是有效（未被推翻）决定超过 `TIDY_DECISIONS`=40 条，或档案超过 `TIDY_BYTES`=32KB；`写代码单：<n> 张，平均每张 $<x>`，取窗口内新建、`cat='code'` 的工单的 `cost_usd`，没有就不显示（范式分级的成本护栏）。事件行不再重复列 `project_merge` / `project_sections_missing`。v1 不做自动整理：真要整理时开一张整理单，由 worker 读全文、合并重复决定，用户确认后再 `import --replace`。
 - 匿名统计（调整 2026-11-29，终审 M2）：`project_*` 事件不在 `events` 的白名单里，加键要升 schema，这一版先不计入（不落进 `other`）。
 - 配置：`TICKETD_PROJECTS`（项目档案根目录）。

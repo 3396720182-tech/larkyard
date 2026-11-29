@@ -136,6 +136,7 @@ class Running:
         # 只看收尾时的状态会把这次打断当成普通失败（外部复查：发信号 → 继续 → 收尾）
         self.user_halt: Optional[str] = None
         self.timed_out = False
+        self.handoff = False  # 本轮是改归属的交接轮（报了 progress、留下新项目的输入、正常退出）
         self.last_text = ""
         self.result: Optional[dict] = None
         # 状态卡用：ticketd 观测到的最后动作（工具调用/结果），和 worker 是否已交终态汇报
@@ -896,7 +897,7 @@ class Scheduler:
             elif r.compact:
                 outcome = "compact" if r.compacted else "compact_failed"
             else:
-                outcome = metrics.round_outcome(self.con, t)
+                outcome = "handoff" if r.handoff else metrics.round_outcome(self.con, t)
                 if halt and outcome == t["state"]:  # 没有汇报：按打断原因记，不记成收尾时已恢复的 idle
                     outcome = halt
                 if r.ctx_max:
@@ -1078,8 +1079,11 @@ class Scheduler:
                                    " ORDER BY id", (tid, r.report_mark)).fetchall()
         if not reports and self._session_lost(r, t):
             return
-        if not reports and self._project_handoff(tid, r.report_mark):
-            # worker 改了归属、报 progress 结束本轮（prompts/worker.md）：正常结束，下一轮带上新项目的摘要
+        if (not reports and code == 0 and not worker.result_error_text(r.result)
+                and self._project_handoff(tid, r.report_mark)):
+            # worker 改了归属、报 progress 结束本轮（prompts/worker.md）：正常结束，下一轮带上新项目的摘要。
+            # 只认正常退出的：报完 progress 后崩了（接口出错、非零退出）走下面的重试 / 故障等待，留着的输入随重试一起送
+            r.handoff = True
             metrics.end_outage(self.con, tid, "recovered")
             core.touch_if(self.con, tid, ("running",), state="idle", pid=None, retries=0, retry_at=0, outage_since=None)
             return
