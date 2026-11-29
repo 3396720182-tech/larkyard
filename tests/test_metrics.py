@@ -146,6 +146,36 @@ class StatsTest(TicketdTestCase):
         self.assertIn("自动压缩 1 次（失败 0 次，花 $2.00），压缩前一轮平均 90 万 → 压缩后一轮平均 3 万 token", text)
         self.assertIn("按执行器：Claude 3 轮 $8.10，Codex 1 轮 $0.00（不报成本、不自动压缩）", text)
 
+    def test_stats_project_line(self):
+        from ticketd import projects
+        now = time.time()
+        self.assertNotIn("项目档案", self.metrics.stats(self.con, 7, now))  # 没有项目不显示
+        projects.create("控制台", ["控制台"], [])
+        projects.create("官网", ["官网"], [])
+        a = self.new_ticket()
+        for _ in range(3):
+            self.metrics.record(self.con, a, "project_merge", "控制台 ready")
+        self.metrics.record(self.con, a, "project_sections_missing", "控制台")
+        text = self.metrics.stats(self.con, 7, now)
+        self.assertIn("项目档案：2 个项目；本期合并 3 次，1 次缺小节", text)
+        self.assertNotIn("档案该整理了", text)
+        path = projects.archive_path("官网")
+        lines = ["- D%d 决定%d（T0001 2026-11-29）" % (i, i) for i in range(1, 42)]
+        path.write_text(path.read_text(encoding="utf-8").replace(
+            "## 已定的决定\n", "## 已定的决定\n" + "\n".join(lines) + "\n", 1), encoding="utf-8")
+        text = self.metrics.stats(self.con, 7, now)
+        self.assertIn("档案该整理了：官网（有效决定 41 条）", text)
+
+    def test_stats_code_cost_line(self):
+        now = time.time()
+        self.assertNotIn("写代码单", self.metrics.stats(self.con, 7, now))
+        for i, c in enumerate((1.0, 3.0)):
+            tid = self.new_ticket(message="om_c%d" % i)
+            self.con.execute("UPDATE tickets SET cat='code', cost_usd=? WHERE id=?", (c, tid))
+        other = self.new_ticket(message="om_d")
+        self.con.execute("UPDATE tickets SET cat='doc', cost_usd=9 WHERE id=?", (other,))
+        self.assertIn("写代码单：2 张，平均每张 $2.00", self.metrics.stats(self.con, 7, now))
+
     def test_backfill_from_stream(self):
         tid = self.new_ticket()
         wd = Path(self.core.get(self.con, tid)["workdir"])

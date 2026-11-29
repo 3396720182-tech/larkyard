@@ -74,7 +74,7 @@ ticket telemetry off         # 关闭，并删除本机的匿名 ID 和还没发
 | `rounds_per_ticket` | `1` `2-3` `4-10` `>10` | 当天有轮次结束的工单各自累计到第几轮 |
 | `ctx_tokens` | `<50k` `50-150k` `150-400k` `>400k` | 每轮上下文峰值的区间计数 |
 | `concurrency_max` | 整数 | 当天同时在跑的最大工单数 |
-| `events` | `stall_flag` `stall_interrupt` `stall_abort` `outage_start` `api_error` `run_requested` `run_approved` `delivery_dead` `media_stuck` `card_giveup` `compact` `compact_failed` `other` | 关键事件计数 |
+| `events` | `stall_flag` `stall_interrupt` `stall_abort` `outage_start` `api_error` `run_requested` `run_approved` `delivery_dead` `media_stuck` `card_giveup` `compact` `compact_failed` `other` | 关键事件计数（项目档案的 `project_*` 事件不计入） |
 | `model_errors` | `balance` `auth` `rate_limit` `overloaded` `network` `server_5xx` `client_4xx` `other` | 模型接口错误归类 |
 | `lark_errors` | `230001` `230002` `230011` `230025` `99992361` `rate_limit` `network` `api_other` `other` | 飞书 / lark-cli 发送失败归类 |
 | `needs_user` | `blocked` `waiting` `ask` | 需要你的次数 |

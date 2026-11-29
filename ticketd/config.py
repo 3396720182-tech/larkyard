@@ -87,6 +87,11 @@ def workroot() -> Path:
     return Path(_env("TICKETD_WORKROOT", str(Path.home() / "larkyard-tickets"))).expanduser()
 
 
+def projects_dir() -> Path:
+    """项目档案的根（每个项目一个子目录，里面是 档案.md）。"""
+    return Path(_env("TICKETD_PROJECTS", str(workroot() / "项目"))).expanduser()
+
+
 def claude_bin() -> str:
     return _env("TICKETD_CLAUDE", "claude")
 

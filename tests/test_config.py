@@ -44,3 +44,12 @@ class ConfigTest(TicketdTestCase):
             self.new_ticket(sender="ou_anyone")
         self.assertIn("TICKETD_OWNER", str(cm.exception))
         self.assertEqual(self.new_ticket(), "T0001")  # 不带 --sender（终端里手动派单）不受影响
+
+
+class ProjectsDirTest(TicketdTestCase):
+    def test_project_dir_default_and_override(self):
+        from ticketd import config
+        os.environ.pop("TICKETD_PROJECTS", None)
+        self.assertEqual(config.projects_dir(), config.workroot() / "项目")
+        os.environ["TICKETD_PROJECTS"] = "~/elsewhere"
+        self.assertEqual(config.projects_dir(), config.Path.home() / "elsewhere")

@@ -45,6 +45,7 @@ def build_parser() -> argparse.ArgumentParser:
     n.add_argument("--sender")
     n.add_argument("--cat", help="大类（用量统计用，7 选 1：%s）；不给或认不出时本机按关键词判断" % " / ".join(
         "%s=%s" % (k, usage.CAT_TEXT[k]) for k in usage.CATS))
+    n.add_argument("--project", help="归入哪个项目（项目名，或 none = 不归入；不给时按关键词和授权目录自动匹配）")
     n.add_argument("--executor", choices=executors.NAMES,
                    help="worker 用哪个 agent（默认 TICKETD_EXECUTOR，未设为 claude）")
 
@@ -74,6 +75,22 @@ def build_parser() -> argparse.ArgumentParser:
     g.add_argument("--local-net", action="store_true", help="放开本机网络：连本机端口、在本机监听（只对 Claude 单生效）")
     g.add_argument("--socket", help="放开一个 unix socket 路径（如 /var/run/docker.sock；只对 Claude 单生效）")
     sub.add_parser("ls")
+    pj = sub.add_parser("project", help="项目档案：new / ls / show / import / set")
+    pjs = pj.add_subparsers(dest="action", required=True)
+    pn = pjs.add_parser("new", help="登记一个项目")
+    pn.add_argument("name")
+    pn.add_argument("--keyword", action="append", default=[], help="匹配关键词（至少一个，每个 ≥ 2 个字符）")
+    pn.add_argument("--dir", action="append", default=[], help="项目目录（绝对路径，可多个）")
+    pjs.add_parser("ls", help="列出项目")
+    ps = pjs.add_parser("show", help="打印档案全文")
+    ps.add_argument("name")
+    pt = pjs.add_parser("set", help="改一张单的归属：项目名，或 none = 移出项目")
+    pt.add_argument("name")
+    pt.add_argument("--ticket", default=os.environ.get("TICKETD_TICKET"))
+    pi = pjs.add_parser("import", help="从文件导入档案")
+    pi.add_argument("name")
+    pi.add_argument("file")
+    pi.add_argument("--replace", action="store_true", help="覆盖已有项目")
     dr = sub.add_parser("doctor", help="配置自检：当前环境和守护进程看到的配置是否一致、主用户、心跳")
     dr.add_argument("--dm", action="store_true", help="让守护进程按它自己的配置真的私信你一条，等它发完报结果")
     st = sub.add_parser("stats", help="最近几天的运行概况（成本、需要你的次数、失败、事件）")
@@ -147,10 +164,39 @@ def _with_warning(out: str) -> str:
 
 
 def cmd_new(con, a) -> str:
+    from . import projects
+    project, tied = projects.resolve(a.project, a.title, _text(a, "request"), a.note, a.grant)
     tid = core.create_ticket(con, chat_id=a.chat, message_id=a.message, title=a.title, slug=a.slug,
                              request_text=_text(a, "request"), ack_text=a.ack, note=a.note,
-                             grant_paths=a.grant, sender=a.sender, executor=a.executor, cat=a.cat)
-    return _with_warning(templates.ack_message(tid, a.title))
+                             grant_paths=a.grant, sender=a.sender, executor=a.executor, cat=a.cat,
+                             project=project)
+    out = templates.ack_message(tid, a.title)
+    if project:
+        out += "\n归入项目：%s（不对就说「不是这个项目」或「归到 <别的项目>」）" % project
+    elif tied:
+        out += "\n可能属于项目 %s，没有归入（要归入就说「归到 <名>」）" % " / ".join(tied)
+    return _with_warning(out)
+
+
+def cmd_project(con, a) -> str:
+    from . import projects
+    if a.action == "new":
+        path = projects.create(a.name, a.keyword, a.dir)
+        return "已登记项目「%s」：%s" % (a.name, path)
+    if a.action == "ls":
+        return "\n".join("%s 版本 %s 关键词 %s" % (p["name"], p["version"], "、".join(p["keywords"]) or "无")
+                         for p in projects.all_projects())
+    if a.action == "show":
+        try:
+            return projects.archive_path(a.name).read_text(encoding="utf-8").rstrip("\n")
+        except (OSError, UnicodeDecodeError):
+            raise core.TicketError("没有项目「%s」" % a.name)
+    if a.action == "set":
+        if not a.ticket:
+            raise core.TicketError("缺少 --ticket（或环境变量 TICKETD_TICKET）")
+        return projects.reassign(con, a.ticket, None if a.name == "none" else a.name)
+    path = projects.import_archive(con, a.name, a.file, a.replace)
+    return "已导入项目「%s」：%s" % (a.name, path)
 
 
 def cmd_send(con, a) -> str:
@@ -603,10 +649,21 @@ def cmd_show(con, a) -> str:
 COMMANDS = {
     "new": cmd_new, "send": cmd_send, "lookup": cmd_lookup, "report": cmd_report,
     "stop": cmd_stop, "hold": cmd_hold, "release": cmd_release, "restart": cmd_restart, "approve": cmd_approve, "grant": cmd_grant,
-    "ls": cmd_ls, "show": cmd_show, "stats": cmd_stats, "doctor": cmd_doctor,
+    "project": cmd_project, "ls": cmd_ls, "show": cmd_show, "stats": cmd_stats, "doctor": cmd_doctor,
     "telemetry": cmd_telemetry, "update": cmd_update, "enroll": cmd_enroll, "console": cmd_console, "diag": cmd_diag,
     "setup": cmd_setup, "bridge": cmd_bridge,
 }
+
+
+def _check_project_result(workdir: str, archive: str) -> None:
+    """属于项目的工单报 ready 前检查结果.md；档案读不了时只提示、不拦。"""
+    from . import projects
+    try:
+        projects.parse(Path(archive).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        print("提示：读不了项目档案 %s，跳过检查" % archive, file=sys.stderr)
+        return
+    projects.check_result(Path(workdir) / "结果.md", Path(archive), os.environ.get("TICKETD_TICKET"))
 
 
 def main(argv=None) -> int:
@@ -619,12 +676,24 @@ def main(argv=None) -> int:
             workdir = os.path.dirname(spool.rstrip("/"))
             if args.status != "progress":
                 core.check_media_artifacts(workdir, args.artifact)
+            archive = os.environ.get("TICKETD_PROJECT_ARCHIVE")
+            if args.status == "ready" and archive:
+                _check_project_result(workdir, archive)
             run = core.read_run_script(workdir, args.run) if args.run else None
             core.write_spool(spool, args.status, args.summary, args.artifact, args.ask, run)
             print("已记录汇报：%s" % args.status)
             if run:
                 print("沙箱外执行的申请已登记（%s）。现在结束本轮：用户批准后 ticketd 会执行它，"
                       "退出码和输出会作为下一轮的输入交给你。" % run["path"])
+            return 0
+        if args.cmd == "project" and args.action == "set" and spool:
+            # worker 沙箱内：只登记申请，不开库；ticketd 收件时执行。项目目录沙箱里读得到：先查档案在不在，免得静默失败
+            if args.name != "none":
+                from . import projects
+                if not projects.archive_path(args.name).is_file():
+                    raise core.TicketError("没有项目「%s」：先请用户建项目" % args.name)
+            core.write_spool_project(spool, args.name)
+            print("已登记改归属，ticketd 收件后生效")
             return 0
         if args.cmd == "migrate":
             # 在打开数据库之前：--dry-run 不能改库，旧守护进程可能还在跑

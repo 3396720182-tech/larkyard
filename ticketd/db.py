@@ -116,6 +116,7 @@ MIGRATIONS = [
     ("events", "code", "TEXT NOT NULL DEFAULT ''"),
     ("events", "seconds", "REAL"),                                # 媒体上传 / 导入用了多久
     ("events", "size", "INTEGER"),                                # 媒体文件多大（字节）
+    ("tickets", "project", "TEXT"),                               # 归入的项目名（NULL = 不属于任何项目）：建单时定
     ("tickets", "cat", "TEXT"),                                   # 大类代号（usage.CATS）：建单时定，用量统计只读这一列
 ]
 
