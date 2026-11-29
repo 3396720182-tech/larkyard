@@ -315,6 +315,17 @@ def run_purpose(script: str) -> str:
     return short(out[0].rstrip("。；;"), 80) if out else ""
 
 
+def run_prior_line(run: dict) -> str:
+    """和之前批准过的脚本比对的一句提示（只是提示，仍要用户批准）；没有可比的返回空串。"""
+    p = run.get("prior")
+    if not p:
+        return ""
+    if p.get("kind") == "same":
+        return "与 %s 的 R%s（%s 批准）完全一致" % (p["ticket_id"], p["id"],
+                                                  time.strftime("%m-%d", time.localtime(p["approved_at"])))
+    return "与本单 R%s 同名但内容有改动，请看完再批" % p["id"]
+
+
 def run_elements(run: dict) -> list:
     """沙箱外执行申请（T0057 调整）：只露一句「要做什么」（脚本开头的注释）和批准后会发生什么；
     完整脚本（worker 写的，plain_text，原样含缩进）收进默认收起的面板，想看的人点开看。"""
@@ -322,7 +333,8 @@ def run_elements(run: dict) -> list:
     purpose = run_purpose(script) or "脚本开头没写说明，批准前请展开看完整脚本"
     lines = len(script.splitlines())
     head = "查看完整脚本（R%s · %s · %d 行）" % (run["id"], short(run["path"], 40), lines)
-    return [text("🖥️ 申请在沙箱外执行：" + purpose),
+    prior = run_prior_line(run)
+    return [text("🖥️ 申请在沙箱外执行：" + purpose)] + ([note(prior)] if prior else []) + [
             note("批准后由 ticketd 在工单目录里、沙箱外运行（最长 %d 分钟），输出交回 worker 接着做；"
                  "脚本调用的其他文件以批准时工单目录里的为准。"
                  % max(1, int(run.get("timeout", 1800) // 60))),
@@ -508,6 +520,8 @@ def report_message(ticket_id: str, status: str, summary: str,
             lines.append("👉 需要你：" + ask)
     if run:
         lines.append("🖥️ 申请在沙箱外执行（R%s · %s）：\n%s" % (run["id"], run["path"], run["script"].rstrip()[:9000]))
+        if run_prior_line(run):
+            lines.append("ℹ️ " + run_prior_line(run))
     return "\n".join(lines)
 
 

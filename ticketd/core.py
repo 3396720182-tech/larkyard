@@ -333,6 +333,17 @@ def ingest_spool(con: sqlite3.Connection, ticket_id: str, spool_dir: str, limit:
     return n
 
 
+def _prior_run(con: sqlite3.Connection, ticket_id: str, run_id: int, run: dict) -> Optional[dict]:
+    """只做提示、不改批准流程：脚本内容和之前批准过的某份逐字节一致（任何工单），或本单批准过同名脚本但内容变了。"""
+    same = con.execute("SELECT id, ticket_id, approved_at FROM runs WHERE script=? AND approved_at IS NOT NULL"
+                       " AND id<>? ORDER BY approved_at DESC, id DESC LIMIT 1", (run["script"], run_id)).fetchone()
+    if same:
+        return {"kind": "same", "id": same["id"], "ticket_id": same["ticket_id"], "approved_at": same["approved_at"]}
+    old = con.execute("SELECT id FROM runs WHERE ticket_id=? AND path=? AND approved_at IS NOT NULL AND id<>?"
+                      " ORDER BY approved_at DESC, id DESC LIMIT 1", (ticket_id, run["path"], run_id)).fetchone()
+    return {"kind": "changed", "id": old["id"]} if old else None
+
+
 def add_report(con: sqlite3.Connection, ticket_id: str, status: str, summary: str,
                artifacts: Iterable[str] = (), ask: Optional[str] = None, run: Optional[dict] = None) -> None:
     _validate_report(status, summary, run)
@@ -351,7 +362,7 @@ def add_report(con: sqlite3.Connection, ticket_id: str, status: str, summary: st
         if run is not None:
             run_id = con.execute("INSERT INTO runs(ticket_id, report_id, path, script, created_at) VALUES(?,?,?,?,?)",
                                  (ticket_id, rid, run["path"], run["script"], now)).lastrowid
-            run = dict(run, id=run_id, timeout=config.run_timeout())
+            run = dict(run, id=run_id, timeout=config.run_timeout(), prior=_prior_run(con, ticket_id, run_id, run))
             con.execute("INSERT INTO events(ticket_id, kind, detail, created_at) VALUES(?,?,?,?)",
                         (ticket_id, "run_requested", "R%d %s" % (run_id, run["path"]), now))
         msg = templates.report_message(ticket_id, status, summary, arts, ask, run)
