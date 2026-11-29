@@ -272,6 +272,100 @@ class SpoolTest(TicketdTestCase):
 GOOD = '{"status": "ready", "summary": "ok"}'
 
 
+class SpoolProjectSetTest(TicketdTestCase):
+    def setUp(self):
+        super().setUp()
+        from ticketd import projects
+        projects.create("A", ["甲甲"], [])
+        projects.create("B", ["乙乙"], [])
+        self.tid = self.new_ticket(project="A")
+        self.spool = self.tmp / "spool"
+
+    def proj(self):
+        return self.con.execute("SELECT project FROM tickets WHERE id=?", (self.tid,)).fetchone()[0]
+
+    def test_worker_spool_project_set(self):
+        from ticketd import core
+        core.write_spool_project(str(self.spool), "B")
+        self.assertEqual(core.ingest_spool(self.con, self.tid, str(self.spool)), 1)
+        self.assertEqual(self.proj(), "B")
+        self.assertEqual(list(self.spool.iterdir()), [])
+        ev = self.con.execute("SELECT detail FROM events WHERE kind='project_set'").fetchone()[0]
+        self.assertEqual(ev, "A → B")
+        core.write_spool_project(str(self.spool), "none")
+        core.ingest_spool(self.con, self.tid, str(self.spool))
+        self.assertIsNone(self.proj())
+
+    def test_bad_project_names_become_bad(self):
+        import json
+        from ticketd import core
+        self.spool.mkdir()
+        for i, v in enumerate(["../x", "x" * 41, 5, ""]):
+            (self.spool / ("0000000000000000000%d-1.json" % i)).write_text(
+                json.dumps({"kind": "project_set", "project": v}), encoding="utf-8")
+        self.assertEqual(core.ingest_spool(self.con, self.tid, str(self.spool)), 0)
+        self.assertEqual(len(list(self.spool.glob("*.json.bad"))), 4)
+        self.assertEqual(self.proj(), "A")
+
+    def test_missing_project_marks_bad_and_records_event(self):
+        from ticketd import core
+        core.write_spool_project(str(self.spool), "不存在")
+        self.assertEqual(core.ingest_spool(self.con, self.tid, str(self.spool)), 0)
+        self.assertEqual(len(list(self.spool.glob("*.json.bad"))), 1)
+        self.assertEqual(self.proj(), "A")
+        n = self.con.execute("SELECT COUNT(*) FROM events WHERE kind='project_set_failed'").fetchone()[0]
+        self.assertEqual(n, 1)
+        # 下一轮要让 worker 知道没改成
+        rows = self.con.execute("SELECT text FROM inputs WHERE ticket_id=? AND kind='project_set_failed'"
+                                " AND status='pending'", (self.tid,)).fetchall()
+        self.assertEqual(len(rows), 1)
+        self.assertIn("没改成", rows[0][0])
+        self.assertIn("不存在", rows[0][0])
+
+    def test_oserror_marks_bad_and_records_event(self):
+        from ticketd import core, projects
+        real = projects.reassign
+
+        def boom(*a, **k):
+            raise OSError("disk")
+        projects.reassign = boom
+        try:
+            core.write_spool_project(str(self.spool), "B")
+            self.assertEqual(core.ingest_spool(self.con, self.tid, str(self.spool)), 0)
+        finally:
+            projects.reassign = real
+        self.assertEqual([p.name for p in self.spool.iterdir() if p.name.startswith(".claimed")], [])
+        self.assertEqual(len(list(self.spool.glob("*.json.bad"))), 1)
+        n = self.con.execute("SELECT COUNT(*) FROM events WHERE kind='project_set_failed'").fetchone()[0]
+        self.assertEqual(n, 1)
+
+
+class SpoolProjectSetSqliteTest(TicketdTestCase):
+    def test_sqlite_error_marks_bad_and_batch_continues(self):
+        import sqlite3
+        from ticketd import core, projects
+        projects.create("A", ["甲甲"], [])
+        tid = self.new_ticket(project="A")
+        spool = self.tmp / "spool"
+        core.write_spool_project(str(spool), "A")
+        core.write_spool(str(spool), "progress", "还在做")
+        real = projects.reassign
+
+        def boom(*a, **k):
+            raise sqlite3.OperationalError("locked")
+        projects.reassign = boom
+        try:
+            n = core.ingest_spool(self.con, tid, str(spool))
+        finally:
+            projects.reassign = real
+        self.assertEqual(n, 1)
+        self.assertEqual([p.name for p in spool.iterdir() if p.name.startswith(".claimed")], [])
+        self.assertEqual(len(list(spool.glob("*.json.bad"))), 1)
+        self.assertEqual(core.last_report(self.con, tid)["summary"], "还在做")
+        c = self.con.execute("SELECT COUNT(*) FROM events WHERE kind='project_set_failed'").fetchone()[0]
+        self.assertEqual(c, 1)
+
+
 class SpoolHardenTest(TicketdTestCase):
     def setUp(self):
         super().setUp()

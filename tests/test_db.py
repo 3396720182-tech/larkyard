@@ -19,3 +19,22 @@ class DbTest(TicketdTestCase):
                 self.con.execute("INSERT INTO locks VALUES('/x','T0001')")
                 raise RuntimeError("boom")
         self.assertIsNone(self.con.execute("SELECT * FROM locks").fetchone())
+
+
+class ProjectColumnTest(TicketdTestCase):
+    def test_migration_adds_project_column(self):
+        import sqlite3
+        from ticketd import db
+        old = self.tmp / "old.db"
+        raw = sqlite3.connect(str(old))
+        raw.execute("CREATE TABLE tickets(id TEXT PRIMARY KEY)")
+        raw.commit()
+        raw.close()
+        con = sqlite3.connect(str(old))
+        con.row_factory = sqlite3.Row
+        for t in ("rounds", "outbox", "events"):
+            con.execute("CREATE TABLE %s(id INTEGER)" % t)
+        db._migrate(con)
+        cols = {r["name"] for r in con.execute("PRAGMA table_info(tickets)")}
+        con.close()
+        self.assertIn("project", cols)

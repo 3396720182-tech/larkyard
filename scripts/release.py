@@ -2,7 +2,7 @@
 """Larkyard 的发版工具（openspec add-signed-self-update，格式见 docs/spec.md §11）。只在发布者自己的电脑上跑。
 
   release.py release  --tag v0.3.0 --key <主私钥> --bridge <build_bridge.py 的输出目录> [--min-from 0.2.0] [--notes ...]
-        从 tag 打出可复现的版本包（tag 带 vendor/bridge.lock.json 时必须给 --bridge，放进包的 vendor/bridge/），
+        从 tag 打出可复现的版本包（tag 里有 bridge/ 源码时必须给 --bridge，放进包的 vendor/bridge/；源码本身不进包），
         一次签齐 canary / early / stable 三份清单
   release.py rollback --version 0.2.1 --channel stable --key <主私钥> [--hours 72]
         给已发布过的旧版本签一份回滚清单（有效期默认 72 小时，最长 7 天），不重新打包
@@ -18,6 +18,10 @@
   release.py bundle   --feed <更新源目录> --out <目录> [--channel stable] [--readme <说明文件>]...
         从更新源里取一个通道的当前版本，做成离线升级包 larkyard-<版本>-upgrade/（feed/ + upgrade.sh + 说明）和同名 .zip：
         发布地址打不开时，把 zip 拷到旧机器上，sh upgrade.sh [--dry-run] 升级已经在跑的旧安装（放在任何路径都行）
+
+  release.py ship     --tag v0.3.0 --key <主公钥.pub> --console <控制台仓库> [--bridge <目录>] [--keep 3] [--dry-run]
+        日常发版一条命令：预检 → 构建 bridge（没给 --bridge 时；同一份源码已构建过就复用）→ 签名（已签过就复用）→ 发布 stable → 裁剪更新源并用控制台的 package.sh 打包
+        → 部署 → 台账 → 核对 healthz 和线上清单；做过的步骤重跑时跳过（spec §11「一条命令发版上线」）
 
 签名用 `ssh-keygen -Y sign -n larkyard-release`，只接受 Ed25519（含硬件密钥 ed25519-sk）；--key 给 .pub 时用 ssh-agent 里的私钥。
 本工具不读、不复制、不记录私钥内容，也没有在服务器上签名的模式。
@@ -90,29 +94,46 @@ def check_clean(repo: Path) -> None:
         raise ReleaseError("工作树有未提交的改动，先提交或还原")
 
 
-def bridge_files(repo: Path, commit: str, bridge_dir) -> list:
-    """tag 带 vendor/bridge.lock.json 时：核对 --bridge 目录（BRIDGE.json 的提交 = 锁文件、tree_sha256 = 实际内容），
-    返回 [(包内相对路径, 权限, 内容)]，放到 vendor/bridge/ 下。tag 没有锁文件时不能给 --bridge。"""
+BRIDGE_SOURCE = "bridge/"   # 仓库里的 bridge 源码（T0112 起）：发版包只带 build_bridge.py 构建出的 vendor/bridge/
+
+
+def _bridge_want(repo: Path, commit: str) -> "str | None":
+    """这个 tag 要求的 bridge 标识（BRIDGE.json 的 commit）：有 bridge/ 源码时是它的 git 树对象号；
+    更早的 tag 用 vendor/bridge.lock.json 里 fork 的提交号；都没有返回 None（不打包 bridge）。"""
+    try:
+        tree = _git(repo, "rev-parse", "--verify", "--quiet", "%s:bridge" % commit).strip()
+        if _git(repo, "cat-file", "-t", tree).strip() == "tree":
+            return tree
+    except ReleaseError:
+        pass
     try:
         raw = _git(repo, "show", "%s:vendor/bridge.lock.json" % commit)
     except ReleaseError:
-        raw = None
+        return None
     try:
-        lock = json.loads(raw) if raw is not None else None
+        lock = json.loads(raw)
     except ValueError as e:
         raise ReleaseError("vendor/bridge.lock.json 不是合法的 JSON：%s" % e)
-    if lock is None:
+    return str((lock or {}).get("commit") or "")
+
+
+def bridge_files(repo: Path, commit: str, bridge_dir) -> list:
+    """tag 带 bridge 时：核对 --bridge 目录（BRIDGE.json 的 commit = 这个 tag 的 bridge/ 树对象号（老 tag 是锁文件里的提交）、
+    tree_sha256 = 实际内容），返回 [(包内相对路径, 权限, 内容)]，放到 vendor/bridge/ 下。tag 不带 bridge 时不能给 --bridge。"""
+    want = _bridge_want(repo, commit)
+    if want is None:
         if bridge_dir:
-            raise ReleaseError("这个 tag 没有 vendor/bridge.lock.json，不能打包 bridge")
+            raise ReleaseError("这个 tag 里没有 bridge/ 源码，不能打包 bridge")
         return []
     if not bridge_dir:
-        raise ReleaseError("这个 tag 要打包 bridge：先 scripts/build_bridge.py --out <目录>，再加 --bridge <目录>")
+        raise ReleaseError("这个 tag 要打包 bridge：先 scripts/build_bridge.py --ref <tag> --out <目录>，再加 --bridge <目录>")
     d = Path(bridge_dir)
     info = _bridge.bridge_info(d)
     if not info:
         raise ReleaseError("%s 里没有有效的 BRIDGE.json" % d)
-    if info.get("commit") != lock.get("commit"):
-        raise ReleaseError("bridge 目录是提交 %s 构建的，锁文件要的是 %s" % (info.get("commit"), lock.get("commit")))
+    if info.get("commit") != want:
+        raise ReleaseError("bridge 目录是从 %s 构建的，这个 tag 的 bridge 源码是 %s（用 build_bridge.py --ref <tag> 重新构建）"
+                           % (info.get("commit"), want))
     try:
         actual = _bridge.tree_digest(d)
     except _bridge.BridgeError as e:
@@ -132,7 +153,7 @@ def bridge_files(repo: Path, commit: str, bridge_dir) -> list:
 
 
 def build_package(repo: Path, commit: str, version: str, mtime: int, extra=()) -> bytes:
-    """只含该提交里被跟踪的文件（加上 extra：打包的 bridge）；固定 mtime（提交时间）、属主、权限和排序，
+    """只含该提交里被跟踪的文件（bridge/ 源码除外；加上 extra：构建好的 bridge）；固定 mtime（提交时间）、属主、权限和排序，
     gzip 头不带时间：同一 tag、同一 bridge 两次打包字节相同。"""
     prefix = "larkyard-%s" % version
     entries = []
@@ -140,6 +161,8 @@ def build_package(repo: Path, commit: str, version: str, mtime: int, extra=()) -
         if not line:
             continue
         meta, path = line.split("\t", 1)
+        if path.startswith(BRIDGE_SOURCE):
+            continue  # 源码不进包：客户端只用构建好的 vendor/bridge/
         mode, typ, obj = meta.split()
         if typ != "blob" or mode not in ("100644", "100755"):
             raise ReleaseError("不支持打包链接或子模块：%s" % path)
@@ -560,6 +583,354 @@ def cmd_unpublish_pause(a) -> list:
     return ["已撤下暂停标记"]
 
 
+# ---------- ship：发版 + 部署一条命令（spec §11.x） ----------
+class ShipOps:
+    """ship 用到的外部命令（ssh-add / ssh / scp / curl / bash）。单测换成假的，不碰真实服务器。"""
+
+    def run(self, argv, cwd=None) -> tuple:
+        try:
+            p = subprocess.run([str(x) for x in argv], cwd=None if cwd is None else str(cwd), capture_output=True,
+                               text=True, stdin=subprocess.DEVNULL, timeout=900)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            return 127, "", str(e)
+        return p.returncode, p.stdout, p.stderr
+
+    def sleep(self, seconds: float) -> None:
+        time.sleep(seconds)
+
+    def build_bridge(self, repo: Path, ref: str, out: Path) -> dict:
+        """等同 scripts/build_bridge.py --ref <ref> --out <out>，只是取 --repo 指定的仓库（要 git、Node、pnpm）。"""
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import build_bridge
+        try:
+            return build_bridge.build(out, state_home() / "bridge-build", ref, repo=repo)
+        except build_bridge.BuildError as e:
+            raise ReleaseError("构建 bridge 失败：%s" % e)
+
+
+def make_ship_ops() -> ShipOps:
+    return ShipOps()
+
+
+def _pkg_version(name: str):
+    m = re.fullmatch(r"larkyard-(\d+(?:\.\d+)*)\.tar\.gz", name)
+    return tuple(int(x) for x in m.group(1).split(".")) if m else None
+
+
+def trim_feed(feed: Path, dest: Path, keep: int) -> list:
+    """把更新源拷一份到 dest，packages/ 里只留按版本号最新的 keep 个包，再加上任何通道清单正指向的包
+    （控制台包有 50MB 上限，全量更新源放不下）。原更新源不动。返回留下的包名（排好序）。"""
+    dest.mkdir(parents=True)
+    for entry in feed.iterdir():
+        if entry.name == "packages":
+            continue
+        if entry.is_dir():
+            shutil.copytree(str(entry), str(dest / entry.name), copy_function=shutil.copyfile)
+        else:
+            shutil.copyfile(str(entry), str(dest / entry.name))
+    names = [p.name for p in (feed / "packages").iterdir() if p.is_file() and _pkg_version(p.name)] \
+        if (feed / "packages").is_dir() else []
+    kept = set(sorted(names, key=_pkg_version)[-keep:] if keep > 0 else [])
+    for m in feed.glob("channels/*/manifest.json"):
+        try:
+            pkg = json.loads(m.read_text(encoding="utf-8")).get("package")
+        except (OSError, ValueError):
+            continue
+        if pkg in names:
+            kept.add(pkg)
+    (dest / "packages").mkdir()
+    for n in sorted(kept):
+        shutil.copyfile(str(feed / "packages" / n), str(dest / "packages" / n))  # 不带扩展属性
+    return sorted(kept)
+
+
+def _env_file(path: Path) -> dict:
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return {}
+    out = {}
+    for line in text.splitlines():
+        if "=" in line and not line.lstrip().startswith("#"):
+            k, v = line.split("=", 1)
+            out[k.strip()] = _env_value(v)
+    return out
+
+
+def _env_value(v: str) -> str:
+    """shell 风格的值：引号里原样；不在引号里时，前面有空白的 # 起是行尾注释（abc#def 里的 # 不是）。"""
+    v = v.strip()
+    if v[:1] in ("'", '"'):
+        end = v.find(v[0], 1)
+        if end > 0:
+            return v[1:end]
+    m = re.search(r"\s#", v)
+    return (v[:m.start()] if m else v).strip()
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(str(path), "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+class _Server:
+    """经部署通道（deploy 用户 + sudo larkyard-deploy，控制台仓库 deploy/README.md）操作控制台服务器。"""
+
+    SSH_OPTS = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=20"]
+
+    def __init__(self, ops, ip: str, url: str):
+        self.ops, self.target, self.url = ops, "deploy@" + ip, url
+
+    def ssh(self, *remote) -> tuple:
+        return self.ops.run(["ssh"] + self.SSH_OPTS + [self.target] + list(remote))
+
+    def status(self) -> str:
+        code, out, err = self.ssh("sudo", "larkyard-deploy", "status")
+        m = re.search(r"^当前版本：(\S+)", out, re.M)
+        if code != 0 or not m:
+            raise ReleaseError("读不到服务器上的控制台版本（部署钥匙、出口 IP 或服务器有问题）：%s" % (err or out).strip()[:300])
+        return m.group(1)
+
+    def journal_errors(self) -> list:
+        code, out, _ = self.ssh("journalctl", "--no-pager", "-u", "larkyard-console", "--since", "-3min")
+        return [l for l in out.splitlines() if re.search(r"error|traceback|exception", l, re.I)][-20:]
+
+    def upload(self, *files: Path) -> None:
+        code, out, err = self.ops.run(["scp"] + self.SSH_OPTS + [str(f) for f in files] + [self.target + ":incoming/"])
+        if code != 0:
+            raise ReleaseError("上传控制台包失败：%s" % (err or out).strip()[:300])
+
+    def install(self, version: str) -> None:
+        code, out, err = self.ssh("sudo", "larkyard-deploy", "install", version)
+        if code != 0:
+            raise ReleaseError("部署失败：%s\n%s" % ((err or out).strip()[:300], "\n".join(self.journal_errors())))
+
+    def healthz(self) -> str:
+        code, out, _ = self.ops.run(["curl", "-s", "-o", "/dev/null", "-w", "%{http_code}", "--max-time", "15",
+                                     self.url + "/healthz"])
+        return out.strip() if code == 0 else "连不上"
+
+    def live_stable(self) -> dict:
+        code, out, _ = self.ops.run(["curl", "-s", "--max-time", "15",
+                                     self.url + "/api/v1/updates/channels/stable/manifest.json"])
+        try:
+            doc = json.loads(out) if code == 0 else {}
+        except ValueError:
+            doc = {}
+        return doc if isinstance(doc, dict) else {}
+
+
+def _ship_preflight(a, ops) -> dict:
+    """只读核对，任何一项不过都不签名、不动更新源和服务器。"""
+    repo = Path(a.repo).resolve()
+    key = Path(a.key).expanduser()
+    check_key(key)
+    check_clean(repo)
+    version, commit, _ = tag_version(repo, a.tag)
+    head = _git(repo, "rev-parse", "HEAD").strip()
+    if commit != head:
+        raise ReleaseError("标签 %s（%s）不是当前 HEAD（%s）：在发版提交上运行" % (a.tag, commit[:7], head[:7]))
+    remote = _git(repo, "ls-remote", "origin", "refs/heads/main").split()
+    if not remote:
+        raise ReleaseError("读不到 origin/main")
+    if remote[0] != head:
+        def on_remote():
+            return subprocess.run(["git", "-C", str(repo), "merge-base", "--is-ancestor", head, remote[0]],
+                                  capture_output=True).returncode == 0
+        # 发版之后别人又推过：远端的提交本地还没有，判断不了祖先关系，先 fetch 一次（只更新 origin/main）
+        if not on_remote() and subprocess.run(["git", "-C", str(repo), "cat-file", "-e", remote[0] + "^{commit}"],
+                                              capture_output=True).returncode != 0:
+            subprocess.run(["git", "-C", str(repo), "fetch", "-q", "origin", "main"], capture_output=True)
+        if not on_remote():
+            raise ReleaseError("发版提交 %s 还没推到 origin/main（远端是 %s）：先推送（标签一起推）" % (head[:7], remote[0][:7]))
+    code, out, _ = ops.run(["ssh-add", "-l", "-E", "sha256"])
+    agent = {parts[1] for parts in (l.split() for l in out.splitlines()) if len(parts) > 1}
+    if key.suffix == ".pub" and _fp(key) not in agent:
+        raise ReleaseError("签名钥匙 %s 不在 ssh-agent 里：先 ssh-add 主私钥" % key)
+    dkey = Path(a.deploy_key).expanduser()
+    try:
+        dfp = updsig.fingerprint(updsig.parse_pubkey(dkey.read_text(encoding="utf-8")))
+    except (OSError, ValueError) as e:
+        raise ReleaseError("读不了部署钥匙的公钥 %s：%s" % (dkey, e))
+    if dfp not in agent:
+        raise ReleaseError("部署钥匙（%s）不在 ssh-agent 里：先 ssh-add -t 3600 %s" % (dfp, str(dkey)[:-4] if
+                                                                                 str(dkey).endswith(".pub") else dkey))
+    console = Path(a.console).expanduser().resolve()
+    if not (console / "scripts" / "package.sh").is_file():
+        raise ReleaseError("%s 不是控制台仓库（没有 scripts/package.sh）" % console)
+    env = _env_file(console / "deploy.local.env")
+    ip = env.get("ECS_PUBLIC_IP", "")
+    if not re.fullmatch(r"[0-9]{1,3}(\.[0-9]{1,3}){3}", ip):
+        raise ReleaseError("%s 里读不到 ECS_PUBLIC_IP" % (console / "deploy.local.env"))
+    url = (a.url or ("https://" + env["CONSOLE_DOMAIN"] if env.get("CONSOLE_DOMAIN") else "")).rstrip("/")
+    if not url.startswith("https://"):
+        raise ReleaseError("不知道控制台地址：在 deploy.local.env 里写 CONSOLE_DOMAIN，或者加 --url https://<域名>")
+    server_dir = state_home() / "server"
+    ledger = _env_file(server_dir / "current.env")
+    if not ledger.get("VERSION"):
+        raise ReleaseError("没有部署台账 %s：第一次部署按控制台仓库 deploy/README.md 手工做" % (server_dir / "current.env"))
+    bridge_want = _bridge_want(repo, commit)
+    if a.bridge:
+        info = _bridge.bridge_info(Path(a.bridge).expanduser()) or {}
+        if bridge_want is None:
+            raise ReleaseError("这个 tag 里没有 bridge/ 源码，不能给 --bridge")
+        if info.get("commit") != bridge_want:
+            raise ReleaseError("--bridge %s 不是从这个 tag 的 bridge/ 源码构建的（它的 BRIDGE.json 记 %s，tag 里是 %s）："
+                               "去掉 --bridge 让 ship 自己构建，或者 build_bridge.py --ref %s 重新构建"
+                               % (a.bridge, info.get("commit") or "无", bridge_want, a.tag))
+    srv = _Server(ops, ip, url)
+    cur = srv.status()
+    if cur != ledger["VERSION"]:
+        raise ReleaseError("服务器上是 %s，台账记的是 %s：有人绕过台账部署过，先核对再发" % (cur, ledger["VERSION"]))
+    return {"repo": repo, "key": key, "version": version, "commit": commit, "console": console, "srv": srv,
+            "server_dir": server_dir, "ledger": ledger, "current": cur, "bridge_want": bridge_want}
+
+
+def _ship_bridge_dir(a, s) -> "tuple":
+    """签名要用的 bridge 构建目录：(目录或 None, 是否已经就绪)。给了 --bridge 用它（预检核对过）；
+    没给就用 $LARKYARD_RELEASE_HOME/bridge-out-<版本>，里面已经是这份源码的构建才算就绪。"""
+    if s["bridge_want"] is None:
+        return None, True
+    if a.bridge:
+        return Path(a.bridge).expanduser(), True
+    d = state_home() / ("bridge-out-%s" % s["version"])
+    return d, (_bridge.bridge_info(d) or {}).get("commit") == s["bridge_want"]
+
+
+def _signed_stable(out: Path, version: str, commit: str):
+    p = out / "signed" / version / "stable.json"
+    if not p.is_file():
+        return None
+    doc = json.loads(p.read_text(encoding="utf-8"))
+    if doc.get("commit") != commit:
+        raise ReleaseError("%s 是提交 %s 签的，标签现在指向 %s：标签被移动过，先核对" % (p, str(doc.get("commit"))[:7],
+                                                                           commit[:7]))
+    return doc
+
+
+def _seq_of(path: Path):
+    try:
+        return json.loads(path.read_text(encoding="utf-8")).get("seq")
+    except (OSError, ValueError):
+        return None
+
+
+def cmd_ship(a) -> list:
+    ops = make_ship_ops()
+    out, feed = Path(a.out), Path(a.feed).expanduser()
+
+    def say(s):
+        print(s, flush=True)
+
+    s = _ship_preflight(a, ops)
+    version, srv = s["version"], s["srv"]
+    say("预检通过：Larkyard %s（提交 %s），服务器 %s 和台账一致" % (version, s["commit"][:7], s["current"]))
+    doc = _signed_stable(out, version, s["commit"])
+    feed_seq = _seq_of(feed / "channels" / "stable" / "manifest.json")
+    live = srv.live_stable()
+    is_live = bool(doc) and (live.get("version"), live.get("seq")) == (version, doc["seq"])
+
+    bdir, bready = _ship_bridge_dir(a, s)
+    if a.dry_run:
+        if not doc and bdir is not None:
+            say("0 bridge：" + ("复用 %s" % bdir if bready else "将从 %s 的 bridge/ 源码构建 bridge 到 %s" % (a.tag, bdir)))
+        say("1 签名：" + ("已签过（stable 序号 %d），复用" % doc["seq"] if doc else "将签 canary / early / stable 三份清单"))
+        say("2 发布 stable：" + ("已发布" if doc and feed_seq == doc["seq"] else "将发布到 %s" % feed))
+        if is_live:
+            say("3～5 打包、部署、台账：线上 stable 已经是 %s（序号 %d），已上线，会跳过" % (version, doc["seq"]))
+        else:
+            say("3 裁剪更新源（最近 %d 个包）并用控制台仓库 package.sh 打包" % a.keep)
+            say("4 部署：上传控制台包、sudo larkyard-deploy install")
+            say("5 台账：current.env、history.log、备份控制台包")
+        say("6 核对：healthz、线上 stable 清单")
+        say("（--dry-run：什么都没改）")
+        return []
+
+    if doc:
+        say("1 签名：已签过（stable 序号 %d），复用" % doc["seq"])
+    else:
+        if bdir is not None and bready:
+            say("0 bridge：复用 %s" % bdir)
+        elif bdir is not None:
+            info = ops.build_bridge(s["repo"], a.tag, bdir)
+            say("0 bridge：已从 %s 的 bridge/ 源码构建（%s）→ %s" % (a.tag, info.get("version"), bdir))
+        for line in cmd_release(argparse.Namespace(repo=str(s["repo"]), out=str(out), key=str(s["key"]), tag=a.tag,
+                                                   min_from=a.min_from, notes=a.notes,
+                                                   bridge=None if bdir is None else str(bdir))):
+            say("  " + line)
+        doc = _signed_stable(out, version, s["commit"])
+        say("1 签名：完成（stable 序号 %d）" % doc["seq"])
+    signed = out / "signed" / version / "stable.json"
+    if feed_seq == doc["seq"]:
+        say("2 发布 stable：已发布")
+    else:
+        cmd_publish(argparse.Namespace(file=str(signed), to=str(feed), packages=None))
+        say("2 发布 stable：完成（%s）" % feed)
+
+    if is_live:
+        say("3～5 打包、部署、台账：线上 stable 已经是 %s（序号 %d），已上线，跳过" % (version, doc["seq"]))
+    else:
+        import tempfile
+        with tempfile.TemporaryDirectory(prefix="larkyard-ship-") as tmp:
+            kept = trim_feed(feed, Path(tmp) / "feed", a.keep)
+            code, pout, perr = ops.run(["bash", str(s["console"] / "scripts" / "package.sh"), "--feed",
+                                        str(Path(tmp) / "feed")], cwd=s["console"])
+        if code != 0:
+            raise ReleaseError("控制台打包失败：%s" % (perr or pout).strip()[-500:])
+        rel = pout.strip().splitlines()[0].strip()
+        pkg = s["console"] / rel
+        m = re.fullmatch(r"larkyard-console-(.+)\.tar\.gz", pkg.name)
+        if not m or not pkg.is_file():
+            raise ReleaseError("没看懂 package.sh 的输出：%s" % pout.strip()[:300])
+        target = m.group(1)
+        shaf = Path(str(pkg) + ".sha256")
+        if not shaf.is_file() or shaf.read_text(encoding="utf-8").split()[0] != _sha256_file(pkg):
+            raise ReleaseError("控制台包 %s 和它的 .sha256 对不上" % pkg)
+        say("3 打包：%s（带 %s）" % (pkg.name, "、".join(kept)))
+        backup = s["server_dir"] / "packages"
+        backup.mkdir(parents=True, exist_ok=True)
+        for f in (pkg, shaf):
+            if not (backup / f.name).is_file():
+                shutil.copy2(str(f), str(backup / f.name))
+        if srv.status() != target:
+            srv.upload(pkg, shaf)
+            srv.install(target)
+            say("4 部署：%s 已安装" % target)
+        else:
+            say("4 部署：服务器已经是 %s" % target)
+        ledger = _env_file(s["server_dir"] / "current.env")
+        if ledger.get("VERSION") != target:
+            now = time.strftime("%Y-%m-%d %H:%M:%S")
+            gm = re.search(r"-g([0-9a-f]{7})\.", target)
+            release_note = "Larkyard %s（stable 序号 %d）" % (version, doc["seq"])
+            env = "VERSION=%s\nCOMMIT=%s\nPREV=%s\nRELEASE=%s\nDEPLOYED_AT=%s\n" % (
+                target, gm.group(1) if gm else "", ledger.get("VERSION", ""), release_note, now)
+            tmpf = s["server_dir"] / "current.env.tmp"
+            tmpf.write_text(env, encoding="utf-8")
+            os.replace(str(tmpf), str(s["server_dir"] / "current.env"))
+            note = "Larkyard %s 序号 %d%s" % (version, doc["seq"], "；" + a.note if a.note else "")
+            with open(str(s["server_dir"] / "history.log"), "a", encoding="utf-8") as f:
+                f.write("%s %s -> %s（%s）\n" % (now, ledger.get("VERSION", ""), target, note))
+            say("5 台账：已记 %s -> %s" % (ledger.get("VERSION", ""), target))
+        ops.sleep(a.settle)
+
+    say("6 核对：服务器 %s" % srv.status())
+    for line in srv.journal_errors():
+        say("  日志：" + line)
+    h = srv.healthz()
+    if h != "200":
+        raise ReleaseError("部署后 healthz 是 %s（上一版可用 sudo larkyard-deploy 回滚，见控制台仓库 deploy/README.md）" % h)
+    live = srv.live_stable()
+    if (live.get("version"), live.get("seq")) != (version, doc["seq"]):
+        raise ReleaseError("线上 stable 是 %s / 序号 %s，不是刚发的 %s / %d" % (live.get("version"), live.get("seq"),
+                                                                   version, doc["seq"]))
+    say("✅ 已上线：线上 stable = %s（序号 %d），healthz 200" % (version, doc["seq"]))
+    return []
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="release.py", description="Larkyard 发版工具（只在发布者本机运行）")
     p.add_argument("--out", default=None, help="产物目录（默认 $LARKYARD_RELEASE_HOME/out）")
@@ -570,7 +941,7 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--min-from", default="0.0.0", help="最低可升级起点版本")
     r.add_argument("--notes", default="")
     r.add_argument("--repo", default=str(REPO))
-    r.add_argument("--bridge", help="scripts/build_bridge.py 的输出目录（tag 带 vendor/bridge.lock.json 时必须给）")
+    r.add_argument("--bridge", help="scripts/build_bridge.py --ref <tag> 的输出目录（tag 里有 bridge/ 源码时必须给）")
     rb = sub.add_parser("rollback")
     rb.add_argument("--version", required=True)
     rb.add_argument("--channel", required=True)
@@ -602,24 +973,44 @@ def build_parser() -> argparse.ArgumentParser:
     bu.add_argument("--out", dest="bundle_out", required=True, help="升级包放到这个目录下")
     bu.add_argument("--channel", default="stable", choices=("stable", "early", "canary"))
     bu.add_argument("--readme", action="append", help="一起放进升级包根目录的说明文件（可多个）")
+    sh = sub.add_parser("ship", help="签名 → 发布 stable → 裁剪更新源 → 控制台打包 → 部署 → 台账 → 核对")
+    sh.add_argument("--tag", required=True)
+    sh.add_argument("--key", required=True, help="Ed25519 主私钥（或 .pub，私钥在 ssh-agent 里）")
+    sh.add_argument("--bridge", help="已经构建好的 bridge 目录（不给就从 tag 的 bridge/ 源码自己构建，"
+                                     "放在 $LARKYARD_RELEASE_HOME/bridge-out-<版本>）")
+    sh.add_argument("--console", required=True, help="控制台仓库（用它的 scripts/package.sh 和 deploy.local.env）")
+    sh.add_argument("--deploy-key", default=str(Path.home() / ".ssh" / "larkyard_deploy.pub"),
+                    help="部署钥匙的公钥（私钥要临时加载在 ssh-agent 里）")
+    sh.add_argument("--feed", default=None, help="更新源目录（默认 $LARKYARD_RELEASE_HOME/feed）")
+    sh.add_argument("--keep", type=int, default=3, help="控制台包里带最近几个 Larkyard 包（默认 3，控制台包上限 50MB）")
+    sh.add_argument("--url", help="控制台地址（默认 https://<deploy.local.env 的 CONSOLE_DOMAIN>）")
+    sh.add_argument("--note", default="", help="写进部署历史的一句说明")
+    sh.add_argument("--min-from", default="0.0.0")
+    sh.add_argument("--notes", default="")
+    sh.add_argument("--settle", type=float, default=20, help=argparse.SUPPRESS)
+    sh.add_argument("--dry-run", action="store_true", help="只做预检，打印会执行的步骤")
+    sh.add_argument("--repo", default=str(REPO))
     return p
 
 
 COMMANDS = {"release": cmd_release, "rollback": cmd_rollback, "pause": cmd_pause, "rekey": cmd_rekey,
             "publish": cmd_publish, "unpublish-pause": cmd_unpublish_pause, "publish-installer": cmd_publish_installer,
-            "bundle": cmd_bundle}
+            "bundle": cmd_bundle, "ship": cmd_ship}
 
 
 def main(argv=None) -> int:
     a = build_parser().parse_args(argv)
     if a.out is None:
         a.out = str(state_home() / "out")
+    if getattr(a, "feed", "unset") is None:
+        a.feed = str(state_home() / "feed")
     try:
         lines = COMMANDS[a.cmd](a)
     except (ReleaseError, ValueError, OSError) as e:
         print("release: %s" % e, file=sys.stderr)
         return 1
-    print("\n".join(lines))
+    if lines:
+        print("\n".join(lines))
     return 0
 
 

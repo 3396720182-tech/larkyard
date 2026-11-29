@@ -7,7 +7,7 @@ import time
 from pathlib import Path
 from typing import Dict, List, Optional
 
-from . import card as status_card, config, core, db, executors, metrics, procs, safefs, templates, worker
+from . import card as status_card, config, core, db, executors, metrics, procs, safefs, templates, usage, worker
 
 RECOVERY_TEXT = ("服务重启打断了上一轮。先检查工单目录和已发出的消息，确认哪些外部动作已经完成，"
                  "再决定是否重做；不要重复发送或重复创建。")
@@ -156,6 +156,7 @@ class Running:
         self.started_wall = db.now()               # 这一轮（含压缩轮）真实的开始时刻，rounds 表用
         self.compact = False                       # 这是一轮会话压缩（不投递输入、不要求汇报）
         self.compacted = False                     # 看到了 compact_boundary
+        self.cap_pending: Dict[str, str] = {}      # 调用了技能脚本、还没看到结果的工具调用：tool_use_id → 技能名
 
 
 def _halted(r: "Running", t) -> Optional[str]:
@@ -312,8 +313,13 @@ class Scheduler:
     def _launch(self) -> None:
         rows = self.con.execute(
             "SELECT * FROM tickets t WHERE t.state IN ('queued','idle','failed') AND t.retry_at<=? AND t.auto_halted=0"
-            " AND EXISTS(SELECT 1 FROM inputs i WHERE i.ticket_id=t.id AND i.status='pending')"
-            " ORDER BY t.created_at", (db.now(),)).fetchall()
+            " AND EXISTS(SELECT 1 FROM inputs i WHERE i.ticket_id=t.id AND i.status='pending'"
+            # 改归属的输入只在最近一份汇报是 progress（worker 改完归属报 progress 等下一轮）或还没有汇报时才起一轮；
+            # 已做完、在等用户的单留给下一次追问一起送，不为它单独花一轮
+            "   AND (i.kind NOT IN (%s) OR COALESCE((SELECT r.status FROM reports r WHERE r.ticket_id=t.id"
+            "        ORDER BY r.id DESC LIMIT 1), 'progress')='progress'))"
+            " ORDER BY t.created_at" % ",".join("'%s'" % k for k in core.PROJECT_INPUT_KINDS),
+            (db.now(),)).fetchall()
         for t in rows:
             if len(self.running) >= config.max_workers():
                 break
@@ -392,7 +398,7 @@ class Scheduler:
         try:
             # 工单目录对 worker 可写而守护进程不在沙箱里：这里的文件一律经 safefs 打开（不跟随链接、不阻塞）
             workdir.mkdir(parents=True, exist_ok=True)
-            card = worker.compose_card(t, gp, inputs, include_assignment=not t["session_started"])
+            card = worker.compose_card(t, gp, inputs, include_assignment=not t["session_started"], con=self.con)
             n = len(list(workdir.glob(".input-*.md"))) + 1
             card_path = workdir / (".input-%03d-%d.md" % (n, time.time_ns()))
             safefs.create_excl(card_path, card.encode("utf-8"))
@@ -456,6 +462,13 @@ class Scheduler:
         if step:
             r.last_step = step
             r.activity_dirty = True
+        for use_id, cap in usage.tool_calls(ev):  # 能力用量（c3）：只记技能名、成没成、归类码
+            r.cap_pending[use_id] = cap
+        if r.cap_pending:
+            for use_id, ok, code in usage.tool_results(ev):
+                cap = r.cap_pending.pop(use_id, None)
+                if cap:
+                    usage.record_call(self.con, r.ticket_id, cap, ok, code)
         r.ctx_max = max(r.ctx_max, worker.context_tokens(ev))
         if ev.get("type") == "system" and ev.get("subtype") == "compact_boundary":
             r.compacted = True
@@ -780,6 +793,7 @@ class Scheduler:
         # 到期：停止自动调度（auto_halted），但输入照样留好——压缩轮的追问原本就还是 pending，普通轮按重试的规则补上。
         # 原来只标 failed，压缩轮留着的追问让调度器下一拍又选中这张单，一直重试下去（外部评测 P1）。
         # 用户追问「继续」、放开、授权、换会话时清掉 auto_halted，连同留着的输入一起投递
+        metrics.end_outage(self.con, tid, "expired")
         with db.tx(self.con):
             self._requeue_inputs(r, t, add_input)
             core.touch_if(self.con, tid, ("running",), state="failed", pid=None, outage_since=None, auto_halted=1)
@@ -896,6 +910,14 @@ class Scheduler:
         metrics.record(self.con, tid, "compact_failed", detail)
         self.log(r.workdir, "会话压缩没有成功（%s），照常续做" % detail)
 
+    def _project_handoff(self, tid: str, mark: int) -> bool:
+        """本轮报过 progress，且本轮里改归属留下了待投递的输入。"""
+        q = ",".join("?" * len(core.PROJECT_INPUT_KINDS))
+        return bool(self.con.execute(
+            "SELECT 1 FROM reports WHERE ticket_id=? AND id>? AND status='progress' LIMIT 1", (tid, mark)).fetchone()
+            and self.con.execute("SELECT 1 FROM inputs WHERE ticket_id=? AND status='pending' AND kind IN (%s) LIMIT 1"
+                                 % q, (tid,) + core.PROJECT_INPUT_KINDS).fetchone())
+
     def _settle(self, r: Running) -> None:
         tid = r.ticket_id
         if r.compact:
@@ -928,7 +950,14 @@ class Scheduler:
             return
         reports = self.con.execute("SELECT * FROM reports WHERE ticket_id=? AND id>? AND status<>'progress'"
                                    " ORDER BY id", (tid, r.report_mark)).fetchall()
+        if not reports and self._project_handoff(tid, r.report_mark):
+            # worker 改了归属、报 progress 结束本轮（prompts/worker.md）：正常结束，下一轮带上新项目的摘要
+            metrics.end_outage(self.con, tid, "recovered")
+            core.touch_if(self.con, tid, ("running",), state="idle", pid=None, retries=0, retry_at=0, outage_since=None)
+            return
         if reports:
+            # 交上汇报了：模型接口是通的。之前在故障等待里的，记一条「已恢复」（控制台出错记录：持续多久、已恢复，T0109）
+            metrics.end_outage(self.con, tid, "recovered")
             core.touch_if(self.con, tid, ("running",),
                           state="failed" if reports[-1]["status"] == "failed" else "idle",
                           pid=None, retries=0, retry_at=0, outage_since=None)

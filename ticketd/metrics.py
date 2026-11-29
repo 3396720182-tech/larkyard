@@ -11,6 +11,7 @@ import json
 import os
 import statistics
 import time
+from datetime import datetime
 from pathlib import Path
 from typing import List, Optional
 
@@ -25,12 +26,16 @@ EVENT_LABELS = {
     "outage_start": "进入故障等待", "api_error": "模型接口报错", "run_requested": "申请沙箱外执行",
     "run_approved": "批准沙箱外执行", "delivery_dead": "结果没送达", "media_stuck": "媒体任务卡住",
     "card_giveup": "状态卡放弃", "compact": "压缩会话", "compact_failed": "压缩会话失败",
+    "project_merge_failed": "档案合并失败", "project_set": "改工单归属", "project_set_failed": "改工单归属失败",
+    "project_status_skipped": "档案现状未替换", "project_brief_failed": "任务卡读不了档案",
 }
+PROJECT_LINE_KINDS = ("project_merge", "project_sections_missing")  # 已在「项目档案」一行里统计，事件行不再列
 
 # 只为细分统计记的事件（模型接口错误归类、飞书错误码、投递方式、媒体上传）：数量多，不进 ticket stats 的「事件」一行
 # update（自动更新的事件）也在这里：它有自己的 `ticket update status`，匿名统计不读它（统计字段不变）
 # console（控制台接入的事件）同理：入网与否不改变匿名统计的内容
-DETAIL_KINDS = ("model_error", "lark_error", "delivery", "media", "update", "console")
+# outage_end（故障等待结束，T0109）只给控制台的出错记录划出「一次故障」的边界，匿名统计不读它
+DETAIL_KINDS = ("model_error", "lark_error", "delivery", "media", "update", "console", "outage_end")
 
 
 # ---------- 落库 ----------
@@ -45,6 +50,35 @@ def record(con, ticket_id: str, kind: str, detail: str = "", code: str = "",
                     (ticket_id, kind, templates.short(detail, 300), db.now(), code or "", seconds, size))
     except Exception:
         pass
+
+
+# ---------- 故障等待的起止（T0109） ----------
+# 一次故障等待 = 这张单的 outage_start 到下一条 outage_end。outage_end 的 code：recovered（又交上汇报了，模型接口恢复）、
+# expired（到时限还没恢复，记失败）。用户中途追问「继续」会清掉 tickets.outage_since，所以起止按事件算，不看那一列。
+OUTAGE_END_CODES = ("recovered", "expired")
+
+
+def open_outage_since(con, ticket_id: str) -> Optional[float]:
+    """这张单还没结束的那次故障等待从什么时候开始（中途追问后再次进入的不重新起算）；没有在等的返回 None。"""
+    end = con.execute("SELECT COALESCE(MAX(id), 0) FROM events WHERE ticket_id=? AND kind='outage_end'",
+                      (ticket_id,)).fetchone()[0]
+    row = con.execute("SELECT MIN(created_at) FROM events WHERE ticket_id=? AND kind='outage_start' AND id>?",
+                      (ticket_id, end)).fetchone()
+    return row[0] if row and row[0] is not None else None
+
+
+def end_outage(con, ticket_id: str, code: str) -> Optional[float]:
+    """故障等待结束时调用：记一条 outage_end（seconds = 持续多久），返回秒数；没有在等的什么也不做，返回 None。永不抛异常。"""
+    try:
+        since = open_outage_since(con, ticket_id)
+    except Exception:
+        return None
+    if since is None:
+        return None
+    took = max(0.0, db.now() - since)
+    record(con, ticket_id, "outage_end", "故障等待结束（%s），持续 %d 分钟" % (code, int(took // 60)), code=code,
+           seconds=took)
+    return took
 
 
 def kv_get(con, key: str) -> Optional[str]:
@@ -259,6 +293,7 @@ def stats(con, days: float = 7, now: Optional[float] = None) -> str:
     if long_sessions:
         lines.append("会话已很长（每次追问都按整段上下文计费）：" + "，".join(
             "%s 累计 %s" % (x["id"], _usd(x["session_cost"])) for x in long_sessions) + "；可以换新会话或开新单")
+    lines.extend(_project_lines(con, since))
     blocked = q("SELECT COUNT(*) n FROM reports WHERE status IN ('blocked','waiting') AND created_at>=?", since)[0]["n"]
     runs = q("SELECT COUNT(*) n, SUM(status IN ('approved','running','done','interrupted')) a FROM runs"
              " WHERE created_at>=?", since)[0]
@@ -273,7 +308,7 @@ def stats(con, days: float = 7, now: Optional[float] = None) -> str:
         lines.append("失败 %d 次，最近：%s" % (len(fails), "；".join(
             "%s %s" % (f["ticket_id"], templates.short(f["summary"], 40)) for f in fails[:3])))
     ev = q("SELECT kind, COUNT(*) n FROM events WHERE created_at>=? GROUP BY kind ORDER BY n DESC", since)
-    ev = [e for e in ev if e["kind"] not in ("run_requested", "run_approved") + DETAIL_KINDS]
+    ev = [e for e in ev if e["kind"] not in ("run_requested", "run_approved") + DETAIL_KINDS + PROJECT_LINE_KINDS]
     if ev:
         lines.append("事件：" + "，".join("%s %d" % (EVENT_LABELS.get(e["kind"], e["kind"]), e["n"]) for e in ev))
     bridge = bridge_costs(since)
@@ -282,6 +317,10 @@ def stats(con, days: float = 7, now: Optional[float] = None) -> str:
         if hint and any(c >= hint for _, c in bridge):
             line += "。主会话每条消息都按整段历史计费，在那个聊天里发 /new 重开就好（工单不受影响）"
         lines.append(line)
+    fast, main = fast_path_counts(since)
+    if fast or main:
+        lines.append("快速通道：%d 条直接交给 ticketd，主会话收到 %d 条（快速通道占 %.0f%%）" % (
+            fast, main, 100.0 * fast / (fast + main)))
     dead = q("SELECT COUNT(*) n FROM outbox WHERE status='dead' AND created_at>=?", since)[0]["n"]
     alerts = _alerts_since(since)
     lines.append("投递：%s；本机告警 %d 条%s" % ("全部送达" if not dead else "%d 条没送达" % dead, alerts,
@@ -289,17 +328,81 @@ def stats(con, days: float = 7, now: Optional[float] = None) -> str:
     return "\n".join(lines)
 
 
-def bridge_costs(since: float) -> List[tuple]:
-    """主会话（bridge 里做判断和派单的会话）当前的累计成本：[(私聊 / 群聊 N, 美元)]，按 bridge 日志里每轮的 usage 事件
-    （costUsd 是会话累计值，取每个聊天最近一次）。日志是上游的格式：只读，读不到或读不懂就返回空，不影响别的统计。"""
+def _project_lines(con, since: float) -> List[str]:
+    """「项目档案」「写代码单」两行：没有项目 / 窗口里没有写代码单时各自不显示。"""
+    from . import projects
+    out = []
+    projs = projects.all_projects()
+    if projs:
+        n = {k: v for k, v in con.execute("SELECT kind, COUNT(*) FROM events WHERE created_at>=? AND kind IN (?,?)"
+                                          " GROUP BY kind", (since,) + PROJECT_LINE_KINDS)}
+        tidy = []
+        for p in projs:
+            try:
+                text = Path(p["path"]).read_text(encoding="utf-8")
+                live = sum(1 for e in projects.entries(projects.parse(text), "D") if not e["retired"])
+                big = len(text.encode("utf-8")) > projects.TIDY_BYTES
+            except (OSError, UnicodeDecodeError, ValueError):
+                continue
+            if live > projects.TIDY_DECISIONS or big:
+                tidy.append("%s（有效决定 %d 条）" % (p["name"], live))
+        out.append("项目档案：%d 个项目；本期合并 %d 次，%d 次缺小节%s" % (
+            len(projs), n.get("project_merge", 0), n.get("project_sections_missing", 0),
+            "；档案该整理了：" + "、".join(tidy) if tidy else ""))
+    c = con.execute("SELECT COUNT(*) n, COALESCE(SUM(cost_usd),0) c FROM tickets WHERE cat='code' AND created_at>=?",
+                    (since,)).fetchone()
+    if c["n"]:
+        out.append("写代码单：%d 张，平均每张 %s" % (c["n"], _usd(c["c"] / c["n"])))
+    return out
+
+
+def _bridge_logs(since: float) -> List[Path]:
+    """bridge 当前 profile 从 since 那天起的日志文件（bridge-YYYYMMDD.jsonl）；读不到配置就返回空。"""
     try:
         home = os.environ.get("LARK_CHANNEL_HOME") or os.path.expanduser("~/.lark-channel")
         cfg = json.loads(Path(home, "config.json").read_text(encoding="utf-8"))
         logs = Path(home, "profiles", cfg["activeProfile"], "logs")
         day = time.strftime("%Y%m%d", time.localtime(since))
-        files = sorted(p for p in logs.glob("bridge-*.jsonl") if p.stem.split("-")[-1] >= day)
+        return sorted(p for p in logs.glob("bridge-*.jsonl") if p.stem.split("-")[-1] >= day)
     except Exception:
         return []
+
+
+def fast_path_counts(since: float) -> tuple:
+    """工单快速通道（spec §13.x）的效果：(交给 ticketd 的消息数, 进主会话的消息数)，按消息 id 去重。
+    bridge 每条消息先记 intake/enter，快速通道接住的再记 larkyard-fast-path，交给主会话的记 queued；斜杠命令两边都不算。"""
+    fast, main = set(), set()
+    for p in _bridge_logs(since):
+        try:
+            lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            continue
+        for line in lines:
+            if '"larkyard-fast-path"' not in line and '"queued"' not in line:
+                continue
+            try:
+                d = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(d, dict) or d.get("phase") != "intake":
+                continue
+            try:
+                if datetime.fromisoformat(str(d.get("ts"))).timestamp() < since:
+                    continue
+            except ValueError:
+                pass  # 没有能读的时间：按日志文件的日期算
+            mid = d.get("msgId") or line
+            if d.get("event") == "larkyard-fast-path":
+                fast.add(mid)
+            elif d.get("event") == "queued":
+                main.add(mid)
+    return len(fast), len(main - fast)
+
+
+def bridge_costs(since: float) -> List[tuple]:
+    """主会话（bridge 里做判断和派单的会话）当前的累计成本：[(私聊 / 群聊 N, 美元)]，按 bridge 日志里每轮的 usage 事件
+    （costUsd 是会话累计值，取每个聊天最近一次）。日志是上游的格式：只读，读不到或读不懂就返回空，不影响别的统计。"""
+    files = _bridge_logs(since)
     kinds, last = {}, {}
     for p in files:
         try:

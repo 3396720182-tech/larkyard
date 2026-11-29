@@ -87,6 +87,11 @@ def workroot() -> Path:
     return Path(_env("TICKETD_WORKROOT", str(Path.home() / "larkyard-tickets"))).expanduser()
 
 
+def projects_dir() -> Path:
+    """项目档案的根（每个项目一个子目录，里面是 档案.md）。"""
+    return Path(_env("TICKETD_PROJECTS", str(workroot() / "项目"))).expanduser()
+
+
 def claude_bin() -> str:
     return _env("TICKETD_CLAUDE", "claude")
 
@@ -298,6 +303,15 @@ def update_every() -> int:
         return max(600, int(_env("TICKETD_UPDATE_EVERY", "3600")))
     except ValueError:
         return 3600
+
+
+def bridge_idle_minutes() -> int:
+    """新版本带的 bridge 待生效时，bridge 连续这么多分钟没人用（没收到消息、没有在跑的主会话）就由守护进程自动换上
+    （T0112）；0 = 关掉，只在每天 04:07 的重启窗口换。"""
+    try:
+        return max(0, int(_env("TICKETD_BRIDGE_IDLE_MINUTES", "15")))
+    except ValueError:
+        return 15
 
 
 def update_probation() -> int:

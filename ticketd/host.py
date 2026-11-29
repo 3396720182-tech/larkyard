@@ -116,6 +116,41 @@ def exe_argv(name: str, path: str = None) -> list:
                   "或在 config.env 里把对应的 TICKETD_CLAUDE / TICKETD_CODEX / TICKETD_LARK 指向 .exe" % p)
 
 
+def replace(src: str, dst: str, tries: int = 10, wait: float = 0.1) -> None:
+    """os.replace。Windows 上目标正被别的进程打开（没给共享删除权限，比如同时在读档案的 Python、杀毒软件）时
+    会报 PermissionError：等一会儿再试，最多约 1 秒，还不行就照样抛出。其他平台直接 os.replace。"""
+    if not is_windows():
+        os.replace(src, dst)
+        return
+    import time
+    for i in range(tries):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            if i == tries - 1:
+                raise
+            time.sleep(wait)
+
+
+_WIN_RESERVED = {"CON", "PRN", "AUX", "NUL"} | {"COM%d" % i for i in range(1, 10)} | {"LPT%d" % i for i in range(1, 10)}
+
+
+def filename_problem(name: str) -> str:
+    """name 当一级目录名用有什么问题（只查平台限制；空串 = 没问题）。macOS / Linux 不额外限制。
+    Windows：不能含 < > : " | ? *（冒号会被当成 NTFS 备用数据流），不能以 . 或空格结尾（会被悄悄去掉，
+    两个名字落到同一个目录），不能是 CON、NUL、COM1 这类设备名（带扩展名也不行）。"""
+    if not is_windows():
+        return ""
+    if any(c in name for c in '<>:"|?*'):
+        return '原生 Windows 上不能含 < > : " | ? *'
+    if name.endswith((".", " ")):
+        return "原生 Windows 上不能以 . 或空格结尾"
+    if name.split(".")[0].strip().upper() in _WIN_RESERVED:
+        return "原生 Windows 上不能用 CON、NUL、COM1 这类设备名"
+    return ""
+
+
 def git_bash() -> str:
     """Windows 上的 Git Bash（bash.exe）路径；找不到返回空串。
     Claude Code 在 Windows 上用 Git Bash 跑 Bash 工具，worker 写的沙箱外脚本也用它跑。顺序：

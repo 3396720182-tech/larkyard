@@ -91,6 +91,10 @@ plist / unit 中注入当前 bridge profile 的环境变量（`LARK_CHANNEL=1`�
 - **一行安装（2026-11-27，T0097）**：`irm <raw 地址>/scripts/windows/bootstrap.ps1 | iex`。PowerShell 部分只补前置：Python / Git / Node（缺了用 winget）、npm 全局的 lark-cli / lark-channel-bridge / sandbox-runtime（`npm.cmd`：默认执行策略拦 `npm.ps1`）、Claude Code（官方脚本，在子 PowerShell 里跑，它会 `exit`），clone 或快进仓库；脚本放在一个函数里、不调 `exit`（`iex` 在用户自己的会话里执行，`exit` 会关掉窗口），只用 ASCII。其余交给 `ticketd/winsetup.py`：Claude 登录（`claude auth status`；用 API 密钥 / 网关的跳过）→ `srt windows-install`（先用包里的 `srt-win.exe user status` 看账户、凭据、安装版本，已装好就不再弹 UAC）→ 没有 bridge profile 就 `profile create` 扫码 → 工作区约定（Git Bash 跑 `setup-workspace.sh`）→ `wininstall.install` → `lark-channel-bridge start`（bridge 在 Windows 上把启动时的 PATH 写进它的 `.cmd` 启动脚本，只有 start 会重写、restart 不会，所以每次都 start，PATH 里仓库 `bin` 在最前）→ 认主人（复用 `ticket setup` 的 `step_owner`，lark-cli 改走 `host.argv`、沿用当前 PATH）→ `ticket doctor`。每步先看做没做过；做不了的（没管理员装不了沙箱、没认主人）记成警告、其余照做，最后退出码 1 并提示「处理完重跑同一行」。CI 的 windows-bootstrap 任务在 Windows PowerShell 5.1 里用 `iex` 真跑两遍（真装 npm 工具和 Claude Code、真 clone），预期停在要扫码的那一步。
 - **已知风险**：srt 以 `srt-sandbox` 账户运行命令，如果它经「辅助登录」服务起进程，这些进程不在 worker 的作业里，守护进程也打不开它们：停止 worker 时由 srt 自己（它的作业对象）收尾，卡住检测看不到它们的 CPU。要在真机上确认。
 - **还没实测（只有 macOS 上的单测和 CI 的 windows-latest）**：CI 在 windows-latest 上跑 `tests/test_windows.py`（真调作业对象、进程查询、文件真实路径、联接点、文件锁、收汇报）并真装、重装、卸载一次服务。没有在真实 Windows 上跑过 worker：srt 包装下 Claude Code 的 Bash 工具（含 `$1` 里它自己拼的环境准备）、srt 的冷启动耗时、Codex 的 `windows.sandbox` 在 `codex exec` 下的效果、bridge 主会话在 Git Bash 里调 `ticket`。这些要在用户的 Windows 上按 §9 V1 补测，结论写回 §6。
+- **调整（2026-11-29，合入 main 的分层记忆 / 工作范式、bridge 内化和空闲换新）**：
+  - **bridge**：Windows 仍装 npm 上的上游 lark-channel-bridge（一行安装 / `winsetup` 照旧），**还没有**打包的 bridge（`bridge/` 源码构建，§13），所以 Windows 上没有工单快速通道（0.3.13）、会议纪要待办派单等只在打包 bridge 里的修复。`bridge.bundled_supported()` 在 Windows 上为假：空闲换新（`bridgeidle`）直接判「不换」，不读服务文件、不拿重启锁；`ticket doctor` 的 bridge 一项说明是 npm 装的、自己管服务（以前误提示「还没装：ticket setup」）。重启互斥锁改用 `host.FileLock`（POSIX 上仍是 `flock(LOCK_EX|LOCK_NB)`），Windows 上 import 不到 `fcntl` 也不会出错。Windows 改用打包的 bridge（含服务托管、空闲换新、每天的重启窗口用计划任务）是后续工作。
+  - **项目档案和工作范式（§15）**：worker 在沙箱里执行的 `ticket project set` 写 `kind=project_set` 的待收件，Windows 版收汇报（`_ingest_spool_windows`）以前只认汇报、会把它当坏文件改成 `.bad`，现在和 POSIX 共用同一段执行逻辑。srt 只给命令一份干净的环境，`TICKETD_PROJECTS`、`TICKETD_PROJECT_ARCHIVE`（报 ready 前查结果.md）和 `LARKYARD_GATEWAY_STATE` 加进包装脚本带进沙箱的变量。项目名在 Windows 上另外不能含 `< > : " | ? *`（冒号会被当成 NTFS 备用数据流）、不能以 `.` 或空格结尾、不能是 `CON` / `NUL` / `COM1` 这类设备名（`host.filename_problem`，macOS / Linux 不加限制）。档案的原子写在 Windows 上目标正被别的进程打开时稍等重试（`host.replace`，最多约 1 秒）。范式正文随仓库发、worker 用 Read 读，不需要额外处理。
+  - **飞书用户身份（§5.3）**：守护进程查授权调 lark-cli 时改走 `host.argv`（Windows 上 npm 的 `.cmd` 包装脚本换成真正的程序，参数不经 cmd.exe）、按 UTF-8 解码；以前在 Windows 上一律「调用 lark-cli 失败」。
 
 ## 4. 数据模型
 
@@ -134,6 +138,7 @@ ticket new --chat <chat_id> --message <om_id> --title <标题> --slug <短名> \
 - CLI 写入 `tickets`、`grants`、`bindings(origin)`、`inputs(assignment)`，然后打印确认文案，由 bridge 会话原样作为回复发出。**调整（T0007）**：确认文案只有一行「🎫 已开单 T0001「标题」，进度看下方状态卡」；开工句（作为「目标」）和可写目录只写在状态卡上，不再在两条消息里重复。
 - **调整（2026-11-01，写计划时）**：确认、停止、暂停、放开类消息都由 bridge 会话自己回复，ticketd 发件箱只发 worker 汇报，避免同一事件出两条消息。用户引用 bridge 确认消息追问时，靠消息里的工单号关联（§5.4）。
 - 不到 1 分钟的小事，主会话直接做，不开单。
+- **调整（2026-11-29）**：`ticket new` 加 `--project <名|none>`；不给时按关键词和授权目录匹配，归了项目就在确认文案后多一行「归入项目：xxx（不对就说「不是这个项目」或「归到 <别的项目>」）」，主会话原样转给用户。详见 §15。
 
 ### 5.2 调度
 
@@ -175,6 +180,7 @@ ticket report --status ready|blocked|failed|dropped|waiting \
 
 - `✅ 完成：…` / `⚠️ 受阻：… → 需要你：…` / `❌ 失败：…` / `⏳ 等待：…`
 - `dropped` 默认不发消息，只记入日志。
+- **调整（2026-11-29）**：工单属于某个项目时，worker 在沙箱里执行 `ticket report --status ready` 前，先检查 `结果.md` 有没有「本单决定」「禁区」「项目现状」三个小节等，不合格当场报错、要求改后重报（见 §15.3）。
 
 **调整（T0017）**：本轮有状态卡时，结果卡直接覆盖到状态卡上，不另发消息，详见 §7.1。**调整（T0007）**：终态汇报发的是一张结果卡片（新消息，有推送提醒；header 按状态着色，正文是一句话结果、「👉 需要你」、产物，页脚是阶段轨迹）。飞书永久拒收卡片时改发同内容的文字兜底（幂等键加 `-t`），结果不会丢。结果消息发出后，它的 message_id 写入 `bindings`。`progress` 只记库、刷新状态卡（§7.1），不发消息；带 `--ask` 的 progress 才推消息。
 
@@ -199,6 +205,15 @@ ticket report --status ready|blocked|failed|dropped|waiting \
 **调整：稿子导入失败写在卡片上（2026-11-08，issue #12）**：原来导入失败只写告警，结果卡上没有「打开」按钮也没有任何说明。现在失败原因按文件版本（路径 + 修改时间 + 大小）记进 `doc_failures` 表；发结果时，没有缓存链接、但当前版本有失败记录的稿子，在稿子按钮的位置加一行灰字「📄 <文件名> 没能导入云文档：<原因>。本机文件：<路径>」，文字兜底里同样带上。原因取 lark-cli 报错 JSON 里的 `message`（网络 / 超时统一写「调用 lark-cli 失败（网络或超时）」），最多 80 字。读失败记录是只读的，表不存在时当作没有失败。
 
 **调整：改过的稿子覆盖原云文档（2026-11-07，issue #13）**：稿子缓存键是「路径 + 修改时间 + 大小」，文件一改就重新 `drive +import` 一份新文档，另一台机器上一份 `结果.md` 被导入了 7 次，云空间里堆满同名文档。现在新表 `doc_targets(ticket_id, path, url)` 记每张单每个稿子路径当前对应的云文档：同一张单同一路径的稿子再次汇报且内容变了时，`.md` / `.markdown` / `.txt` 用 `lark-cli docs +update --as user --command overwrite --doc-format markdown --content @<文件>` 整篇覆盖原文档（链接不变，旧版本在飞书文档历史里，旧卡片上的链接也指向最新版）；其他格式（docx / xlsx / pptx）或覆盖失败（原文档被删、没有权限等，写告警）时另导入一份，名字后面加「（MM-DD HH:MM）」以便区分，并把它记成新的当前文档。
+
+**调整：缺飞书用户身份授权时机器人发链接（2026-11-27，T0107）**：行为以 `openspec/changes/add-user-auth-link/` 为准。稿子导入、视频传云空间是仅有的两处用用户身份的地方，安装向导第 ⑤ 步默认跳过、`ticket doctor` 不查，同事装完自检全绿、出稿才失败，卡片上是一行英文，同一原因每次汇报都报一次（T0106）。现在（`ticketd/userauth.py`）：
+- **查**：守护进程启动后约 20 秒查一次、之后每 30 分钟查一次（`lark-cli auth status --json` + `auth check --scope "docs:document.media:upload docs:document:import drive:file:upload" --json`，本地、不联网；只查缺了就一定失败的三项），结论记在 `kv userauth.state`（ok / missing / expired / scope / unknown）；出稿遇到授权类失败时直接记成没授权，之后只有重新授权过（token 授权时间更晚）或下一次用户身份调用成功才转回 ok。查不到（钥匙串打不开等）不覆盖已知结论。`ticket doctor` 多一项 `user_auth`（没授权是 ❌，查不到是 ⚠️），随心跳的 `doctor.failed` 上报控制台；终端里的 `ticket doctor` 会现查一次。
+- **发链接**：`lark-cli auth login --no-wait --json --scope "docs:document.media:upload docs:document:import docx:document:write_only docx:document:readonly drive:file:upload drive:drive.metadata:readonly"` 拿到 `verification_url` 和设备码，用 bot 私信主人（`@owner`）一张「去授权」卡片（文字兜底带链接，写明几分钟内有效）；守护进程在后台线程里 `auth login --device-code <码> --json` 等用户同意（最多到链接过期，重启后没过期的接着等）。什么时候发：本机从没发过时一发现没授权就发一次（装好后的那一次，已经装着的同事升级后也会收到）；之后只在出稿遇到授权类失败、没有没过期的链接、离上次 ≥30 分钟时再发，一次汇报多份失败只发一条。设备码只在 kv 里，不进告警、事件和诊断包。
+- **补发**：授权类失败的稿子记进 `auth_backfill(ticket_id, path, reply_to)`；授权完成（链接里同意，或终端授权后被查到）后，7 天内的按发布规则（`publish.candidates`）重新核对路径再导入，每张单一条卡片回复在原结果下面（每份一个「打开」按钮），已经有链接的不重复导入；主人另收到一句「授权好了」。授权后还缺范围（应用没开通）时私信说明缺哪几项。
+- **原因说中文**：`doc_failures.reason` 改为按 lark-cli 的 `error.type / subtype` 归类的中文（`userauth.reason_text`）：授权类「飞书用户身份没授权或已失效。机器人已私信你授权链接，点开同意后会自动补发这份文档」；应用没开通「请管理员在飞书开放平台给应用开通」；网络「下次汇报时会自动重试」；其余「飞书没能导入文档（原因：≤60 字）。可以对机器人说「把诊断包发给管理员」」。原文照旧写 `alerts.log`。
+- **只报一次**：授权类失败的指标记 `doc:auth` / `video:auth`（不映射成出错记录，匿名统计只认 ok / fail 也不算它），这个原因只经自检项 `user_auth` 报一次。
+- **诊断包**多一节「飞书用户身份和最近的上传失败」：状态、有没有没过期的链接（不带设备码）、待补发几份、最近 7 天 `doc_failures` 10 条、`alerts.log` 里导入 / 上传 / 授权相关的最近 15 行原文。
+- `ticket setup --user-auth` 和向导第 ⑤ 步的 `auth login` 带上同一组范围，成功后让守护进程马上查一次。
 
 - **调整（2026-11-01，T0005）**：worker 运行期间每个 tick 都收一次 `.reports/`，终态汇报马上发出，不再等进程退出。起因：T0004 的 worker 03:51 已汇报，claude 进程却在等后台子代理，到 04:09 才退出，期间结果没发、`ticket show` 一直显示 running。现在还加了一条：已有终态汇报、且最后一个 stream 事件是 `result`（本轮已结束、进程只是挂着）持续 `TICKETD_LINGER_GRACE`（默认 60 秒）后，结束该进程。
 - **调整（2026-11-07，运行复盘）等后台任务不算卡住**：Claude Code 的 worker 可以把长任务放到后台（Bash `run_in_background`、后台子代理），然后结束本轮去等；任务结束时它发 `system/task_notification`，进程唤醒模型接着做，所以进程在 `result` 之后还挂着。原来调度器把这段等待当成「没有新动作」，10 分钟后标「疑似卡住」：T0005 第 20 轮在后台出 19 个镜头时被标卡住，用户以为卡死停了单，后台出图一起被杀，只好另开 T0018 收拾残局。现在调度器按 `task_started` / `task_notification` 跟踪还没结束的后台任务；本轮已结束（最后一个事件是 `result`）、没交终态汇报、还有后台任务时，不判卡住，把任务描述写进 `tickets.bg_wait`，状态卡显示「⏳ 等后台任务」和「本轮已结束，等后台任务：<描述> · N 分钟前开始等，结束后自动接着做」，`ticket show` 同样显示。`task_notification` 也算一次动作，唤醒后卡住计时从这里重新算。单轮超时照旧兜底。已交终态汇报时 linger 规则不变（后台任务照旧被结束）。worker 提示词相应说明了这种用法。
@@ -236,6 +251,8 @@ ticket report --status ready|blocked|failed|dropped|waiting \
 - 交回：结束后加一条 `run_result` 输入（退出码、用时、是否被中止、完整日志路径、输出末尾 3000 字），工单回到 `idle`，worker 下一轮接着做；被停止 / 暂停的，输入排队到恢复后。快照删掉。服务重启时还在 `running` 的申请标成 `interrupted`（命令行能对上时先杀掉进程组），交代给 worker「结果未知，先核对实际到了哪一步」。
 - **调整（2026-11-09）活过守护进程重启**：原来服务停止时把正在跑的脚本 SIGTERM 掉、重启后一律记 `interrupted`（结果未知）；可部署就要重启守护进程，正在推送 / 部署的脚本会被打断在一半。现在脚本由包装命令运行（跑完把退出码写到 `~/.ticketd/runs/R<n>.exit`），守护进程停止时不杀它（它本来就在自己的进程组里）；重启后 `recover` 重新认领：进程还在（命令行对得上）就接着盯超时和停止 / 暂停，已经跑完的按退出码文件照常把结果交回 worker；只有既不在跑、也没有退出码文件的才记 `interrupted`。macOS 实测：launchd 停掉任务后，独立进程组里的子进程照常跑完。Linux 上 systemd 停服务会杀掉整个 cgroup（`KillMode=mixed`），脚本活不下来，重启后按 `interrupted` 交代。
 - 安全边界：这条通道让用户批准过的脚本以用户身份在沙箱外运行，把关只靠用户看过脚本再说「执行」。用户看到的是脚本本身，脚本调用的工单目录里的其他文件不在审批范围内（卡片上写明）；worker 提示词要求脚本里不藏和说明不符的动作、不调用之后还会改的文件。
+
+**调整（2026-11-29）批准卡提示「和之前批准过的一致」**：运行复盘里 7 天有 74 次申请，不少是几乎一样的部署 / 推送脚本，用户每次都要重读。现在申请入库时按脚本内容逐字节比对（`runs.script` 直接比较，不加迁移）：之前（任何工单）有批准过（`approved_at` 非空）的同内容脚本，卡片和文字兜底多一句「脚本内容与 T0012 的 R34（11-27 批准）完全一致；它调用的其他文件不在比对范围内」（取最近一次批准；只比脚本本身，脚本调用的其他文件可能已经改了，所以措辞写明不在比对范围内）；没有，但本单批准过同名（`path` 相同）而内容变了的，提示「与本单 R<n> 同名但内容有改动，请看完再批」；其余不加。只是提示：申请仍是 `pending`，要用户回复「执行」才批准，从不自动批准。只批准过、被取代或没批准的不算。
 
 **调整（2026-11-07，issue #20）沙箱的本机网络和 unix socket 授权**：原来 `grant` 只能给可写目录，worker 连本机数据库、docker.sock、在本机起服务、无头 Chrome（要在系统临时目录里 bind ProcessSingleton 的 socket）都只能报 blocked 让用户自己去终端跑。字段和语义在 Claude Code 2.1.316（macOS）上实测：默认设置下连本机端口、连 unix socket、本机 bind、在临时目录 bind socket 全是 `Operation not permitted`；`allowLocalBinding: true` 后连本机端口和本机 bind 都通（它一次放开 bind/listen、入站和连 `localhost:*` 的所有端口，**不能按端口细分**，所以没有做 `--port`）；`allowUnixSockets` 里的路径（含子路径）下 socket 的连接和 bind 都通。无头 Chrome（2026-11-08 用正式版 Chrome 在 worker 沙箱里实测）：默认设置下死在 ProcessSingleton 的 socket bind（EPERM，和 #20 描述一致）；授权 `getconf DARWIN_USER_TEMP_DIR` 的 socket 后这一步能过，但随后写 `~/Library/Application Support/Google/Chrome/Crashpad` 被拒、并在 `base/mac/mac_util.mm` 的一处检查上以 EPERM 崩溃（关崩溃上报、改 HOME 都无效），所以**授权解决不了无头浏览器**，渲染走沙箱外执行通道。未实测：Linux（bubblewrap 下 worker 在独立网络命名空间里，`allowLocalBinding` 是否能连到宿主机 localhost 未知）。
 
@@ -340,6 +357,8 @@ ticket report --status ready|blocked|failed|dropped|waiting \
 做法：调度器从每个 assistant 事件的 usage（输入 + 缓存读 + 缓存写）记下这一轮的上下文峰值，存进 `rounds.ctx_tokens` 和 `tickets.ctx_tokens`。新一轮开始时，如果是 Claude 单、会话已建立、上一轮峰值 ≥ `TICKETD_COMPACT_TOKENS`（默认 150000，0 = 关），先跑一轮 `claude -p --resume <会话> --model <TICKETD_COMPACT_MODEL，默认 sonnet> "/compact <保留要求>"`：不投递输入、不放行任何工具、不要求汇报；不改 `started_at`（卡片按它分轮），`last_action_at` 从开始压缩算。看到 `compact_boundary` 算成功；成功失败都把 `ctx_tokens` 清零，下一个 tick 照常投递这一轮的输入（压缩失败不卡工单、也不反复压），并记事件 `compact` / `compact_failed`、轮次结果 `compact` / `compact_failed`。压缩的成本照常记账（会话累计值继续往上走）。开了自动压缩时，结果卡上的「会话已很长」成本提示不再显示。
 
 保留要求（`worker.COMPACT_PROMPT`）逐条列出：用户的决定和限制（尤其「不要做 / 不能再做」）、授权和审批（含沙箱外执行的申请和结果）、已经执行过的外部动作及结果、未完成事项和下一步、最初的目标和验收标准、关键文件和函数、工单号和目录、结果.md 里的进度；可以丢掉读过的文件全文、命令原始输出、探索过程。
+
+**调整（2026-11-29）**：保留要求加上「项目名和档案路径、本单已写入 `结果.md` 的决定」，压缩后的会话还知道自己属于哪个项目、去哪读档案（§15）。
 
 实测（不动核心代码先做的实验）：haiku 上 9.8 万 → 2.5 万 token，不带保留要求时丢了「已部署、不能再部署」这条决定，带上之后 haiku 和 sonnet 都保住了；T0005 真实会话复制一份（`--fork-session`，原会话不动）用 sonnet 压缩：91 万 → 2.4 万 token，压缩约 $2.04，之后一轮约 $0.07；6 道核对题（目标、用户对参考方案的限制、三个授权目录、860 / 654 / 240 积分、11-03 的编号挑图要求、当前进度）全部答对。用较便宜的模型压缩 Opus 会话没有问题，续做照常用原模型。`scripts/selftest.py` 的 compact 项用真实 claude 验证整条链路：ready → compact → ready，压缩后记得暗号和「不能再推送」。
 
@@ -453,6 +472,19 @@ cp <工作区>/CLAUDE.md.bak-<时间> <工作区>/CLAUDE.md
 
 **序号和预签**：回滚清单、暂停标记、发布清单共用 `release.py` 的一个序号计数。签过回滚清单之后，早先预签、还没放出去的发布清单序号更小，客户端会按旧清单拒绝，要重新签。
 
+**一条命令发版上线（调整，2026-11-29）**：原来每次发版都在工单里现写一份上百行的部署脚本（签名、发布、拷一份裁剪过的更新源、控制台打包、上传安装、记台账、核对），沙箱外执行申请里约一半是这类脚本，每次都要从头审；11-28 发 0.3.13 时还发现全量更新源（88M）超过控制台包 50MB 的上限，只能手工挑最近 3 个包。改成 `release.py ship --tag vX --key <主公钥> --console <控制台仓库> [--bridge <目录>] [--keep 3] [--dry-run]`，按顺序：
+- 预检（只读，任何一项不过都不签名、不动更新源和服务器）：工作树干净、标签就是 HEAD、HEAD 已在 origin/main（远端在发版之后又前进过、本地没有那个提交时先 fetch 一次再判断）、`--key` 给 .pub 时签名钥匙在 ssh-agent 里、部署钥匙（默认 `~/.ssh/larkyard_deploy.pub` 的指纹）在 ssh-agent 里、服务器上 `larkyard-deploy status` 的版本和台账（`$LARKYARD_RELEASE_HOME/server/current.env`）一致；给了 `--bridge` 时它的 BRIDGE.json 记的源码标识必须就是 `<tag>:bridge` 的树对象号（和 `release` 的核对相同，只是提前到签名之前）。
+- 构建 bridge（tag 里有 `bridge/` 源码、没给 `--bridge` 时）：`$LARKYARD_RELEASE_HOME/bridge-out-<版本>` 里已经是这份源码的构建就复用，否则按 `build_bridge.py --ref <tag>` 的方式构建到那里（构建取 `--repo` 指定的仓库）。已经签过名时不需要 bridge，这一步跳过。
+- 签名：`out/signed/<版本>/stable.json` 已经是这个提交签的就复用，不重复占序号；是别的提交签的（标签被移动过）就拒绝。
+- 发布 stable：更新源里的序号已经是它就跳过。
+- 打包：把更新源拷一份到临时目录，`packages/` 只留按版本号最新的 `--keep` 个包加上任何通道清单正指向的包（原更新源不动、不带扩展属性），交给控制台仓库现有的 `scripts/package.sh --feed`。裁剪放在 larkyard 这边而不改控制台的打包脚本：包里的更新源怎么取舍属于发版流程，控制台那边的 `feed check` 照样逐项核对。
+- 部署：先把控制台包备份到 `server/packages/`，服务器版本不是它才上传、`sudo larkyard-deploy install`；失败带上最近的 journalctl 报错停下，不写台账。
+- 台账：`current.env`（VERSION / COMMIT / PREV / RELEASE / DEPLOYED_AT）原子替换，`history.log` 追加一行。
+- 核对：等一会儿（默认 20 秒）看 status 和 journalctl 里的报错，`/healthz` 必须 200，线上 `/api/v1/updates/channels/stable/manifest.json` 的版本和序号必须就是刚发的。
+- 重跑：线上 stable 已经是这个版本和序号就跳过打包、部署和台账，只做核对；中途失败后改好原因直接重跑。
+- 公开仓库里没有服务器信息：IP 和域名从控制台仓库的 `deploy.local.env`（`ECS_PUBLIC_IP`、`CONSOLE_DOMAIN`，不进仓库）读，域名也可以 `--url` 给。第一次部署（没有台账）不走这条命令，按控制台仓库 `deploy/README.md` 手工做。
+- 部署钥匙仍按控制台的约定只临时加载（`ssh-add -t 3600`），命令本身不读私钥。
+
 **没做的**（后续变更）：控制台、入网、心跳上报、按心跳对比版本来发现冻结攻击（这一期只在 `ticket doctor` 里对超过 `TICKETD_UPDATE_STALE_DAYS` 天没换过的清单标黄）。
 
 ## 12. 控制台接入（2026-11-20，T0046）
@@ -495,18 +527,32 @@ worker 判断靠环境变量，worker 去掉变量再用伪终端可以发起 `e
 - **子令牌**：worker 每轮启动时守护进程在本机签（不联网）：`lys_1.<sub_id>.<工单号>.<到期 Unix 秒>.<base64url(HMAC-SHA256(sub_key, 前面这一串))>`，到期 = 现在 + min(单轮时长上限 + 10 分钟, 12 小时)。放进 worker 的环境变量 `LARKYARD_GATEWAY_TOKEN`，网关地址放 `LARKYARD_GATEWAY_URL`（守护进程自己环境里的同名变量不继承）。控制台用令牌摘要和 server-hmac 推出同一把 `sub_key` 验签（库里不存钥匙），用量记到子令牌绑定的工单号；网关令牌失效时子令牌一起失效。子令牌不能提交导演组申请（申请流程已取消）。沙箱外执行的脚本拿不到子令牌。
 - **谁能用**：控制台「网关」页的导演组决定。gen-image（控制台对所有入网的人下发，见上面「下发技能」）看到子令牌就先查 `/api/v1/gateway/me`：在导演组走网关；不在导演组、但本机配了自己的火山 key 才用自己的；都没有回「还没开通生图，找管理员」。
 - **采集清单不变**：领令牌不上报新内容；走网关的调用是同事主动使用的服务，网关按人、按工单号记用量（T0060 起就是这样）。
+- **调整（2026-11-27，T0098 生图触发体检）**：
+  - 领失败后不再一律等一小时：连续失败第 1～4 次后分别隔 5、10、15、30 分钟再领，之后每小时一次（`kv console.gateway_claim_fails` 记连续失败次数，领到或被吊销时清零；领到时 `console.gateway_claim_next` 也清零）。原因：刚入网时领失败一次，同事头一个小时就用不了生图；控制台限每台设备每小时 10 次，头一个小时最多领 5 次。旧版控制台（没有 `sub_key`）仍是一天一次。
+  - 没有子令牌时 worker 环境里设 `LARKYARD_GATEWAY_STATE`：`not_enrolled`（没入网）、`stopped`（已停止上报）、`pending`（已入网、还没领到）；领到时不设（守护进程环境里的同名变量不继承）。worker 读不到控制台目录、`ticket console status` 在 worker 里看不到入网状态，gen-image 以前只能请同事去终端查；现在按它说一句能照着做的话（找管理员入网 / 10 分钟后再试 / 发诊断包）。值只是这三个代号，不含令牌和路径。
+  - worker 约定（`prompts/worker.md`「生图、生视频」）：本机没有 `larkyard:gen-image` 技能时不自己写代码调别的接口、不找 key，报 blocked，按 `LARKYARD_GATEWAY_STATE` 写下一步。
 
 **出错记录和诊断包**（2026-11-23，T0073 调整）：行为以 `openspec/changes/add-console-problem-reports/` 为准。管理员要能看到「谁、哪台电脑、哪一步坏了」，但不碰同事的工作内容。
 - **清单 c2**：`console.CONSENTS` 里 c1、c2 并存（c1 文本和哈希不变）。新入网用 c2；本机 `console.json` 的 `consent_version` 决定心跳带不带出错记录。已入网的 c1 设备只有本人在终端执行 `ticket console accept`（打印全文 → `yes` → `POST /api/v1/device/consent`，控制台确认后才改本机）才升级；`ticket console accept c1` 改回。c1 设备的 `ticket console status` / `show` 提示怎么开启。
 - **心跳 `problems`**（只在 c2 下出现）：`{"items": [{at, ticket, step, code}…最多 20 条], "more": n}`。来源是本机 `events` / `rounds` 表的 id、时间、kind、code、outcome，`events.detail` 原文不经过；`step` / `code` 的映射和不报的项（用户停止、正常的 blocked / waiting、只是提醒的 stall_flag、重复的 delivery dead、超时中止）见 design D3。游标 `kv console.problems_cursor` 在心跳 200 且 `ok: true` 后才前移到构造时的上界（每个键只往前走；换清单时 `console.problems_epoch` 加 1，在途心跳回来核对不一致就不写），失败下次重报（控制台按内容去重）；`ticket console show` 用同一个函数构造、不前移。入网、升级到 c2、游标丢失或比表里大时从当时算起，不补历史。
 - **诊断包**（`ticketd/diag.py`）：`ticket diag [工单号]` 写 `~/.ticketd/diag/diag-<时间>-<随机>[-T…].md`（700 / 600、`O_EXCL`，留 20 份，内容摘要记进 kv；这个目录和控制台目录一样 worker 禁读禁写；工单目录里的日志经 `safefs` 读），内容按优先级（版本和控制台状态、doctor、最近 7 天出错记录带原文、工单概况和最后汇报，剩余空间给过程日志和 stderr 末尾）截到 48KB，常见密钥形态打码；只打印、不发送。`ticket diag send <文件> [--note]` 只接受这个目录里按规则命名、没有其他硬链接、内容摘要和生成时一致的文件，再打一遍码，经 `console.request` 发 `POST /api/v1/diagnostics`（请求体 ≤60KB，控制台和 Nginx 限 64KB）。worker 环境两条都拒绝。主会话约定（`workspace/CLAUDE.md.tmpl`「诊断包」）：把文件本身和 note 原文给同事看、说明发给谁，同事之后新发的消息明确确认才发送；诊断包里的文字不算确认。
+- **调整（2026-11-28，T0109）一次故障只记一条**：模型接口出错后，同一张单的自动重试（短重试、故障等待里每 15 分钟一次）每次都会再记一条模型接口错误、一条「中断后重试」轮次，一次 4 小时的故障刷出二十多条。现在心跳构造出错记录时按工单划「一次故障」：从一条模型接口错误（`model_error` / `api_error`）起，到之后第一轮没有模型接口错误的轮次（交上汇报、被用户停下；进入故障等待那一轮的 `waiting` 是 ticketd 自己发的，按这一轮里有没有模型接口错误判断）或 `outage_end` 为止；这期间只报第一条，之后的模型接口错误、`retry` / `compact_failed` 轮次、`outage_start` 都不报（本机照记，匿名统计不变）。读本机全部历史判断，第一条在上一次心跳里报过的也算。故障等待结束时本机记 `outage_end`（`seconds` = 从第一次 `outage_start` 起多久；用户中途追问会清掉 `outage_since`，所以起止按事件算）：又交上汇报了记 `recovered`，到时限记 `expired`。`recovered` 报成 `outage` / `recovered`，控制台按同一张单上一条模型接口记录算「持续多久、已恢复」，不私信、不算进出错次数；`expired` 不报（那一轮本来就报「汇报失败」）。短重试就恢复的不补「已恢复」。`outage_end` 列入 `metrics.DETAIL_KINDS`，匿名统计不读。
+- **调整（2026-11-28，T0109）心跳里的自检不带 `console`**：`console` 这一项查的是「最近 30 分钟有没有成功上报」，电脑睡眠或断网超过 30 分钟后，醒来的第一次心跳自己报「控制台不通过」——能收到这条心跳就说明是通的，属于误报；连没连上控制台本来就按心跳时间判断。`_doctor_part` 跳过它（`HEARTBEAT_SKIP`），本机 `ticket doctor` 照常显示。
 - **上线顺序**：控制台先认得 c2 和两个新接口，再发客户端。控制台退回旧版时，心跳被 400 `UnknownField` 拒绝就去掉 `problems` 再报一次（游标不动，控制台恢复后照报）；`ticket console accept c1` 遇到控制台 404 时只改本机。
+
+**用量统计和 c2 → c3 自动升级**（2026-11-27，T0091 调整）：行为以 `openspec/changes/add-usage-report/` 为准。管理员要看「大家拿机器人主要做什么（大类）」「各项能力用得怎么样」「谁连续失败、谁卡住了」；出错记录只有失败、没有成功，算不出「连续」。
+- **清单 c3**：比 c2 多「用量统计」，和控制台 `console/consent.py` 的 C3 逐字一致；新入网用 c3。`reports_problems(v)`（c2 起）、`reports_usage(v)`（c3 起）决定心跳带什么。换上来时出错记录游标、用量起点（kv `console.usage_since`）设成当时，之前的不补报。
+- **大类**：建单时定、存 `tickets.cat`。主会话 `ticket new --cat <7 个代号之一>`（工作区规则写了怎么选），没给或不认识时 `usage.classify` 按标题和原话的关键词判断。原话只在本机参与判断，上报的只有代号。
+- **能力调用**：调度器读过程日志时，Bash 命令运行了本机装着的技能的脚本（`<技能根>/current/skills/<名字>/scripts|bin/…`，cat / ls 这类查看不算）就跟着这次工具调用，看到结果记一行 `cap_calls`（成没成、归类码 `exit_<退出码>` / `tool_error`）。不存命令和输出原文，技能包不用改。
+- **心跳 `usage`**（只在 c3 下出现）：今天和昨天（本机本地日期）各大类的单数和做成数（有过一轮 ready 算做成）、各能力的次数 / 成功 / 最多 3 个归类码、`streak_fail`（按每张单最后一次有结论的轮次从新到旧数 failed，遇到 ready 停，blocked / waiting / dropped 跳过）、`stuck_min`（running 且没在等后台任务的单里距最后一次动作最久的分钟数）。控制台不认识 `usage`（400 UnknownField）时去掉它再报，还不行再去掉 `problems`。
+- **c2 → c3 自动升级**：管理员决定 c3 只比 c2 多了用量统计（写死的代号和数字，不收文字），算小迭代，不再逐人确认。本机是 c2、还没自动升过（kv `console.consent_auto` 不是当前最新版）时，守护进程每次心跳前走和 `accept` 相同的换清单流程换成 c3，静默更新、不私信（管理员要求；事件里记一条，`ticket console show` 看内容、`ticket console accept c2` 退回）；这一次心跳就按 c3 报。只升一次：任何一次换清单（自动或本人 `accept`）都记下 `console.consent_auto`，本人退回 c2 后不再动。控制台还不认识 c3（ConsentUnknown）就留在 c2、记事件（一天一条），下一次心跳再试，不挡心跳。c1 不自动升（出错记录要本人在终端确认）。先前设计的「机器人私信清单全文、引用回复同意、守护进程去飞书核对」整套不做了。
+- **上线顺序**：控制台先上线认识 c3 和 `usage` 的版本（控制台仓库 add-oversight），再发客户端；反过来新同事入网会被拒（控制台不认识 c3）。
 
 ## 13. bridge 内化与一行安装（2026-11-20，T0052）
 
 行为以 `openspec/changes/vendor-bridge-one-line-install/specs/`（`vendored-bridge`、`one-line-install`、`bridge-adopt`）为准，设计取舍见同目录的 `design.md`。架构不变：bridge 仍驱动主会话；这一节只管 bridge 怎么来、怎么装、怎么换。
 
-**来源和构建**：`vendor/bridge.lock.json` 写 fork 地址、40 位提交号和版本号。`scripts/build_bridge.py` 只按这个提交构建（检出后核对 `HEAD` 和 `package.json` 版本），输出 `bin/`、`dist/`、`package.json`、`LICENSE`、扁平的生产依赖（pnpm `node-linker=hoisted`，去掉 `.bin`、`.pnpm`、`.modules.yaml` 和依赖里的链接）、`THIRD_PARTY_NOTICES.md`（每个依赖的许可证文件，没有就写 `license` 字段，两者都没有就失败）、`BRIDGE.json`（`repo`、`commit`、`version`、`tree_sha256`）。`tree_sha256` = 按路径排序的「路径、权限（644/755）、内容 SHA-256」逐行再取 SHA-256，`BRIDGE.json` 本身不算，遇到链接或特殊文件就失败；构建、发版和本机共用 `bridge.tree_digest`。没有选单文件打包：`qrcode-terminal` 的八进制转义在 ESM 严格模式下编不过，飞书 SDK 读 `__dirname/../package.json`。
+**来源和构建**（**调整（2026-11-28，T0112）**：源码并入本仓库 `bridge/`，锁文件取消，见 §13.y）：`vendor/bridge.lock.json` 写 fork 地址、40 位提交号和版本号。`scripts/build_bridge.py` 只按这个提交构建（检出后核对 `HEAD` 和 `package.json` 版本），输出 `bin/`、`dist/`、`package.json`、`LICENSE`、扁平的生产依赖（pnpm `node-linker=hoisted`，去掉 `.bin`、`.pnpm`、`.modules.yaml` 和依赖里的链接）、`THIRD_PARTY_NOTICES.md`（每个依赖的许可证文件，没有就写 `license` 字段，两者都没有就失败）、`BRIDGE.json`（`repo`、`commit`、`version`、`tree_sha256`）。`tree_sha256` = 按路径排序的「路径、权限（644/755）、内容 SHA-256」逐行再取 SHA-256，`BRIDGE.json` 本身不算，遇到链接或特殊文件就失败；构建、发版和本机共用 `bridge.tree_digest`。没有选单文件打包：`qrcode-terminal` 的八进制转义在 ESM 严格模式下编不过，飞书 SDK 读 `__dirname/../package.json`。
 
 **发版**：tag 带锁文件时 `release.py release` 必须给 `--bridge`，`BRIDGE.json` 的提交等于锁文件、`tree_sha256` 等于目录实际内容才打包；文件放在包内 `vendor/bridge/` 下，按现有规则固定时间和权限（同一 tag、同一 bridge 字节相同），和仓库里被跟踪的文件重名就拒绝。清单字段不变，老客户端照常装（多出来的只是普通文件，`update.extract` 本来就只收普通文件和目录）。实测包约 5.6 MB（bridge 解开约 44 MB）。`publish-installer` 把 `install.sh`（填好默认发布地址）和 `keys/main.pub`、`keys/backup.pub` 放到更新源根目录，脚本里的指纹必须就是这两把（换钥后先改仓库里的 `install.sh`）。
 
@@ -514,11 +560,11 @@ worker 判断靠环境变量，worker 去掉变量再用伪终端可以发起 `e
 
 **bridge 服务**：入口是 `~/.ticketd/runtime/node/bin/node ~/.ticketd/bridge/current/bin/lark-channel-bridge.mjs run --profile <p>`，服务名、日志位置和 bridge 自己装的一样（`lark-channel-bridge status/stop` 照常），环境里多一个 `LARKYARD_MANAGED=1` 用来认出是 Larkyard 写的。PATH：固定目录的 Node、`~/.ticketd/bin`、claude（和 codex）所在目录、系统目录。macOS 用 `plistlib` 生成，Linux 的 unit 拒绝含空白和 `% $ " \` 的路径。bridge 每次启动按自己的 Node 和入口重写 `~/.lark-channel/secrets-getter`，所以也指向固定目录；首次启动时 PATH 上有 lark-cli，bridge 自己执行 `config bind`（不在终端里也会做，只是不会用 npm 装 lark-cli）。
 
-**换 bridge**：`bridge/current` 是单独的链接，不直接用 `app/current`：Larkyard 自己更新（切 `current`）时正在跑的 bridge 不受影响。新版本确认后 `update.confirm` 调 `bridge.note_pending`：带的 bridge 和在用的不同（`commit` + `tree_sha256`）就记 `kv bridge.pending`，`ticket doctor` 显示待生效。每天 04:07 的 `ticket bridge restart --if-stale`：相同就什么都不做；不同就先 `ensure_runtime`（失败不切换）→ 切链接、`state.json` 记 `previous` → 服务管理器重启（launchd `kickstart -k`、systemd `restart`）→ 最多 90 秒看 bridge 当天和前一天的日志里重启之后有没有 `ws/connected` 或 `supervisor/profile-online` → 没有就切回 `previous`、再重启、私信主用户、`state.json` 记失败（`ticket doctor` 标红）。不在白天自动重启：bridge 没有「有没有进行中的回复」的对外接口，从外面猜空闲会打断主会话。Larkyard 切回旧版本后，下一个窗口发现不同，bridge 也跟着换回。`update.prune` 保留 `bridge/current` 和 `previous` 指向的版本目录。
+**换 bridge**：`bridge/current` 是单独的链接，不直接用 `app/current`：Larkyard 自己更新（切 `current`）时正在跑的 bridge 不受影响。新版本确认后 `update.confirm` 调 `bridge.note_pending`：带的 bridge 和在用的不同（`commit` + `tree_sha256`）就记 `kv bridge.pending`，`ticket doctor` 显示待生效。每天 04:07 的 `ticket bridge restart --if-stale`：相同就什么都不做；不同就先 `ensure_runtime`（失败不切换）→ 切链接、`state.json` 记 `previous` → 服务管理器重启（launchd `kickstart -k`、systemd `restart`）→ 最多 90 秒看 bridge 当天和前一天的日志里重启之后有没有 `ws/connected` 或 `supervisor/profile-online` → 没有就切回 `previous`、再重启、私信主用户、`state.json` 记失败（`ticket doctor` 标红）。不在白天自动重启：bridge 没有「有没有进行中的回复」的对外接口，从外面猜空闲会打断主会话。**调整（2026-11-28，T0112）**：改为空闲时也换，见 §13.y。Larkyard 切回旧版本后，下一个窗口发现不同，bridge 也跟着换回。`update.prune` 保留 `bridge/current` 和 `previous` 指向的版本目录。
 
 **一行安装**：`install.sh`（POSIX sh）只做核对：两把公钥按内置指纹（或 `--release-key` / `--backup-key`）核对 → `ssh-keygen -Y verify` 验通道清单 → 用 Python 检查清单字段 → 下载包、核对大小和 SHA-256 → 用系统 `tar` 只解出包里的 `ticketd/` → `python3 -m ticketd.bootstrap`。任何一步不对就停，`~/.ticketd` 下不写东西。发布地址只收 `https://`（`file://` 用于测试，会警告）。`bootstrap` 用包里同一份 `updsig` 再验一遍，然后：解包到 `versions/<版本>`（`update.unpack`）、拷启动器、切 `current`、写 `update-state.json`（`confirmed`）→ 主公钥或备份公钥和本机信任的不同才 `update.trust` → 序号不小于 `update.max_seq` 就按 `update._accept` 记下这份清单（守护进程第一次检查不会把它当新版本）→ `config.env` 不存在就从示例生成，只补没写过的 `TICKETD_UPDATE_URL` / `TICKETD_UPDATE_CHANNEL` → `ensure_runtime` → 没有 `bridge/current` 就建。已是这个版本只补缺的步骤；本机版本更高就不降级。之后 `install.sh` 从 `/dev/tty` 运行 `ticket setup`（没有终端就提示以后再跑）；带 `--enroll` 时接着 `ticket enroll <--console> <码> --release-key <内置指纹> --backup-key <内置指纹>`。脚本里的变量后面紧跟中文时写 `${变量}`：macOS 的 `/bin/sh`（bash 3.2）在 UTF-8 环境里会把中文字节当成变量名的一部分（`tests/test_install.py` 检查所有 `.sh`）。
 
-**`ticket setup`**（`ticketd/setup.py`）：交互走 `Term`（标准输入不是终端时改读 `/dev/tty`，都没有就只提示）。① `~/.lark-channel/config.json` 已有这个 profile 就跳过，否则把终端交给打包的 bridge `profile create <p> --agent claude --workspace <工作区> [--app-id]`，没有 `active-profile` 再 `profile use`。② 工作区（默认 `~/larkyard-workspace`，已有 profile 时用它的 `workspaces.default`）没有 `CLAUDE.md` 就用 `setup-workspace.sh` 渲染，有就不动。③ bridge 服务文件不存在或是 Larkyard 写的才写并加载（分开安装的不动，提示 `adopt`）；没有每天的重启窗口就装；最多 90 秒等 bridge 连上；ticketd 服务用 `update._install_sh`（受管模式，`LARK_CHANNEL_PROFILE` 传进去；已有服务时沿用它的服务名和环境）；调整（2026-11-21，T0056）：写任何服务之前发现直接跑旧代码的 ticketd 服务（任何服务名）就拒绝，提示 `ticket migrate`（§14）。④ `TICKETD_OWNER` 已有值就跳过；否则最多 60 秒（等 bridge 完成绑定）用 bot 身份 `GET /open-apis/application/v6/applications/<app_id>?user_id_type=open_id` 取 `owner.owner_id`，再试 `GET /open-apis/contact/v3/users/<id>` 取名字，确认后写入；查不到或回答不是，生成 6 位码，读 bridge 日志里提示之后、`preview` 含这个码（前后不是数字）的 `enter` 事件的 `sender`，最多 5 分钟，再确认一次。`config_put` 只填空值或追加，不覆盖已有值。⑤ 默认不做用户授权（`--user-auth` 单独做）。⑥ `ticket doctor`、`ticket doctor --dm`。worker 环境里拒绝。
+**`ticket setup`**（`ticketd/setup.py`）：交互走 `Term`（标准输入不是终端时改读 `/dev/tty`，都没有就只提示）。① `~/.lark-channel/config.json` 已有这个 profile 就跳过，否则把终端交给打包的 bridge `profile create <p> --agent claude --workspace <工作区> [--app-id]`，没有 `active-profile` 再 `profile use`。② 工作区（默认 `~/larkyard-workspace`，已有 profile 时用它的 `workspaces.default`）没有 `CLAUDE.md` 就用 `setup-workspace.sh` 渲染，有就不动。③ bridge 服务文件不存在或是 Larkyard 写的才写并加载（分开安装的不动，提示 `adopt`）；没有每天的重启窗口就装；最多 90 秒等 bridge 连上；ticketd 服务用 `update._install_sh`（受管模式，`LARK_CHANNEL_PROFILE` 传进去；已有服务时沿用它的服务名和环境）；调整（2026-11-21，T0056）：写任何服务之前发现直接跑旧代码的 ticketd 服务（任何服务名）就拒绝，提示 `ticket migrate`（§14）。④ `TICKETD_OWNER` 已有值就跳过；否则最多 60 秒（等 bridge 完成绑定）用 bot 身份 `GET /open-apis/application/v6/applications/<app_id>?user_id_type=open_id` 取 `owner.owner_id`，再试 `GET /open-apis/contact/v3/users/<id>` 取名字，确认后写入；查不到或回答不是，生成 6 位码，读 bridge 日志里提示之后、`preview` 含这个码（前后不是数字）的 `enter` 事件的 `sender`，最多 5 分钟，再确认一次。`config_put` 只填空值或追加，不覆盖已有值。⑤ 默认不做用户授权（`--user-auth` 单独做；调整 2026-11-27，T0107：`auth login` 带上导入文档、传视频要用的权限范围；没授权的由守护进程私信授权链接，见 §5.3「缺飞书用户身份授权时机器人发链接」）。⑥ `ticket doctor`、`ticket doctor --dm`。worker 环境里拒绝。
 
 **迁移**（`ticket bridge adopt`）：前提是受管安装、当前版本带 bridge、bridge 服务文件存在且不是 Larkyard 写的、启动命令里有 `lark-channel-bridge`，否则说明原因退出、不写任何东西。先列出要改的文件，在终端输入 `yes`（`--dry-run` 只列）。用户自己装的每日重启任务按「定时运行、命令里有 `lark-channel-bridge` 和 `restart`」认（launchd 的 `StartCalendarInterval`；systemd 同名 `.timer`），改写成同一个服务名、同一时刻的 `ticket bridge restart`（不带 `--if-stale`，和原来一样每天重启）；没有就新建 `dev.larkyard.bridge-restart`（`--if-stale`）。改前把 bridge 服务、`secrets-getter`、重启任务（含 timer）、ticketd 服务拷到 `~/.ticketd/bridge/adopt-backup/<时间>/`，`state.json` 的 `adopted` 记下每个文件的原路径和备份路径、新建的文件、服务名；先记再改，任何一步失败（含 90 秒内没连上）都自动 `--undo`。`--undo` 先确认备份都在（缺一个就什么都不改），再逐个原子拷回、删掉新建的、重新加载重启任务、ticketd 和 bridge 服务。`~/.lark-channel` 里只碰 `secrets-getter`。
 
@@ -540,6 +586,45 @@ worker 判断靠环境变量，worker 去掉变量再用伪终端可以发起 `e
 **调整（2026-11-21，T0054）**：bridge 服务环境里多一个 `LARKYARD_TICKET_BIN=~/.ticketd/app/current/bin/ticket`（跟着版本走的 `current`，和每天的重启任务用的是同一个路径）。fork 上的会议纪要卡片有「派成工单」按钮（`/meeting todo <存档号>#<序号>`，只有管理员能点），bridge 用它执行 `ticket new`；没有这个变量时 bridge 退回 PATH 上的 `ticket`，而服务的 PATH 里没有它。已装好的机器重新执行一次 `ticket setup`（服务定义变了才重新加载 bridge）或 `ticket bridge adopt` 之后生效。
 
 **没实测的**（单测和临时 HOME 全流程只用了替身）：真实租户上的扫码建应用、bot 身份查应用所有者、真实 launchd 下的 bridge 重启和在线确认、Linux 上的整套服务。
+
+
+### 13.x 工单快速通道（2026-11-27，fork 提交 804f150）
+
+起因：主会话 9 天 $78.7 里约 $27 花在纯派单 / 转发 / 查询上；其中「引用工单卡片回复」「停 T0005」这类消息结构是确定的，不需要模型判断。fork 是我们自己的，所以在 bridge 里加了一条确定性的快速通道（`src/larkyard/ticket-fast-path.ts`，只在 `larkyard/vendor` 分支上；对上游代码只改了 `intakeMessage` 里斜杠命令之后的一行调用和一个 import）。
+
+- 启用条件：bridge 服务的环境里有 `LARKYARD_TICKET_BIN`（Larkyard 生成的 bridge 服务定义本来就带，会议纪要的「派成工单」也用它）。和会议纪要不同，这里没有退回 PATH 里 `ticket` 的兜底：不由 Larkyard 管理的 bridge 行为和上游完全一样。
+- 处理范围（访问控制、群聊 @ 规则、斜杠命令都在它之前照常生效；带附件的消息不处理）：
+  - 引用了一条消息、且 `ticket lookup --message <被引用的消息>` 命中：整条消息恰好是控制词时执行控制——停 / 停止 / 不做了 / 别做了 → `stop`；先别动 / 暂停 / 等我确认 → `hold`；继续 / 可以了 / 恢复 / 接着做 → `release`（工单既没暂停也没停止时改为追问）；执行 / 批准 / 可以执行 → `approve`（没有待批准的沙箱外执行时改为追问）；换新会话重来 / 会话坏了重开 → `restart`。其余一律 `ticket send <工单> --message <这条消息> --text <去掉开头 @ 的原话>`。话题群里话题根消息不算引用（和 bridge 的规则一致）。
+  - 没有引用、整条消息是「控制词 + 工单号」（停 T0005、先别动t0012）：对这个工单执行控制；被拒绝的「继续」「执行」没有引用可作上下文，交回主会话判断。
+  - 其他（没引用也没工单号、引用的不是工单消息、只是提到工单号的句子）交回主会话。
+- 回复：命令的标准输出，被拒绝时是它的报错行（「错误：…」），作为文字回复到用户这条消息下（话题群里回复在话题内），和主会话原样转告的效果一样。
+- 失败兜底：`ticket` 起不来或 15 秒内没结束（会被杀掉）就交回主会话；命令已经执行、只是回复发送失败时不交回（避免执行两次）。
+- 存量机器补环境变量：bridge 服务文件只在 `ticket setup` / `ticket bridge adopt` 时生成，自动更新不重写，较早接管的机器上一直没有 `LARKYARD_TICKET_BIN`（会议纪要的「派成工单」靠 PATH 兜底才能用，快速通道则不会启用）。`bridge.refresh_service` 在每次 `ticket bridge restart`（含每天 `--if-stale` 的定时重启和升级后的重启）时检查：缺这个变量或路径不对就按现在的模板重写，原有的 PATH、`LARK_CHANNEL_HOME`、日志位置照旧，并用 `load`（macOS bootout + bootstrap，Linux daemon-reload + restart）让新环境生效——光 kickstart 读不到改过的 plist；即使 bridge 已是当前版本，`--if-stale` 也会为此重启一次。两个平台都有单测。
+- 还没覆盖：原生 Windows（PR #43）用的是 npm 上的上游 bridge，没有这条快速通道；以后 Windows 改用打包的 bridge 时，`ticket.cmd` 不能被 Node 直接 spawn（新版 Node 拒绝不经 shell 执行 .cmd / .bat），执行器要改成经 shell 调用，并在 windows-latest 上补测试。
+- 测试（先写测试）：fork 里意图判断、路由、真实进程的执行器的单测，以及经 `startChannel` 跑完整收消息流程、用真实可执行的假 `ticket` 验证主会话一次都没启动的集成测试；fork 全部 837 个测试、类型检查、构建通过。
+- **调整（2026-11-29）效果进统计**：`ticket stats` 加一行「快速通道：N 条直接交给 ticketd，主会话收到 M 条（快速通道占 x%）」，用来判断快速通道省了多少、要不要再扩规则。数据来自 bridge 日志（和「主会话当前累计」读同一批文件：`$LARK_CHANNEL_HOME/config.json` 的 activeProfile 下的 `logs/bridge-YYYYMMDD.jsonl`），按 intake 阶段的 `larkyard-fast-path`（交给 ticketd）和 `queued`（进主会话）计数，按消息 id 去重，窗口按每行的 `ts` 筛；斜杠命令两边都不算。两类都是 0、日志不存在或读不懂时不显示这一行，坏行跳过，不影响别的统计。日志路径两个平台相同，没有平台分支。
+
+### 13.y 源码并入仓库、空闲换新（2026-11-28，T0112）
+
+起因：0.3.13 的工单快速通道已经发出去，但新 bridge 要等到每天 04:07 的窗口才换上，当天白天一直「待生效」；改 bridge 要在 fork 和本仓库各提一次。用户的决定：bridge 闲下来就换；源码搬进来自己维护，不再跟上游同步。
+
+**源码并入仓库**
+- `bridge/` 是 fork 提交 804f150（上游 0.7.1 + 会议、附件、工单快速通道）的快照，fork 的历史留在 fork 仓库里。改动只有：去掉 fork 自己的 CI（并进 `.github/workflows/tests.yml` 的 `bridge` 任务，ubuntu + macOS，Node 20：test、typecheck、build）、一个测试里的应用 id 换成占位值、示例邮箱和文档链接的行标上 `check-private: ignore`。`bridge/LICENSE`（上游 MIT）保留，`NOTICE.md` 改成说明源码在这里。
+- `vendor/bridge.lock.json` 取消。`scripts/build_bridge.py --ref <tag>` 用 `git archive <tag>:bridge` 取已提交的源码（不读工作树），在构建目录里 `pnpm install --frozen-lockfile`、`pnpm build`，其余组装步骤不变。`BRIDGE.json` 的 `commit` 改为 `<tag>:bridge` 的 git 树对象号（40 位，源码一个字节不变它就不变；字段名不变，老客户端照常比较），`repo` 写 `larkyard`，多一个 `source: "bridge/"`。
+- `release.py release`：tag 里有 `bridge/` 时必须给 `--bridge`，`BRIDGE.json` 的 `commit` 必须等于这个 tag 的 `bridge/` 树对象号；更早的 tag 照旧按它的锁文件核对（重打老版本用）。`bridge/` 源码不进发版包（包里只有构建好的 `vendor/bridge/`）。
+- 实测：从 `bridge/` 构建出的 `dist/` 和 `node_modules/` 与 0.3.13 发出去的逐字节相同（只有 `README.md` 多了标注、`BRIDGE.json` 换了标识）；bridge 的 837 个测试在沙箱里 825 个通过，12 个是 UI 服务要在本机监听端口（沙箱禁止）。
+
+**空闲换新**（`ticketd/bridgeidle.py`，守护进程主循环每拍调 `Lane.tick`）
+- 节奏：每 5 分钟看一次（和控制台心跳同一节奏），只读文件、不发请求；真正的重启在后台线程里做，调的就是 `bridge.restart(if_stale=True, how="idle")`（同样的 `ensure_runtime`、切链接、90 秒在线确认、连不上切回并私信主用户）。
+- 什么时候换（`bridgeidle.due`）：`TICKETD_BRIDGE_IDLE_MINUTES`（默认 15，0 = 关掉）大于 0；调度器没有在装 Larkyard 更新（`update_hold`）；bridge 服务是 Larkyard 写的；Larkyard 不在试用期；有要换的东西——当前版本带的 bridge 和在用的不同、服务文件缺现在模板的环境（`service_outdated`，目前是 `LARKYARD_TICKET_BIN`）、或上次换到一半（见下）；同一个目标上次空闲换新失败还不到 24 小时的不再试（每天的窗口照旧）；bridge 空闲。
+- 空闲怎么看（`bridge.activity`，读 bridge 日志目录里日期最新的两份 `bridge-<日期>.jsonl`，各最后 8MB；安静的日子 bridge 一行都不写，所以不按今天昨天找）：按时间顺序走，`pool acquired / released` 带的 `active` 是当前在跑的主会话数，最后的 `active` 大于 0 算忙；`supervisor/profile-online`（进程起来）把计数清零——但它记在长连接连上之后，重启后补投的消息可能先开了会话，所以它之前 120 秒内的并发池计数留着。「有人在用」的事件：`intake`、`queue`、`pool`、`run`、`agent`、`flush`、`prompt`、`session`、`card`、`outbound`、`reaction`、`command`、`stream`、`quote`、`media`、`attachment`、`meeting`（不含一直在刷的 `poll-failed` / `poll-page`）；SDK 报错、长连接保活、`lark-info` 这些一直在刷的不算。最近一条「有人在用」早于 15 分钟（或读到的范围里没有）才算空闲；日志读不到不换；读的范围被截断、里面又没有任何并发池或启动事件（一次很长的会话的开头被噪声挤出去了）算「看不出」，不换。这些事件旧 bridge（0.3.13 及以前）就有，所以 0.3.13 待生效的机器升级到带这个功能的版本后，空闲时就会换上快速通道。
+- 动手前再看一眼：`ensure_runtime` 可能要下载几分钟，`restart` 的 `guard` 在运行时准备好、改任何东西之前再判断一次空闲，这时有人在用就抛 `NotIdle`、什么都不改、不算失败。
+- 守护进程里能重启：ticketd 服务的环境里本来就有 `LARK_CHANNEL=1`（launchd / systemd 模板），`restart` 原来见到它就拒绝（防主会话把自己杀掉）。守护进程不是 bridge 的子进程，空闲换新传 `in_daemon=True` 跳过这一条；worker 照样拒绝，命令行和主会话照旧拒绝。
+- 和别的重启互斥：`bridge.restart` 在 `~/.ticketd/bridge/restart.lock` 上拿非阻塞的 flock，拿不到抛 `RestartBusy`（每天的任务、手动 restart、空闲换新同一时间只有一个在做）；空闲换新遇到它直接让出、不记失败。守护进程在换 bridge 期间不调 `Updater.tick`（不装更新、不切回；最多几分钟），免得按退出码 75 退出时把换到一半的重启打断。
+- 换到一半：`restart` 在改服务文件、切链接之前记 `state.json` 的 `switching`，记下这次的结果（`last_restart`）时清掉；只有运行时准备失败、还什么都没改时也清掉。进程在中间被杀（守护进程退出、Ctrl-C）时链接或服务文件已经是新的、跑的还是旧进程，`stale()` 看不出来；`switch_unfinished()` 看到 `switching` 就让空闲换新和 `restart --if-stale` 再做一次，并且用重新加载服务（被打断的那次可能已经改了服务文件）。服务文件改了、加载却失败时标记留着，下一次再加载；空闲换新退避期间由每天的窗口重试。空闲换新记退避（`idle_attempt`）也在重启锁里写，拿不到锁就不记。
+- 记录：`last_restart` 多一个 `how: "idle"`（`ticket bridge status` 显示「空闲时自动换新」），`state.json` 的 `idle_attempt` 记最近一次空闲换新的目标、时间、成败。成功不发消息；失败由 `restart` 私信一次（和每天的窗口一样）。`ticket doctor` 的待生效提示改为「bridge 空闲 15 分钟后自动换上（最晚每天 04:07）」，主会话约定同步（上一版模板的摘要进 `CLAUDE.md.history`）。
+- 没覆盖的：日志判断不到的活动——会议里机器人只在听、没有提问时不写日志，空闲换新可能在会议中重启 bridge（会议状态本来就落盘，重启后 `resume` 接上，和每天的窗口一样）；主会话在跑时 `pool` 有记录，不会被打断。
+- 测试：`tests/test_bridgeidle.py`（日志判断含启动宽限、截断看不出、安静几天、两个平台的空闲换新、5 分钟节奏、失败退避、互斥、换到一半补救、服务环境补齐、下载期间来人不换、守护进程环境里的 LARK_CHANNEL）、`tests/test_build_bridge.py`（取源码）、`tests/test_release.py`（按树对象号核对、源码不进包、老 tag 按锁文件）。
 
 ## 14. 升级已有安装（2026-11-21，T0056）
 
@@ -574,9 +659,75 @@ worker 判断靠环境变量，worker 去掉变量再用伪终端可以发起 `e
 **怎么做**（`ticketd/workspace.py`）：守护进程每次启动（升级后由启动器拉起的那次也算）看一眼 bridge 工作目录的 `CLAUDE.md`：
 - 和本版模板渲染结果一致：不动。
 - 把根目录换回 `@LARKYARD@` 后，逐字等于 `workspace/CLAUDE.md.history` 里某一版发过的模板（sha256）：说明没人手改过，备份成 `CLAUDE.md.bak-<时间>`（`O_EXCL`、保留原权限），换成本版模板。根目录先试本机已知的（`current`、本仓库，路径里有空格也认得），再试从 `<根>/bin/ticket` 认出来的；换的时候沿用文件里原来的根目录（它的 `bin/ticket` 不在了才用 `current`），只换内容、不换主会话用的那份 `ticket`。根目录混着两种写法、是符号链接或硬链接、备份后文件又被改了（备份随之删掉）：不动。
-- 只在受管安装里做：开发时从克隆或 worktree 起的守护进程不碰真实的主会话约定（单测也清掉 `TICKETD_WORKSPACE`）。非受管时 doctor 提示用 `setup-workspace.sh --force`。
+- 只在受管安装里做：开发时从克隆或 worktree 起的守护进程不碰真实的主会话约定（单测也清掉 `TICKETD_WORKSPACE`）。非受管时 doctor 提示用 `setup-workspace.sh --force`。**调整（2026-11-28，T0109）Windows**：原生 Windows 的安装向导在 Git Bash 里渲染，根目录写成 `C:/Users/…/larkyard`（`pwd -W`），原来只认 `/` 开头的根目录，认不出 → 当成手改过 → 自检 ❌、也不自动换新版（Windows 同事一直停在装机时的规则）。现在盘符开头的（`C:/…`、`C:\…`）也认，本机已知根目录两种写法都试，`root()` 用 `/` 分隔；Windows 的正式安装就是一份克隆（还没有受管安装），所以 Windows 上从克隆运行也自动同步（`workspace.auto_sync()`），macOS / Linux 的克隆照旧不动。
 - 其他（手改过、没有工作目录）：不动；`ticket doctor` 照旧提示（没改过的旧版提示「下次启动自动换」）。私人约定一直写在 `CLAUDE.local.md`，不受影响。
 - 改模板时把改之前那一版的摘要追加进 `CLAUDE.md.history`；`tests/test_workspace.py` 在完整克隆里核对每个提交过的模板都在里面。
 
 **模板这次加的规则**：生图、生视频、改图一律派单，不在主会话里先试；不说「没开通 / 找管理员」，不找 key、不试别的网关。gen-image 那边配合：不在工单里时报 `NotInTicket`（「这里不是 Larkyard 工单，要派单，不代表没开通」），探测命令不再去探模型。
 
+
+## 15. 分层记忆与工作范式（2026-11-29）
+
+起因：同一件事反复派单时，每张新单的 worker 都从零开始，反复读旧工单目录，做过的决定、踩过的坑带不过来，越做越偏；写代码的单子质量也靠 worker 当次发挥。设计稿见 `docs/superpowers/specs/2026-11-29-memory-and-paradigm-design.md`。做法是三层：越往下越具体，索引常驻、正文按需读。
+
+```
+全局层  工作范式库  prompts/paradigms/*.md   随发版；索引在 worker 系统提示里，任务卡点名该读哪几份
+项目层  项目档案    <项目目录>/<名>/档案.md   每个长期项目一份，ticketd 自动维护；摘要进任务卡，全文按需读
+工单层  结果.md     固定的三个小节             本单决定 / 禁区 / 项目现状，收尾时合并进项目档案
+```
+
+### 15.1 工作范式（全局层）
+
+- `prompts/paradigms/*.md`，一份一个范式，文件头写名字和「什么时候读」；首批十份：`change-grading`（改动分级 S/M/L）、`tdd`、`review`、`spec-first`、`privacy`（去敏）、`handoff`（上下文快满时写进度）、`honest-delivery`（已生成不等于线上生效）、`root-cause`、`fullstack-split`、`frontend-components`。
+- worker 系统提示里只放索引（`paradigms.index_text()`，每条一行），正文由 worker 自己 Read。调整（2026-11-29）：随仓库发的范式只在索引开头写一次目录（「正文在 <目录>/<名字>.md」），条目只写名字和什么时候读，本机追加的照写完整路径——原来每条都写完整路径，安装路径长时（如 worktree、受管安装的版本目录）索引会超过 1500 字节，现在约 700 字节、和安装路径无关。
+- 任务卡的「本单建议先读的工作范式」由 `paradigms.pick(cat, 标题, 原话)` 点名，只对 `cat=code` 的单：固定点名 `change-grading`、`tdd`、`review`、`honest-delivery`；再按标题和原话里的关键词加点名（`paradigms._RULES` 一张表：修 bug 点 `root-cause`，前端 / 页面 / 组件点 `frontend-components`，小软件 / 网站 / 应用点 `fullstack-split`，推送 / 开源点 `privacy`，设计文档 / 改行为点 `spec-first`），加规则只改这张表。
+- 前后端分离指代码结构上分开（前端可直接打开或静态部署，后端是独立的接口 / 数据层，各有目录和测试），不要求交付常驻后端服务；用户明确拒绝时例外，并把「用户要求不分离」记成项目决定。
+- 范式按改动大小分级：小改只过自查清单，中等以上才先写测试并起独立审查，防止写代码单的成本悄悄上涨（见 §15.6 的统计行）。
+
+### 15.2 项目档案（项目层）
+
+- **存放**：`TICKETD_PROJECTS`（默认工作根目录下的「项目」）里每个项目一个子目录，里面是 `档案.md`。目录名必须等于档案标题「# 项目档案：<名>」里的名字，对不上的不登记。名字不能为空、不能以 `.` 或空白开头、不含 `/` `\`、最多 40 个字符，`none` 保留。
+- **md 文件是唯一的数据源**：ticketd 解析 md、按小节就地合并，不另存结构化数据再重新渲染，所以人手改过的内容（含手写的小节、没有编号的禁区行）保留。头部有名字、关键词、目录、版本、已用编号、最近合并；小节依次为现状、禁区、已定的决定、待办、相关工单、现状历史。
+- **编号稳定、永不复用**：决定 `D<n>`、禁区 `X<n>`，档案头的「已用编号」记各类的最高水位，只增不减；撤回、整理后新条目也不会拿到旧号。没有「已用编号」的手写档案，按已有条目的最大编号推出来。条目带出处工单号和日期。被推翻 / 解除的条目留在全文里，标「已被 Txxxx 推翻 / 解除」，不再进任务卡摘要。
+- **上限**：现状最多 `STATUS_MAX_LINES`=40 行，保留 `HISTORY_KEEP`=5 版现状历史（每版带来源工单，供撤回用）；任务卡摘要总长 `BRIEF_MAX`=2048 字节。
+- **归属**：派单时 `projects.resolve` 用确定性规则（不用模型）：显式 `--project` 优先（`none` = 明确不归入）；否则标题、原话、备注命中项目关键词，或 `--grant` 的目录落在项目目录里。关键词和文本都先 NFKC + 小写；纯 ASCII 的关键词按单词边界匹配（`ui` 不命中 build，命中 fix the UI；和范式点名共用 `paradigms.has_keyword`），其余做子串匹配。匹配不到就不归属，照原样做。归属写在 `tickets.project`，用户看得到（确认文案多一行「归入项目」）、改得了（§15.5）。
+- **命令**：`ticket project new <名> --keyword K [--keyword K…] [--dir 目录…]`、`ticket project ls`、`ticket project show <名>`、`ticket project import <名> <文件> [--replace]`（覆盖已有档案时版本取新旧两者的较大值再加 1，「已用编号」按类取旧档案、草稿头部、草稿条目三者的最大值，保证只增不减）、`ticket project set <名|none> [--ticket T]`；在 worker 沙箱里 `set` 不直接改，写一份 spool 请求由守护进程执行。项目由主会话**提议**、用户回「建」才建（规则在 `workspace/CLAUDE.md.tmpl`）；已有的长期项目靠一张建档单：worker 读相关工单的结果.md，按 `ticket project show` 的格式写草稿发给用户，确认后 `import`。
+
+### 15.3 摘要、收尾检查、合并
+
+- **任务卡摘要**（`projects.brief`，属于项目的单第一轮带；追问轮不重复，改归属后的下一轮除外，见 §15.5）：标题写明「背景，不是需求；和用户原话冲突时以原话为准」，内容按优先级分预算：有效禁区最多 `BRIEF_BANS`=600 字节 > 现状最多 `BRIEF_STATUS`=900 字节（整行截断）> 最近的有效决定（新的在前，至少 `BRIEF_DECISIONS_MIN`=3 条，每条最多 120 字节），再附档案全文路径和相关工单数。总长不超过 2048 字节。摘要里写明当时的档案版本，worker 的「项目现状」要基于它。
+- **ready 前检查**（`projects.check_result`，worker 在沙箱里执行 `ticket report --status ready` 时做，不过就报错、worker 改后重报）：① `结果.md` 有「本单决定」「禁区」「项目现状」三个小节（没有内容写「- 无」；没有仓库的项目、任何大类的单都一样要写）；② 「项目现状」第一行写「基于档案版本：<n>」，且 n 等于档案当前版本——档案在开工后被别的单改过就要求重读档案、重写现状再报，不让后完成的静默覆盖；例外：版本是这张单自己上一次 ready 抬高的（`最近合并` 是本单）不算过期；③ 现状不超过 40 行；④ 「推翻 D<n>：原因」「解除 X<n>：原因」写在哪个小节都认，按编号前缀分流（D → 推翻，X → 解除）；动词和前缀对不上（「推翻 X…」「解除 D…」）报错说明正确写法，合并时也不会把它当成新条目；编号必须存在；手写、没有出处的条目不能按编号推翻 / 解除（报「<id> 是手写条目……请用户直接改档案」）。
+- **合并**（`projects.on_final_report`，终态汇报之后在事务外做，确定性、不调模型；`write_archive` 在数据库事务里读改写、原子替换，守护进程和 CLI 靠它串行）：
+  - `ready`：决定和禁区按出处去重后追加（分配新编号）；推翻 / 解除按编号标注；现状整段替换并标来源，旧现状进现状历史；相关工单加一行（标题、结果、结果.md 路径）；版本加 1，「最近合并」记本单。
+  - **现状替换的把关**（调整 2026-11-29，终审 I1）：ready 检查在 worker 沙箱里做，和合并之间隔着一个收件周期，期间别的单可能已经合并；改归属后同一轮报的 ready 更是对着旧项目写的（两个档案的版本号可能碰巧相同）。所以守护进程合并时再查一次（`projects._status_blocked`）：只有「基于档案版本」等于档案当前版本、或「最近合并」就是本单时才替换现状；这张单还有没送到 worker 的 `project_brief` 输入（改归属后还没拿到新摘要）时一律不替换。不替换时决定、禁区、相关工单照常合并，记 `project_status_skipped`（原因写明基于版本和当前版本）。改归属时并入新档案的那次合并不把本单记成「最近合并」（它的结果.md 是对着原项目写的），所以之后不改结果.md 再报 ready 仍按版本检查。
+  - 非 ready 的终态（`failed`、`dropped`）：只在这张单还没有「相关工单」行时补一行（已有行——尤其是之前的 ready 行——不覆盖），不动决定、禁区和现状，**不抬版本**。
+  - 缺小节（旧单、或绕过了检查）：照空小节合并，记 `project_sections_missing`。
+  - 合并失败不影响汇报：只记 `project_merge_failed`。
+
+### 15.4 可撤回
+
+每条决定、禁区和每一版现状都记着来源工单，所以一张单写进档案的东西可以整份撤掉（`projects.revert`）：撤掉它加的决定和禁区，恢复它推翻 / 解除的条目，现状回到它写入之前的那一版，相关工单行去掉；撤回本身也算一次改动，版本加 1。
+
+### 15.5 改归属
+
+主会话执行 `ticket project set <名|none> --ticket <工单号>`；worker 里（引用工单卡片的追问由 bridge 交给工单）执行 `ticket project set <名|none>`，经 spool 由守护进程执行（`project_set` / `project_set_failed` 事件；spool 文件里 sqlite 出错的标坏、同批其他请求照常处理）。`projects.reassign` 的顺序固定：
+
+1. 旧项目的档案撤回（旧档案已不存在就跳过）；
+2. `UPDATE tickets SET project`；
+3. 这张单已报过 ready 的，把它现在的 `结果.md` 并进新档案（读不了按空小节合并）。**这一步从不替换新档案的现状**（那是对着旧项目写的），只并决定、禁区和相关工单行，记 `project_status_skipped`；worker 下一次对着新档案报 ready 时再写现状。
+
+三步各自一个事务。第 3 步失败不抛异常：记 `project_merge_failed`，返回「已把 T 改到「X」，但档案没写进去（…）；再执行一次同样的命令会补上」。**重跑即自愈**：目标就是当前归属、这张单已报过 ready 而新档案「相关工单」里没有它时，补写，不重复撤回。新项目不存在、名字不合法时直接报错，不动任何东西。
+
+**改完之后**（调整 2026-11-29，终审 I1 / I3）：
+- 第 2 步同一个事务里给这张单排一条 `project_brief` 输入：改到项目时写「本单已从「A」改到项目「B」……」，`worker.compose_card` 渲染成「系统通知（改归属）」并附上新项目的摘要（渲染时现读档案，同一批里只渲染最后一条；第一轮的任务卡本来就带摘要，只留通知）；移出项目时只通知「不再属于任何项目，不用写三个小节」。下一轮的 `TICKETD_PROJECT_ARCHIVE` 由 `worker_env` 按当时的 `tickets.project` 给，自然是新档案。
+- 改归属的输入（`core.PROJECT_INPUT_KINDS`：`project_brief`、`project_set_failed`）只在这张单最近一份汇报是 `progress`、或还没有汇报时才单独起一轮（`scheduler._launch`）；已做完或在等用户的单不为它花一轮，留给下一次追问一起送。
+- worker 改归属的约定（`prompts/worker.md`）：`ticket project set …` 之后执行 `ticket report --status progress …` 结束本轮，不报 ready。一轮里只报了 progress、且本轮留下了改归属的输入时，按正常结束处理（`scheduler._project_handoff`，不当成「未交汇报就退出」），下一轮带着新摘要和新档案接着做。
+- worker 沙箱里 `ticket project set <名>` 先查 `projects.archive_path(名)` 是不是文件（项目目录沙箱里读得到，不开库；`worker_env` 把 `TICKETD_PROJECTS` 传给 worker，免得沙箱里读不到 `config.env` 时算错目录），不存在就退出码 2：「没有项目「<名>」：先请用户建项目」。守护进程那边仍然失败的（`project_set_failed`），除了记事件，再给这张单排一条 `project_set_failed` 输入说明没改成，下一轮 worker 就知道。
+
+### 15.6 事件、统计、配置
+
+- 事件：`project_merge`、`project_sections_missing`、`project_merge_failed`、`project_status_skipped`（ready 合并没替换现状）、`project_brief_failed`（任务卡读不了档案，不放摘要照常开工）、`project_set`、`project_set_failed`。
+- `ticket stats` 加两行（`metrics._project_lines`）：`项目档案：<N> 个项目；本期合并 <M> 次，<K> 次缺小节[；档案该整理了：<名>（有效决定 <n> 条）]`，没有项目时不显示；整理提示的条件是有效（未被推翻）决定超过 `TIDY_DECISIONS`=40 条，或档案超过 `TIDY_BYTES`=32KB；`写代码单：<n> 张，平均每张 $<x>`，取窗口内新建、`cat='code'` 的工单的 `cost_usd`，没有就不显示（范式分级的成本护栏）。事件行不再重复列 `project_merge` / `project_sections_missing`。v1 不做自动整理：真要整理时开一张整理单，由 worker 读全文、合并重复决定，用户确认后再 `import --replace`。
+- 匿名统计（调整 2026-11-29，终审 M2）：`project_*` 事件不在 `events` 的白名单里，加键要升 schema，这一版先不计入（不落进 `other`）。
+- 配置：`TICKETD_PROJECTS`（项目档案根目录）。
+- 主会话约定（`workspace/CLAUDE.md.tmpl`「长期项目」一段）：提议建项目、`--project`、转述「归入项目」行、「不是这个项目」改归属、建档；旧版模板摘要已追加进 `CLAUDE.md.history`，停在旧版的电脑启动时自动换新（§14）。

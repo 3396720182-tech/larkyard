@@ -6,7 +6,7 @@ import re
 from pathlib import Path
 from typing import List, Optional
 
-from . import config, gateway, host, safefs, templates
+from . import config, gateway, host, paradigms, safefs, templates
 
 ASSIGNMENT = """# 工单 {id}：{title}
 
@@ -18,7 +18,7 @@ ASSIGNMENT = """# 工单 {id}：{title}
 {request}
 
 ## 派单备注（只是背景，不是需求）
-{note}"""
+{note}{project}{paradigms}"""
 
 FOLLOWUP = """## 用户追问（消息 {mid}）
 {text}
@@ -29,7 +29,7 @@ FOLLOWUP = """## 用户追问（消息 {mid}）
 # 压缩会话时的保留要求（2026-11-09 实测：不带要求时「已经部署过、不能再部署」这类决定会被丢掉，带上之后保住了）
 COMPACT_PROMPT = ("/compact 压缩时必须逐条原样保留：用户明确做出的决定和限制（尤其是「不要做 / 不能再做」的）、授权和审批（可写目录、"
                   "沙箱外执行的申请和结果）、已经执行过的外部动作（部署、推送、发消息、花钱的生成）及其结果、未完成的事项和下一步、"
-                  "用户最初的目标和验收标准、关键文件路径和函数名、工单号和工单目录、结果.md 里记的进度。"
+                  "用户最初的目标和验收标准、关键文件路径和函数名、工单号和工单目录、所属项目和项目档案路径、结果.md 里已写下的本单决定 / 禁区 / 项目现状、结果.md 里记的进度。"
                   "可以丢掉：读过的文件全文、命令的原始输出、探索过程。")
 
 REMINDER = """---
@@ -120,18 +120,51 @@ def last_step(d: dict) -> Optional[str]:
     return step
 
 
-def compose_card(ticket, grant_paths: List[str], inputs, include_assignment: bool) -> str:
+def _ticket_project(ticket) -> Optional[str]:
+    try:
+        return ticket["project"] or None
+    except (KeyError, IndexError):
+        return None
+
+
+def _project_section(ticket, con) -> str:
+    """任务卡里的项目档案摘要（含前导空行）；没有项目或档案读不了时是空串（读不了记 project_brief_failed）。"""
+    name = _ticket_project(ticket)
+    if not name:
+        return ""
+    from . import metrics, projects
+    try:
+        path = projects.archive_path(name)
+        return "\n\n" + projects.brief(path.read_text(encoding="utf-8"), str(path))
+    except Exception as e:  # 档案不在 / 损坏 / 名字不合法：不放这一节，工单照常开工
+        metrics.record(con, ticket["id"], "project_brief_failed", "任务卡读不了项目档案「%s」：%s" % (name, e))
+        return ""
+
+
+def compose_card(ticket, grant_paths: List[str], inputs, include_assignment: bool, con=None) -> str:
     parts = []
     if include_assignment:
+        cat = ticket["cat"] if "cat" in ticket.keys() else None
+        section = paradigms.card_section(paradigms.pick(cat, ticket["title"], ticket["request_text"]))
         parts.append(ASSIGNMENT.format(
             id=ticket["id"], title=ticket["title"], workdir=ticket["workdir"],
             scope="、".join([ticket["workdir"]] + list(grant_paths)) if grant_paths
             else templates.scope_text([]) + "（%s）" % ticket["workdir"],
-            request=ticket["request_text"], note=ticket["router_note"] or "无", sandbox=_sandbox_line(ticket)))
+            request=ticket["request_text"], note=ticket["router_note"] or "无", sandbox=_sandbox_line(ticket),
+            project=_project_section(ticket, con),
+            paradigms="\n\n" + section if section else ""))
+    briefs = [i for i in inputs if i["kind"] == "project_brief"]
     for i in inputs:
         if i["kind"] == "assignment":
             continue
-        if i["kind"] == "followup":
+        if i["kind"] == "project_brief":
+            # 改归属：只渲染最后一次，摘要按现在的归属现读；第一轮的任务卡已经带了摘要，只留通知
+            if i is briefs[-1]:
+                brief = "" if include_assignment else _project_section(ticket, con)
+                parts.append("## 系统通知（改归属）\n%s%s" % (i["text"], brief))
+        elif i["kind"] == "project_set_failed":
+            parts.append("## 系统通知（改归属没成）\n%s" % i["text"])
+        elif i["kind"] == "followup":
             parts.append(FOLLOWUP.format(mid=i["source_message_id"], text=i["text"]))
         elif i["kind"] == "run_result":
             parts.append(i["text"])  # 自带标题
@@ -210,9 +243,17 @@ def worker_env(ticket) -> dict:
     env["TICKETD_TICKET"] = ticket["id"]
     env["TICKETD_SPOOL"] = str(Path(ticket["workdir"]) / ".reports")
     env["PATH"] = str(config.bin_dir()) + os.pathsep + env.get("PATH", "")
-    for name in (gateway.ENV_TOKEN, gateway.ENV_URL):
+    for name in (gateway.ENV_TOKEN, gateway.ENV_URL, gateway.ENV_STATE):
         env.pop(name, None)  # 只认这一轮签的，不继承守护进程环境里的
     env.update(gateway.worker_env(ticket["id"]))  # 生图网关的子令牌（spec §12），没入网 / 没领到时为空
+    env["TICKETD_PROJECTS"] = str(config.projects_dir())  # 沙箱里 ticket project set 要查项目在不在；config.env 沙箱里未必读得到
+    name = _ticket_project(ticket)
+    if name:
+        from . import projects
+        try:
+            env["TICKETD_PROJECT_ARCHIVE"] = str(projects.archive_path(name))
+        except Exception:
+            pass
     if executor_of(ticket) == "codex" and config.codex_home():
         env["CODEX_HOME"] = config.codex_home()
     if host.is_windows():
@@ -242,10 +283,13 @@ def _windows_env(env: dict, ticket) -> None:
         env["TICKETD_SRT"] = (srt_path(env.get("PATH")) or config.srt_bin()).replace("\\", "/")
         # 包装脚本把命令写在这里再交给 srt（srt-sandbox 账户要能读到，所以放在工单目录里）
         env["TICKETD_SANDBOX_DIR"] = str(Path(ticket["workdir"]) / ".sandbox").replace("\\", "/")
-        # srt 只给命令一份干净的环境：这些变量由包装脚本带进去（ticket report、生图网关、用户白名单里的变量）
+        # srt 只给命令一份干净的环境：这些变量由包装脚本带进去（ticket report / ticket project set 和报 ready 前的
+        # 项目档案检查、生图网关、用户白名单里的变量）
         names = ["TICKETD_TICKET", "TICKETD_SPOOL", "TICKETD_PYTHON", "TICKETD_HOME", "PYTHONUTF8", "PYTHONIOENCODING",
+                 "TICKETD_PROJECTS", "TICKETD_PROJECT_ARCHIVE",
                  "LARK_CHANNEL", "LARK_CHANNEL_HOME", "LARK_CHANNEL_PROFILE", "LARK_CHANNEL_CONFIG",
-                 "LARKSUITE_CLI_CONFIG_DIR", gateway.ENV_TOKEN, gateway.ENV_URL] + list(config.worker_env_names())
+                 "LARKSUITE_CLI_CONFIG_DIR", gateway.ENV_TOKEN, gateway.ENV_URL, gateway.ENV_STATE] + list(
+                     config.worker_env_names())
         env["TICKETD_SANDBOX_ENV"] = " ".join(n for n in dict.fromkeys(names) if re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", n))
 
 

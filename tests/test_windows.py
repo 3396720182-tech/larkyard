@@ -123,8 +123,10 @@ class WindowsBranchTest(TicketdTestCase):
         self.assertEqual(env["TICKETD_SRT"], "C:/npm/srt.cmd")
         self.assertTrue(env["TICKETD_SRT_SETTINGS"].endswith("T0001.srt.json"))
         names = env["TICKETD_SANDBOX_ENV"].split()
-        for n in ("TICKETD_SPOOL", "TICKETD_TICKET", "TICKETD_PYTHON", "MY_TOKEN"):
+        for n in ("TICKETD_SPOOL", "TICKETD_TICKET", "TICKETD_PYTHON", "MY_TOKEN",
+                  "TICKETD_PROJECTS", "TICKETD_PROJECT_ARCHIVE", "LARKYARD_GATEWAY_STATE"):
             self.assertIn(n, names)
+        self.assertIn("TICKETD_PROJECTS", env)  # 沙箱里 ticket project set 查项目在不在要用
         self.assertNotIn("bad name", env["TICKETD_SANDBOX_ENV"])
         self.assertEqual(env["PYTHONUTF8"], "1")
 
@@ -249,6 +251,85 @@ class WindowsBranchTest(TicketdTestCase):
                 with mock.patch("sys.stderr") as err:
                     self.assertEqual(cli.main(argv), 2, argv)
                 self.assertIn("Windows", "".join(c.args[0] for c in err.write.call_args_list))
+
+    def test_bridge_bundled_only_off_windows(self):
+        """Windows 还用 npm 装的上游 bridge（spec §3.2 调整 2026-11-29）：自检不提 ticket setup，空闲换新不碰服务文件。"""
+        from ticketd import bridge, bridgeidle
+        with on_windows():
+            self.assertFalse(bridge.bundled_supported())
+            self.assertTrue(bridge.doctor_line().startswith("ℹ️ bridge：原生 Windows"))
+            with mock.patch.object(bridge, "bridge_service_file", side_effect=AssertionError("不该查服务文件")):
+                self.assertIn("Windows", bridgeidle.due(time.time())[0])
+                lane = bridgeidle.Lane(restart=mock.Mock(side_effect=AssertionError("不该重启")),
+                                       log=lambda *a, **k: None)
+                self.assertFalse(lane.tick())
+                self.assertEqual(lane.last_error, "")
+        for plat in ("darwin", "linux"):
+            with mock.patch("ticketd.host.system", lambda: plat):
+                self.assertTrue(bridge.bundled_supported())
+                self.assertNotIn("Windows", bridgeidle.due(time.time())[0])
+                self.assertFalse(bridge.doctor_line().startswith("ℹ️ bridge：原生 Windows"))  # 原有的检查
+
+    def test_project_names_portable_on_windows(self):
+        from ticketd import core, host, projects
+        for bad in ("a:b", 'x"y', "q?", "end.", "end ", "CON", "nul.txt", "com1"):
+            with on_windows():
+                self.assertTrue(host.filename_problem(bad), bad)
+                with self.assertRaises(core.TicketError):
+                    projects._check_name(bad)
+                with self.assertRaises(core.TicketError):
+                    projects.archive_path(bad)
+            with mock.patch("ticketd.host.system", lambda: "darwin"):
+                self.assertEqual(host.filename_problem(bad), "")  # macOS / Linux 不额外限制
+        with on_windows():
+            self.assertEqual(host.filename_problem("海报 第二季"), "")
+            self.assertEqual(host.filename_problem("CONSOLE"), "")
+            projects._check_name("海报 第二季")
+        with mock.patch("ticketd.host.system", lambda: "darwin"):
+            projects._check_name("a:b")
+
+    def test_replace_retries_only_on_windows(self):
+        from ticketd import host
+        calls = []
+
+        def flaky(src, dst):
+            calls.append((src, dst))
+            if len(calls) < 3:
+                raise PermissionError(13, "in use")
+
+        with on_windows(), mock.patch.object(host.os, "replace", flaky), mock.patch("time.sleep"):
+            host.replace("a", "b")
+        self.assertEqual(len(calls), 3)
+        calls.clear()
+        with mock.patch("ticketd.host.system", lambda: "darwin"), mock.patch.object(host.os, "replace", flaky):
+            with self.assertRaises(PermissionError):
+                host.replace("a", "b")  # 其他平台照旧直接 os.replace，不重试
+        self.assertEqual(len(calls), 1)
+
+    def test_userauth_resolves_lark_cli_shim(self):
+        from ticketd import host, userauth
+        seen = {}
+
+        class P:
+            returncode = 0
+
+            def communicate(self, timeout=None):
+                return '{"ok": true}', ""
+
+        def popen(cmd, **kw):
+            seen["cmd"], seen["kw"] = cmd, kw
+            return P()
+
+        with on_windows(), mock.patch.object(host, "exe_argv", lambda name, path=None: ["node.exe", "run.js"]), \
+                mock.patch.object(userauth.subprocess, "Popen", popen):
+            code, data, _ = userauth._lark(["auth", "status"])
+        self.assertEqual((code, data), (0, {"ok": True}))
+        self.assertEqual(seen["cmd"], ["node.exe", "run.js", "auth", "status"])
+        self.assertEqual(seen["kw"]["encoding"], "utf-8")
+        with mock.patch("ticketd.host.system", lambda: "darwin"), mock.patch.object(userauth.subprocess, "Popen", popen):
+            userauth._lark(["auth", "status"])
+        self.assertEqual(seen["cmd"][1:], ["auth", "status"])  # macOS：命令原样
+        self.assertNotEqual(seen["cmd"][0], "node.exe")
 
     def test_task_xml(self):
         from ticketd import wininstall
@@ -489,6 +570,30 @@ class Win32Test(TicketdTestCase):
         (spool / "bad.json").write_text("{")
         self.assertEqual(core.ingest_spool(con, tid, str(spool)), 1)
         self.assertEqual(sorted(p.name for p in spool.iterdir()), ["bad.json.bad"])
+
+    def test_bridge_restart_lock(self):
+        # bridge 重启互斥锁不用 fcntl（Windows 上没有）
+        from ticketd import bridge
+        lock = bridge._restart_lock()
+        with self.assertRaises(bridge.RestartBusy):
+            bridge._restart_lock()
+        lock.close()
+        bridge._restart_lock().close()
+
+    def test_ingest_spool_project_set(self):
+        # worker 沙箱里的 ticket project set 只写 kind=project_set 的待收件；Windows 的收件分支也要执行它
+        from ticketd import core, projects
+        projects.create("A", ["甲甲"], [])
+        projects.create("B", ["乙乙"], [])
+        tid = self.new_ticket(project="A")
+        spool = self.tmp / "s2" / ".reports"
+        core.write_spool_project(str(spool), "B")
+        self.assertEqual(core.ingest_spool(self.con, tid, str(spool)), 1)
+        self.assertEqual(self.con.execute("SELECT project FROM tickets WHERE id=?", (tid,)).fetchone()[0], "B")
+        self.assertEqual(list(spool.iterdir()), [])
+        core.write_spool_project(str(spool), "不存在")
+        self.assertEqual(core.ingest_spool(self.con, tid, str(spool)), 0)
+        self.assertEqual(len(list(spool.glob("*.json.bad"))), 1)
 
 
 if __name__ == "__main__":

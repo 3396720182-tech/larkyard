@@ -11,7 +11,7 @@ import shlex
 import time
 from typing import Callable, Dict, List
 
-from . import config, host, perms, skills, worker
+from . import config, host, paradigms, perms, skills, worker
 
 NAMES = ("claude", "codex")
 
@@ -208,4 +208,4 @@ def prompt_text(name: str) -> str:
     extra = config.prompt_file().with_name("worker.%s.md" % name)
     if extra.exists():
         base += "\n\n" + extra.read_text(encoding="utf-8")
-    return base
+    return base + "\n\n" + paradigms.index_text()

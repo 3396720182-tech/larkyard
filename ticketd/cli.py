@@ -6,7 +6,7 @@ import sys
 import time
 from pathlib import Path
 
-from . import card, config, core, db, executors, host, metrics, safefs, templates, worker
+from . import card, config, core, db, executors, host, metrics, safefs, templates, usage, worker
 
 HEARTBEAT_STALE = 60
 
@@ -43,6 +43,9 @@ def build_parser() -> argparse.ArgumentParser:
     n.add_argument("--note")
     n.add_argument("--grant", action="append", default=[])
     n.add_argument("--sender")
+    n.add_argument("--cat", help="大类（用量统计用，7 选 1：%s）；不给或认不出时本机按关键词判断" % " / ".join(
+        "%s=%s" % (k, usage.CAT_TEXT[k]) for k in usage.CATS))
+    n.add_argument("--project", help="归入哪个项目（项目名，或 none = 不归入；不给时按关键词和授权目录自动匹配）")
     n.add_argument("--executor", choices=executors.NAMES,
                    help="worker 用哪个 agent（默认 TICKETD_EXECUTOR，未设为 claude）")
 
@@ -72,6 +75,22 @@ def build_parser() -> argparse.ArgumentParser:
     g.add_argument("--local-net", action="store_true", help="放开本机网络：连本机端口、在本机监听（只对 Claude 单生效）")
     g.add_argument("--socket", help="放开一个 unix socket 路径（如 /var/run/docker.sock；只对 Claude 单生效）")
     sub.add_parser("ls")
+    pj = sub.add_parser("project", help="项目档案：new / ls / show / import / set")
+    pjs = pj.add_subparsers(dest="action", required=True)
+    pn = pjs.add_parser("new", help="登记一个项目")
+    pn.add_argument("name")
+    pn.add_argument("--keyword", action="append", default=[], help="匹配关键词（至少一个，每个 ≥ 2 个字符）")
+    pn.add_argument("--dir", action="append", default=[], help="项目目录（绝对路径，可多个）")
+    pjs.add_parser("ls", help="列出项目")
+    ps = pjs.add_parser("show", help="打印档案全文")
+    ps.add_argument("name")
+    pt = pjs.add_parser("set", help="改一张单的归属：项目名，或 none = 移出项目")
+    pt.add_argument("name")
+    pt.add_argument("--ticket", default=os.environ.get("TICKETD_TICKET"))
+    pi = pjs.add_parser("import", help="从文件导入档案")
+    pi.add_argument("name")
+    pi.add_argument("file")
+    pi.add_argument("--replace", action="store_true", help="覆盖已有项目")
     dr = sub.add_parser("doctor", help="配置自检：当前环境和守护进程看到的配置是否一致、主用户、心跳")
     dr.add_argument("--dm", action="store_true", help="让守护进程按它自己的配置真的私信你一条，等它发完报结果")
     st = sub.add_parser("stats", help="最近几天的运行概况（成本、需要你的次数、失败、事件）")
@@ -96,10 +115,11 @@ def build_parser() -> argparse.ArgumentParser:
     en.add_argument("--backup-key", help="备份发版公钥的指纹 SHA256:…")
     en.add_argument("--hostname", help="上报的主机名（默认本机主机名，只保留字母、数字和 . _ -）")
     en.add_argument("--leave", action="store_true", help="退出控制台：通知控制台并删除本机的设备令牌和控制台配置")
-    cs = sub.add_parser("console", help="控制台接入：status / show（下一次心跳的完整内容）/ accept [c1|c2]（换采集清单，"
+    cs = sub.add_parser("console", help="控制台接入：status / show（下一次心跳的完整内容）/ accept [c1|c2|c3]（换采集清单，"
                                         "只由本人在终端执行）")
     cs.add_argument("action", nargs="?", default="status", choices=("status", "show", "accept"))
-    cs.add_argument("version", nargs="?", help="accept：要换成的采集清单版本（默认最新的 c2；c1 = 不再上报出错记录）")
+    cs.add_argument("version", nargs="?", help="accept：要换成的采集清单版本（默认最新的 c3；c2 = 不报用量统计；"
+                                               "c1 = 出错记录也不报）")
     dg = sub.add_parser("diag", help="诊断包：ticket diag [工单号] 生成并显示（不发送）；ticket diag send <文件> [--note 一句话] "
                                      "在本人看过、确认后发给控制台管理员")
     dg.add_argument("args", nargs="*", help="[工单号] 或 send <文件>")
@@ -144,10 +164,39 @@ def _with_warning(out: str) -> str:
 
 
 def cmd_new(con, a) -> str:
+    from . import projects
+    project, tied = projects.resolve(a.project, a.title, _text(a, "request"), a.note, a.grant)
     tid = core.create_ticket(con, chat_id=a.chat, message_id=a.message, title=a.title, slug=a.slug,
                              request_text=_text(a, "request"), ack_text=a.ack, note=a.note,
-                             grant_paths=a.grant, sender=a.sender, executor=a.executor)
-    return _with_warning(templates.ack_message(tid, a.title))
+                             grant_paths=a.grant, sender=a.sender, executor=a.executor, cat=a.cat,
+                             project=project)
+    out = templates.ack_message(tid, a.title)
+    if project:
+        out += "\n归入项目：%s（不对就说「不是这个项目」或「归到 <别的项目>」）" % project
+    elif tied:
+        out += "\n可能属于项目 %s，没有归入（要归入就说「归到 <名>」）" % " / ".join(tied)
+    return _with_warning(out)
+
+
+def cmd_project(con, a) -> str:
+    from . import projects
+    if a.action == "new":
+        path = projects.create(a.name, a.keyword, a.dir)
+        return "已登记项目「%s」：%s" % (a.name, path)
+    if a.action == "ls":
+        return "\n".join("%s 版本 %s 关键词 %s" % (p["name"], p["version"], "、".join(p["keywords"]) or "无")
+                         for p in projects.all_projects())
+    if a.action == "show":
+        try:
+            return projects.archive_path(a.name).read_text(encoding="utf-8").rstrip("\n")
+        except (OSError, UnicodeDecodeError):
+            raise core.TicketError("没有项目「%s」" % a.name)
+    if a.action == "set":
+        if not a.ticket:
+            raise core.TicketError("缺少 --ticket（或环境变量 TICKETD_TICKET）")
+        return projects.reassign(con, a.ticket, None if a.name == "none" else a.name)
+    path = projects.import_archive(con, a.name, a.file, a.replace)
+    return "已导入项目「%s」：%s" % (a.name, path)
 
 
 def cmd_send(con, a) -> str:
@@ -337,7 +386,7 @@ def _status_lines(con, t) -> list:
 
 # ticket doctor 每一项的稳定英文 id（控制台心跳的 doctor.failed 用它，改名要同步控制台；格式 ^[a-z0-9_.-]{1,40}$）
 DOCTOR_IDS = ("config", "config.unknown", "workspace", "costs", "owner", "daemon", "dm", "update", "telemetry",
-              "console", "bridge")
+              "console", "bridge", "user_auth")
 
 
 def doctor_checks(con, dm: bool = False, costs: bool = True) -> list:
@@ -399,10 +448,21 @@ def doctor_checks(con, dm: bool = False, costs: bool = True) -> list:
         lines.append(("bridge", bridge.doctor_line()))
     except Exception as e:
         lines.append(("bridge", "⚠️ bridge 状态读不出来：%r" % (e,)))
+    try:
+        from . import userauth  # 只读守护进程记下的结论（心跳每 5 分钟调一次，不在这里跑 lark-cli）
+        lines.append(("user_auth", userauth.doctor_line(con)))
+    except Exception as e:
+        lines.append(("user_auth", "⚠️ 飞书用户身份状态读不出来：%r" % (e,)))
     return lines
 
 
 def cmd_doctor(con, a) -> str:
+    if not (os.environ.get("TICKETD_TICKET") or os.environ.get("TICKETD_SPOOL")):
+        try:
+            from . import userauth
+            userauth.refresh(con)  # 终端里现查一次（worker 里读不了钥匙串，lark-cli 会报成「没有 token」，不查）
+        except Exception:  # noqa: BLE001
+            pass
     lines = [line for _, line in doctor_checks(con, dm=getattr(a, "dm", False))]
     bad = sum(1 for line in lines if line.startswith("❌"))
     lines.insert(0, "配置自检：%s" % ("没有发现问题" if not bad else "%d 个问题" % bad))
@@ -428,8 +488,7 @@ def _workspace_drift() -> list:
     if st == "same":
         return ["✅ 主会话约定和本仓库的模板一致"]
     if st == "old":
-        from . import update
-        if update.is_managed():
+        if workspace.auto_sync():
             return ["⚠️ 主会话约定（%s）是没改过的旧版模板：守护进程下次启动时自动换成新版（先备份）" % live]
         return ["⚠️ 主会话约定（%s）是没改过的旧版模板：执行 scripts/setup-workspace.sh %s --force 换成新版（会先备份）"
                 % (live, live.parent)]
@@ -590,7 +649,7 @@ def cmd_show(con, a) -> str:
 COMMANDS = {
     "new": cmd_new, "send": cmd_send, "lookup": cmd_lookup, "report": cmd_report,
     "stop": cmd_stop, "hold": cmd_hold, "release": cmd_release, "restart": cmd_restart, "approve": cmd_approve, "grant": cmd_grant,
-    "ls": cmd_ls, "show": cmd_show, "stats": cmd_stats, "doctor": cmd_doctor,
+    "project": cmd_project, "ls": cmd_ls, "show": cmd_show, "stats": cmd_stats, "doctor": cmd_doctor,
     "telemetry": cmd_telemetry, "update": cmd_update, "enroll": cmd_enroll, "console": cmd_console, "diag": cmd_diag,
     "setup": cmd_setup, "bridge": cmd_bridge,
 }
@@ -608,6 +667,17 @@ WINDOWS_UNSUPPORTED = {
 }
 
 
+def _check_project_result(workdir: str, archive: str) -> None:
+    """属于项目的工单报 ready 前检查结果.md；档案读不了时只提示、不拦。"""
+    from . import projects
+    try:
+        projects.parse(Path(archive).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        print("提示：读不了项目档案 %s，跳过检查" % archive, file=sys.stderr)
+        return
+    projects.check_result(Path(workdir) / "结果.md", Path(archive), os.environ.get("TICKETD_TICKET"))
+
+
 def main(argv=None) -> int:
     args = build_parser().parse_args(argv)
     con = None
@@ -618,6 +688,9 @@ def main(argv=None) -> int:
             workdir = os.path.dirname(spool.rstrip("/"))
             if args.status != "progress":
                 core.check_media_artifacts(workdir, args.artifact)
+            archive = os.environ.get("TICKETD_PROJECT_ARCHIVE")
+            if args.status == "ready" and archive:
+                _check_project_result(workdir, archive)
             run = core.read_run_script(workdir, args.run) if args.run else None
             core.write_spool(spool, args.status, args.summary, args.artifact, args.ask, run)
             print("已记录汇报：%s" % args.status)
@@ -627,6 +700,15 @@ def main(argv=None) -> int:
             return 0
         if args.cmd in WINDOWS_UNSUPPORTED and host.is_windows():
             raise core.TicketError(WINDOWS_UNSUPPORTED[args.cmd])
+        if args.cmd == "project" and args.action == "set" and spool:
+            # worker 沙箱内：只登记申请，不开库；ticketd 收件时执行。项目目录沙箱里读得到：先查档案在不在，免得静默失败
+            if args.name != "none":
+                from . import projects
+                if not projects.archive_path(args.name).is_file():
+                    raise core.TicketError("没有项目「%s」：先请用户建项目" % args.name)
+            core.write_spool_project(spool, args.name)
+            print("已登记改归属，ticketd 收件后生效")
+            return 0
         if args.cmd == "migrate":
             # 在打开数据库之前：--dry-run 不能改库，旧守护进程可能还在跑
             from . import bridge, migrate, update
