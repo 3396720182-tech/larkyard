@@ -1,6 +1,6 @@
 # Changelog
 
-## 未发布
+## 0.3.15 — 2026-11-29
 
 - 打包的 bridge 带上「会议智能体可靠性（第 1 批）」：
   - 逐字稿全量落盘：整场会议的字幕和会中弹幕（带发言人和时间）都留着，边开会边写到 `<bridge profile>/meeting-data/transcripts/<会议ID>.jsonl`；散会或离会后整理成一份可读的 `.txt`，纪要卡片页脚写着位置。bridge 中途重启会接着这份文件记，不再丢重启前的内容。不想落盘把 `meeting.transcript.save` 设成 `false`。
