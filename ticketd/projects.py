@@ -14,6 +14,10 @@ STATUS_MAX_LINES = 40     # 「现状」最多几行
 HISTORY_KEEP = 5          # 「现状历史」留几版
 TIDY_DECISIONS = 40       # 有效决定超过这么多条时提示整理
 TIDY_BYTES = 32 * 1024    # 档案超过这么大时提示整理
+BRIEF_BANS = 600          # 摘要里各部分的上限（字节）：禁区最多这么多
+BRIEF_STATUS = 700        # 现状最多这么多（整行截断）；剩下的全给决定
+BRIEF_DECISIONS_MIN = 3   # 决定至少放最新的这么多条
+BRIEF_DECISION_LINE = 120 # 每条决定在摘要里最多这么多字节
 
 MAGIC = "<!-- larkyard-project 1 -->"
 SECTIONS = ("现状", "禁区", "已定的决定", "待办", "相关工单", "现状历史")
@@ -36,7 +40,7 @@ RESULT_FORMAT = """## 本单决定
 <不超过 40 行，整段替换档案里的现状>"""
 
 _TITLE_RE = re.compile(r"^# 项目档案：(?P<name>.+)$")
-_HEAD_RE = re.compile(r"^- (?P<key>关键词|目录|版本)：(?P<val>.*)$")
+_HEAD_RE = re.compile(r"^- (?P<key>关键词|目录|版本|已用编号)：(?P<val>.*)$")
 _SECTION_RE = re.compile(r"^## (?P<title>.+)$")
 _ENTRY_RE = re.compile(r"^- (?P<id>[DX]\d+) (?P<body>.*)$")
 _SRC_RE = re.compile(r"（(?P<src>T\d{4,})\s(?P<date>\d{4}-\d{2}-\d{2})(?:；(?P<retired>.*))?）$")
@@ -63,14 +67,18 @@ def _strip_blank(lines: List[str]) -> List[str]:
 
 
 def parse(text: str) -> dict:
-    """档案文本 → {name, keywords, dirs, version, sections, head_extra}。不是档案时抛 ValueError。"""
+    """档案文本 → {name, keywords, dirs, version, used, sections, head_extra}。不是档案时抛 ValueError。
+
+    used 是各类编号的最高水位（{"D": n, "X": m}），只增不减，保证编号不复用；
+    没有「- 已用编号」行的手写档案按已有条目的最大编号推出来。
+    """
     lines = text.splitlines()
     first = next((i for i, l in enumerate(lines) if l.strip()), None)
     m = _TITLE_RE.match(lines[first].strip()) if first is not None else None
     if not m:
         raise ValueError("不是项目档案：第一行应是「# 项目档案：<名>」")
     a: dict = {"name": m.group("name").strip(), "keywords": [], "dirs": [], "version": None,
-               "sections": OrderedDict(), "head_extra": []}
+               "used": {"D": 0, "X": 0}, "sections": OrderedDict(), "head_extra": []}
     i = first + 1
     while i < len(lines) and not _SECTION_RE.match(lines[i]):
         line = lines[i]
@@ -80,6 +88,9 @@ def parse(text: str) -> dict:
                 a["version"] = int(h.group("val").strip())
             except ValueError:
                 raise ValueError("项目档案的版本号不是整数") from None
+        elif h and h.group("key") == "已用编号":
+            for kind, n in re.findall(r"([DX])(\d+)", h.group("val")):
+                a["used"][kind] = int(n)
         elif h:
             a["keywords" if h.group("key") == "关键词" else "dirs"] = _split_list(h.group("val"))
         elif line.strip() and line.strip() != MAGIC:
@@ -99,6 +110,8 @@ def parse(text: str) -> dict:
             body.append(line)
     if title is not None:
         a["sections"].setdefault(title, []).extend(_strip_blank(body))
+    for kind in a["used"]:
+        a["used"][kind] = max([a["used"][kind]] + [int(e["id"][1:]) for e in entries(a, kind)])
     return a
 
 
@@ -120,7 +133,9 @@ def render(a: dict) -> str:
     head = ["# 项目档案：%s" % a["name"], MAGIC,
             "- 关键词：%s" % ("、".join(a["keywords"]) or "无"),
             "- 目录：%s" % ("、".join(a["dirs"]) or "无"),
-            "- 版本：%d" % a["version"]] + list(a.get("head_extra") or [])
+            "- 版本：%d" % a["version"]]
+    used = a.get("used") or {}
+    head += ["- 已用编号：D%d X%d" % (used.get("D", 0), used.get("X", 0))] + list(a.get("head_extra") or [])
     blocks = ["\n".join(head)]
     for title, lines in _ordered_sections(a["sections"]).items():
         blocks.append("\n".join(["## " + title] + lines))
@@ -129,7 +144,7 @@ def render(a: dict) -> str:
 
 def new_archive(name: str, keywords: List[str], dirs: List[str]) -> str:
     return render({"name": name, "keywords": list(keywords), "dirs": list(dirs), "version": 1,
-                   "sections": OrderedDict((s, []) for s in SECTIONS)})
+                   "used": {"D": 0, "X": 0}, "sections": OrderedDict((s, []) for s in SECTIONS)})
 
 
 # ---------- 条目 ----------
@@ -184,7 +199,7 @@ def _append_entries(a: dict, kind: str, texts: List[str], tid: str, today: str) 
     lines = a["sections"].setdefault(_KIND_SECTION[kind], [])
     have = entries(a, kind)
     seen = {e["text"] for e in have if e["src"] == tid}
-    n = max([int(e["id"][1:]) for e in have] or [0])
+    n = max([a["used"][kind]] + [int(e["id"][1:]) for e in have])
     for t in texts:
         t = _one_line(t)
         if not t or t in seen:
@@ -193,6 +208,7 @@ def _append_entries(a: dict, kind: str, texts: List[str], tid: str, today: str) 
         seen.add(t)
         lines.append(_format_entry({"id": "%s%d" % (kind, n), "text": t, "src": tid,
                                     "date": today, "retired": None}))
+    a["used"][kind] = n
 
 
 def _retire(a: dict, kind: str, targets: List[Tuple[str, str]], tid: str, verb: str) -> None:
@@ -256,6 +272,9 @@ def _set_status(a: dict, tid: str, today: str, body: List[str]) -> None:
         secs["现状"] = new
         return
     pre, blocks = _blocks(secs.get("现状历史", []))
+    # 旧单重新合并时：历史里它自己的旧版和即将压进去的那一版的旧副本都去掉，免得重复
+    drop = {tid, m.group("src") if m else None} - {None}
+    blocks = [(src, b) for src, b in blocks if src not in drop]
     if cur:
         if not m:  # 手写、没有来源标记的现状进历史时补一个标记，免得和前后的块粘在一起
             cur = ["<!-- 来源 手写 -->"] + cur
@@ -332,7 +351,7 @@ def revert(text: str, tid: str) -> str:
 # ---------- 任务卡摘要 ----------
 
 def brief(text: str, archive_path: str) -> str:
-    """任务卡里的「项目档案」一节：有效禁区 > 现状 > 最近的有效决定，总长不超过 BRIEF_MAX 字节。"""
+    """任务卡里的「项目档案」一节：有效禁区（≤BRIEF_BANS）> 现状（≤BRIEF_STATUS）> 最近的有效决定（剩下的，至少 3 条），总长不超过 BRIEF_MAX 字节。"""
     a = parse(text)
     v = a["version"]
     head = "## 项目档案：%s（背景，不是需求；和用户原话冲突时以原话为准）\n版本：%d\n" % (a["name"], v)
@@ -345,7 +364,14 @@ def brief(text: str, archive_path: str) -> str:
     def short(e: dict) -> str:  # 摘要里只带出处工单号，日期留在全文里
         return "- %s %s（%s）" % (e["id"], e["text"], e["src"]) if e["src"] else "- %s %s" % (e["id"], e["text"])
 
-    bans = [short(e) for e in entries(a, "X") if not e["retired"]]
+    bans = []  # 有效禁区；手写、没有编号的「- 」行也算（只是不能按编号解除）
+    for line in a["sections"].get("禁区", []):
+        e = _parse_entry(line)
+        if e and e["id"][0] == "X":
+            if not e["retired"]:
+                bans.append(short(e))
+        elif line.startswith("- ") and line[2:].strip():
+            bans.append(line.strip())
     cur = _strip_blank(a["sections"].get("现状", []))
     m = _MARK_RE.match(cur[0]) if cur else None
     status = cur[1:] if m else cur
@@ -354,28 +380,49 @@ def brief(text: str, archive_path: str) -> str:
         status_title += "（来源 %s）" % " ".join(x for x in (m.group("src"), m.group("date")) if x)
     decs = [e for e in entries(a, "D") if not e["retired"]]
     decs.sort(key=lambda e: int(e["id"][1:]), reverse=True)
-    groups = [("### 禁区（不要做）", bans),
-              (status_title, status),
-              ("### 最近的决定（新的在前）", [short(e) for e in decs])]
+    dec_title = "### 最近的决定（新的在前）"
+    dec_lines = [_clip(short(e), BRIEF_DECISION_LINE) for e in decs]
 
-    budget = BRIEF_MAX - len((head + foot).encode("utf-8"))
-    reserve = len(("\n" + CUT).encode("utf-8"))
-    body: List[str] = []
-    used = 0
-    cut = False
-    for title, lines in groups:
-        if not lines:
-            continue
-        for line in [title] + lines:
-            cost = len((line + "\n").encode("utf-8"))
-            if used + cost + reserve > budget:
-                cut = True
-                break
-            body.append(line)
-            used += cost
-        if cut:
-            if body and body[-1] == title:
-                body.pop()
-            body.append(CUT)
+    avail = BRIEF_MAX - _nbytes(head + foot)
+    ban_part = _fit("### 禁区（不要做）", bans, min(BRIEF_BANS, avail))
+    keep = dec_lines[:BRIEF_DECISIONS_MIN]
+    reserve = _cost([dec_title] + keep + ([CUT] if len(dec_lines) > len(keep) else [])) if dec_lines else 0
+    status_part = _fit(status_title, status, max(0, min(BRIEF_STATUS, avail - _cost(ban_part) - reserve)))
+    dec_part = _fit(dec_title, dec_lines, avail - _cost(ban_part) - _cost(status_part),
+                    keep=BRIEF_DECISIONS_MIN)
+    body = ban_part + status_part + dec_part
+    return head + "".join(l + "\n" for l in body) + foot
+
+
+def _nbytes(s: str) -> int:
+    return len(s.encode("utf-8"))
+
+
+def _cost(lines: List[str]) -> int:
+    return sum(_nbytes(l) + 1 for l in lines)
+
+
+def _clip(line: str, limit: int) -> str:
+    if _nbytes(line) <= limit:
+        return line
+    while line and _nbytes(line + "…") > limit:
+        line = line[:-1]
+    return line + "…"
+
+
+def _fit(title: str, lines: List[str], budget: int, keep: int = 0) -> List[str]:
+    """小节标题 + 整行，总字节不超过 budget；放不下时截断并以 CUT 结尾。前 keep 行无论如何都放。"""
+    if not lines:
+        return []
+    if _cost([title] + lines) <= budget:
+        return [title] + lines
+    out = [title] + lines[:keep]
+    room = budget - _cost(out) - _cost([CUT])
+    for line in lines[keep:]:
+        if _cost([line]) > room:
             break
-    return head + "\n".join(body) + ("\n" if body else "") + foot
+        out.append(line)
+        room -= _cost([line])
+    if len(out) == 1 and room < 0:  # 连一行加截断标记都放不下：整节不放
+        return []
+    return out + [CUT]

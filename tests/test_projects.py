@@ -152,27 +152,100 @@ class ProjectsTest(unittest.TestCase):
         out2 = _merge(custom, tid="T0003")
         self.assertIn("## 我的笔记\n随手记一句\n\n## 相关工单\n", out2)
 
+    def _realistic(self, bans):
+        status = "\n".join("第%02d行：前端页面已经拆成独立组件，接口层放在单独目录并有单测" % i
+                           for i in range(1, 41))
+        decisions = [("决定%02d：接口统一返回 JSON，前端集中处理错误提示" % i, "便于测试和复用")
+                     for i in range(1, 61)]
+        return _merge(_new(), decisions=decisions, bans=bans, status=status)
+
+    @staticmethod
+    def _between(b, start, stop):
+        return b[b.index(start):b.index(stop)] if stop in b else b[b.index(start):]
+
     def test_brief_budget_and_priority(self):
-        status = "\n".join("现状第 %d 行" % i for i in range(1, 41))
-        text = _merge(_new(), decisions=[("决定 %d 的内容写得长一点" % i, "因为第 %d 个原因" % i)
-                                         for i in range(1, 61)],
-                      bans=["禁区 %d：不要这样做" % i for i in range(1, 11)], status=status)
+        bans = ["禁区%02d：别直接改生产库" % i for i in range(1, 11)]
+        text = self._realistic(bans)
         b = projects.brief(text, "/tmp/项目/控制台/档案.md")
         self.assertLessEqual(len(b.encode("utf-8")), projects.BRIEF_MAX)
         self.assertTrue(b.startswith("## 项目档案：控制台（背景，不是需求；和用户原话冲突时以原话为准）\n版本：2\n"))
-        for i in range(1, 11):
-            self.assertIn("禁区 %d：不要这样做" % i, b)
-        self.assertIn("现状第 1 行", b)
-        cut = b.index("…（全文见档案）")
-        self.assertGreater(cut, b.index("D60 决定 60"))  # 新的在前，截断在决定部分
-        self.assertNotIn("D1 决定 1 的", b)
+        ban_part = self._between(b, "### 禁区", "### 现状")
+        for ban in bans:
+            self.assertIn(ban, ban_part)
+        self.assertNotIn(projects.CUT, ban_part)
+        status_part = self._between(b, "### 现状", "### 最近的决定")
+        self.assertIn("第01行", status_part)
+        self.assertNotIn("第40行", status_part)
+        self.assertTrue(status_part.rstrip().endswith(projects.CUT))
+        self.assertLessEqual(len(status_part.encode("utf-8")), 700)
+        dec_part = self._between(b, "### 最近的决定", "档案全文：")
+        for i in (60, 59, 58):  # 至少最新的 3 条
+            self.assertIn("D%d 决定%d：接口统一" % (i, i), dec_part)
+        self.assertLess(dec_part.index("D60 "), dec_part.index("D59 "))
+        self.assertTrue(dec_part.rstrip().endswith(projects.CUT))
+        for line in dec_part.splitlines()[1:]:
+            self.assertLessEqual(len(line.encode("utf-8")), 120, line)
         self.assertIn("/tmp/项目/控制台/档案.md", b)
         self.assertIn("相关工单 1 张", b)
         self.assertIn(projects.RESULT_FORMAT, b)
         self.assertIn("基于档案版本：2", b)
-        # 预算再小的档案也不超：禁区本身就很长时同样截断
-        huge = _merge(_new(), bans=["很长的禁区 %d " % i + "啊" * 80 for i in range(40)])
-        self.assertLessEqual(len(projects.brief(huge, "/tmp/a.md").encode("utf-8")), projects.BRIEF_MAX)
+
+    def test_brief_bans_over_budget_are_cut(self):
+        bans = ["禁区%02d：不要在没有备份的情况下直接修改生产数据库的表结构" % i for i in range(1, 31)]
+        b = projects.brief(self._realistic(bans), "/tmp/项目/控制台/档案.md")
+        self.assertLessEqual(len(b.encode("utf-8")), projects.BRIEF_MAX)
+        ban_part = self._between(b, "### 禁区", "### 现状")
+        self.assertLessEqual(len(ban_part.encode("utf-8")), 600)
+        self.assertIn(bans[0], ban_part)
+        self.assertNotIn(bans[-1], ban_part)
+        self.assertTrue(ban_part.rstrip().endswith(projects.CUT))
+        self.assertIn("第01行", b)
+        for i in (60, 59, 58):
+            self.assertIn("D%d 决定%d" % (i, i), b)
+
+    def test_brief_lists_hand_written_bans_without_id(self):
+        text = _merge(_new(), bans=["不要引入 ORM"])
+        text = text.replace("- X1 不要引入 ORM（T0001 2026-11-29）\n",
+                            "- X1 不要引入 ORM（T0001 2026-11-29）\n- 不要碰 legacy/\n")
+        b = projects.brief(text, "/tmp/a.md")
+        self.assertIn("- 不要碰 legacy/", self._between(b, "### 禁区", "档案全文："))
+        self.assertEqual([x["id"] for x in projects.entries(projects.parse(text), "X")], ["X1"])
+
+    def test_ids_never_reused(self):
+        text = _new()
+        self.assertIn("- 版本：1\n- 已用编号：D0 X0\n", text)
+        text = _merge(text, decisions=[("A", "")], bans=["甲"])
+        text = _merge(text, tid="T0002", decisions=[("B", "")], bans=["乙"])
+        text = projects.revert(text, "T0002")
+        self.assertIn("- 已用编号：D2 X2", text)  # 撤回不降
+        text = _merge(text, tid="T0003", decisions=[("C", "")], bans=["丙"])
+        a = projects.parse(text)
+        self.assertEqual([d["id"] for d in projects.entries(a, "D")], ["D1", "D3"])
+        self.assertEqual([x["id"] for x in projects.entries(a, "X")], ["X1", "X3"])
+        self.assertEqual(projects.render(a), text)
+        # 手工删掉最大的编号也不复用
+        text = text.replace("- D3 C（T0003 2026-11-29）\n", "")
+        a = projects.parse(_merge(text, tid="T0004", decisions=[("D", "")]))
+        self.assertEqual([d["id"] for d in projects.entries(a, "D")], ["D1", "D4"])
+
+    def test_handmade_archive_without_used_line_merges(self):
+        text = _new().replace("- 已用编号：D0 X0\n", "").replace(
+            "## 已定的决定\n", "## 已定的决定\n- D5 手写的决定（T0001 2026-11-01）\n")
+        self.assertNotIn("已用编号", text)
+        out = _merge(text, tid="T0002", decisions=[("新的", "")])
+        self.assertIn("- 版本：2\n- 已用编号：D6 X0\n", out)
+        self.assertEqual([d["id"] for d in projects.entries(projects.parse(out), "D")], ["D5", "D6"])
+
+    def test_remerge_older_ticket_does_not_duplicate_history(self):
+        text = _merge(_new(), status="T1 第一版")
+        text = _merge(text, tid="T0002", status="T2 的现状")
+        text = _merge(text, status="T1 第二版")  # 旧单重新合并
+        text = _merge(text, tid="T0002", status="T2 的现状")
+        a = projects.parse(text)
+        srcs = [l for l in a["sections"]["现状历史"] if l.startswith("<!-- 来源 ")]
+        self.assertEqual(srcs, ["<!-- 来源 T0001 2026-11-29 -->"])
+        self.assertIn("T1 第二版", a["sections"]["现状历史"])
+        self.assertEqual(a["sections"]["现状"][0], "<!-- 来源 T0002 2026-11-29 -->")
 
     def test_non_ready_only_updates_ticket_line(self):
         base = _merge(_new(), decisions=[("用 SQLite", "零依赖")], status="现状 A")
