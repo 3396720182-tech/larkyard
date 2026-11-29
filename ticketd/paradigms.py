@@ -80,7 +80,8 @@ _RULES = [
 ]
 
 
-def _has(text: str, kw: str) -> bool:
+def has_keyword(text: str, kw: str) -> bool:
+    """text 和 kw 都已 NFKC + 小写。纯 ASCII 的关键词按单词边界匹配，其余做子串匹配；项目关键词也用这一条。"""
     if kw.isascii():  # 短英文词只按单词边界匹配，免得 ui 命中 build、pr 命中 project
         return re.search(r"(?<![a-z0-9])" + re.escape(kw) + r"(?![a-z0-9])", text) is not None
     return kw in text
@@ -92,7 +93,7 @@ def pick(cat: Optional[str], title: str, request: str) -> List[str]:
     text = unicodedata.normalize("NFKC", "%s\n%s" % (title or "", request or "")).lower()
     names = list(_CODE_ALWAYS)
     for name, words in _RULES:
-        if any(_has(text, w) for w in words):
+        if any(has_keyword(text, w) for w in words):
             names.append(name)
     return names
 

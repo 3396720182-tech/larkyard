@@ -275,9 +275,9 @@ class ProjectsTest(unittest.TestCase):
             "- T0001 测试：ready（/tmp/w/结果.md）",
             "- T0002 测试：failed（/tmp/w/结果.md）",
         ])
-        # 同一张单再报一次结果：行被替换，不重复
+        # 同一张单再报一次非 ready 的结果：已有行就不改（只在没有行时补），不重复
         c = projects.parse(_merge(out, tid="T0002", outcome="dropped"))
-        self.assertEqual(c["sections"]["相关工单"][1], "- T0002 测试：dropped（/tmp/w/结果.md）")
+        self.assertEqual(c["sections"]["相关工单"][1], "- T0002 测试：failed（/tmp/w/结果.md）")
         self.assertEqual(len(c["sections"]["相关工单"]), 2)
 
     def test_last_merge_roundtrip(self):
@@ -409,7 +409,7 @@ class ResultParseTest(unittest.TestCase):
         self.assertIsNone(check(full(status="\n".join("行%d" % i for i in range(40)))))
         self.assertIn("编号在档案里不存在：D9", check(full(dec="- 推翻 D9：x")))
         self.assertIn("X9", check(full(ban="- 解除 X9：x")))
-        self.assertIn("不存在：X1", check(full(dec="- 推翻 X1：x")) or "")  # 种类不符：X1 不是决定
+        self.assertIn("「推翻 X1」", check(full(dec="- 推翻 X1：x")) or "")  # 种类不符：X1 不是决定
         # 顺序：缺小节优先于版本
         self.assertIn("缺：", check("## 本单决定\n- 推翻 D9：x\n"))
 
@@ -606,6 +606,102 @@ class ReassignTest(TicketdTestCase):
         before = self.text("B")
         self.assertEqual(projects.reassign(self.con, self.tid, "B"), "%s 已经在项目「B」里" % self.tid)
         self.assertEqual(self.text("B"), before)
+
+
+def _check_msg(archive_text, result_text, tid=None):
+    import tempfile
+    from pathlib import Path
+    d = Path(tempfile.mkdtemp())
+    ar, rs = d / "档案.md", d / "结果.md"
+    ar.write_text(archive_text, encoding="utf-8")
+    rs.write_text(result_text, encoding="utf-8")
+    try:
+        projects.check_result(rs, ar, tid)
+    except core.TicketError as e:
+        return str(e)
+    return None
+
+
+def _result(version, dec="- 无", ban="- 无", status="新现状"):
+    return "## 本单决定\n%s\n\n## 禁区\n%s\n\n## 项目现状\n基于档案版本：%s\n%s\n" % (dec, ban, version, status)
+
+
+class FinalFixPureTest(unittest.TestCase):
+    # I2：晚到的 dropped / failed 不覆盖之前的 ready 行
+    def test_dropped_after_ready_keeps_ready_line(self):
+        a = _merge(_new(), tid="T0001", status="现状 A")
+        b = projects.parse(_merge(a, tid="T0001", outcome="dropped"))
+        self.assertEqual(b["sections"]["相关工单"], ["- T0001 测试：ready（/tmp/w/结果.md）"])
+        c = projects.parse(_merge(a, tid="T0001", outcome="failed"))
+        self.assertEqual(c["sections"]["相关工单"], ["- T0001 测试：ready（/tmp/w/结果.md）"])
+
+    def test_failed_without_prior_line_adds_line(self):
+        b = projects.parse(_merge(_new(), tid="T0003", outcome="failed"))
+        self.assertEqual(b["sections"]["相关工单"], ["- T0003 测试：failed（/tmp/w/结果.md）"])
+
+    # S1：推翻 / 解除按编号前缀分流，不看写在哪个小节
+    def test_parse_result_routes_acts_by_id_prefix(self):
+        r = projects.parse_result("## 本单决定\n- 解除 X1：y\n\n## 禁区\n- 推翻 D2：x\n\n## 项目现状\n基于档案版本：1\n")
+        self.assertEqual(r["overturn"], [("D2", "x")])
+        self.assertEqual(r["lift"], [("X1", "y")])
+        self.assertEqual((r["decisions"], r["bans"]), ([], []))
+        self.assertEqual(r["bad_acts"], [])
+        bad = projects.parse_result("## 本单决定\n- 推翻 X1：x\n\n## 禁区\n- 解除 D1：y\n\n## 项目现状\n- 无\n")
+        self.assertEqual((bad["decisions"], bad["bans"], bad["overturn"], bad["lift"]), ([], [], [], []))
+        self.assertEqual(bad["bad_acts"], ["推翻 X1", "解除 D1"])
+
+    def test_check_result_rejects_verb_prefix_mismatch(self):
+        a = _merge(_new(), tid="T0001", decisions=[("决定一", "")], bans=["禁一"])
+        self.assertIsNone(_check_msg(a, _result(2, dec="- 解除 X1：y", ban="- 推翻 D1：x")))
+        msg = _check_msg(a, _result(2, dec="- 推翻 X1：x"))
+        self.assertIn("「推翻 X1」", msg)
+        self.assertIn("解除 X1", msg)
+        msg = _check_msg(a, _result(2, ban="- 解除 D1：x"))
+        self.assertIn("「解除 D1」", msg)
+        self.assertIn("推翻 D1", msg)
+
+    # S2：手写、没有出处的条目不能按编号推翻 / 解除
+    def test_check_result_rejects_hand_written_targets(self):
+        a = projects.parse(_new())
+        a["sections"]["已定的决定"] = ["- D1 手写的决定"]
+        a["sections"]["禁区"] = ["- X1 手写的禁区"]
+        text = projects.render(a)
+        self.assertEqual(_check_msg(text, _result(1, dec="- 推翻 D1：x")),
+                         "D1 是手写条目，不能用编号推翻/解除；请用户直接改档案")
+        self.assertIn("X1 是手写条目", _check_msg(text, _result(1, ban="- 解除 X1：x")))
+
+
+class FinalFixRegistryTest(TicketdTestCase):
+    # M3：import --replace 版本和已用编号只增不减
+    def test_import_replace_keeps_version_and_ids_monotonic(self):
+        projects.create("控制台", ["控制台"], [])
+        for tid in ("T0001", "T0002"):
+            projects.write_archive(self.con, "控制台", lambda t, tid=tid: _merge(
+                t, tid=tid, decisions=[("决定" + tid, "")]))
+        old = projects.parse(projects.archive_path("控制台").read_text(encoding="utf-8"))
+        self.assertEqual((old["version"], old["used"]), (3, {"D": 2, "X": 0}))
+        draft = projects.parse(_new())
+        draft["used"] = {"D": 0, "X": 5}
+        draft["sections"]["已定的决定"] = ["- D1 整理后的决定（T0001 2026-11-29）"]
+        src = self.tmp / "draft.md"
+        src.write_text(projects.render(draft), encoding="utf-8")
+        projects.import_archive(self.con, "控制台", str(src), replace=True)
+        new = projects.parse(projects.archive_path("控制台").read_text(encoding="utf-8"))
+        self.assertEqual(new["version"], 4)
+        self.assertEqual(new["used"], {"D": 2, "X": 5})
+        self.assertIn("整理后的决定", new["sections"]["已定的决定"][0])
+        draft["version"] = 9
+        src.write_text(projects.render(draft), encoding="utf-8")
+        projects.import_archive(self.con, "控制台", str(src), replace=True)
+        self.assertEqual(projects.parse(projects.archive_path("控制台").read_text(encoding="utf-8"))["version"], 10)
+
+    # M4：纯 ASCII 关键词按单词边界匹配，中文仍是子串
+    def test_ascii_keywords_match_on_word_boundaries(self):
+        projects.create("界面", ["ui"], [])
+        self.assertEqual(projects.resolve(None, "build it", "", None, []), (None, []))
+        self.assertEqual(projects.resolve(None, "fix the UI", "", None, []), ("界面", []))
+        projects.create("控制台", ["控制台"], [])
+        self.assertEqual(projects.resolve(None, "改控制台按钮", "", None, []), ("控制台", []))
 
 
 if __name__ == "__main__":

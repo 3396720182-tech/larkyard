@@ -14,7 +14,7 @@ from collections import OrderedDict
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
-from . import config
+from . import config, paradigms
 from .core import TicketError
 
 BRIEF_MAX = 2048          # 任务卡里档案摘要的上限（字节）
@@ -314,13 +314,21 @@ def _set_ticket_line(a: dict, tid: str, line: Optional[str]) -> None:
     a["sections"]["相关工单"] = out
 
 
+def _has_ticket_line(a: dict, tid: str) -> bool:
+    return any((m := _TICKET_RE.match(l)) and m.group("tid") == tid for l in a["sections"].get("相关工单", []))
+
+
 def merge(text: str, *, tid: str, title: str, outcome: str, result_path: str,
           sections: dict, today: str) -> str:
     """把一张单的结果并进档案。sections 的形状见 parse_result：decisions / overturn / bans / lift / status。"""
     a = parse(text)
-    _set_ticket_line(a, tid, "- %s %s：%s（%s）" % (tid, _one_line(title), outcome, _one_line(result_path)))
+    line = "- %s %s：%s（%s）" % (tid, _one_line(title), outcome, _one_line(result_path))
     if outcome != "ready":
-        return render(a)  # 失败 / 放弃只更新相关工单行，不动版本：否则会让项目里所有在跑的单白白过期
+        # 失败 / 放弃只在这张单还没有相关工单行时补一行（不覆盖之前的 ready 行），不动版本：否则会让项目里所有在跑的单白白过期
+        if not _has_ticket_line(a, tid):
+            _set_ticket_line(a, tid, line)
+        return render(a)
+    _set_ticket_line(a, tid, line)
     a["version"] += 1
     a["last_merge"] = tid
     decisions = ["%s —— %s" % (_one_line(d), _one_line(w)) if _one_line(w) else _one_line(d)
@@ -396,20 +404,29 @@ def parse_result(text: str) -> dict:
                 found.setdefault(cur, [])
         elif cur:
             found[cur].append(line)
-    r: dict = {"decisions": [], "overturn": [], "bans": [], "lift": [], "status": None,
+    r: dict = {"decisions": [], "overturn": [], "bans": [], "lift": [], "status": None, "bad_acts": [],
                "base_version": None, "missing": [n for n in RESULT_SECTIONS if n not in found]}
-    for b in _bullets(found.get("本单决定", [])):
+
+    def act(b: str) -> bool:
+        """「推翻 D<n>」「解除 X<n>」写在哪个小节都认，按编号前缀分流；动词和前缀对不上的记进 bad_acts（ready 检查报错，合并时丢掉）。"""
         m = _ACT_RE.match(b)
-        if m and m.group("verb") == "推翻":
-            r["overturn"].append((m.group("id").upper(), (m.group("why") or "").strip()))
-            continue
-        what, sep, why = b.partition(" —— ")
-        r["decisions"].append((what.strip(), why.strip() if sep else ""))
-    for b in _bullets(found.get("禁区", [])):
-        m = _ACT_RE.match(b)
-        if m and m.group("verb") == "解除":
-            r["lift"].append((m.group("id").upper(), (m.group("why") or "").strip()))
+        if not m:
+            return False
+        ident, verb = m.group("id").upper(), m.group("verb")
+        if (verb, ident[0]) == ("推翻", "D"):
+            r["overturn"].append((ident, (m.group("why") or "").strip()))
+        elif (verb, ident[0]) == ("解除", "X"):
+            r["lift"].append((ident, (m.group("why") or "").strip()))
         else:
+            r["bad_acts"].append("%s %s" % (verb, ident))
+        return True
+
+    for b in _bullets(found.get("本单决定", [])):
+        if not act(b):
+            what, sep, why = b.partition(" —— ")
+            r["decisions"].append((what.strip(), why.strip() if sep else ""))
+    for b in _bullets(found.get("禁区", [])):
+        if not act(b):
             r["bans"].append(b)
     body: List[str] = []
     for l in found.get("项目现状", []):
@@ -426,7 +443,7 @@ def parse_result(text: str) -> dict:
 
 
 def check_result(result_path: Path, archive_path: Path, ticket_id: Optional[str] = None) -> None:
-    """worker 报 ready 前的检查：三个小节齐全、基于最新档案版本、现状不超长、推翻 / 解除的编号存在。"""
+    """worker 报 ready 前的检查：三个小节齐全、基于最新档案版本、现状不超长、推翻 / 解除的动词和编号对得上、编号存在且不是手写条目。"""
     a = parse(Path(archive_path).read_text(encoding="utf-8"))
     try:
         text = Path(result_path).read_text(encoding="utf-8")
@@ -445,10 +462,19 @@ def check_result(result_path: Path, archive_path: Path, ticket_id: Optional[str]
                           "第一行改成「基于档案版本：%d」，然后再报 ready。" % (n, m, archive_path, n))
     if r["_status_lines"] > STATUS_MAX_LINES:
         raise TicketError("「项目现状」超过 %d 行，精简后再报。" % STATUS_MAX_LINES)
-    have = {"D": {e["id"] for e in entries(a, "D")}, "X": {e["id"] for e in entries(a, "X")}}
-    bad = [i for i, _ in r["overturn"] if i not in have["D"]] + [i for i, _ in r["lift"] if i not in have["X"]]
+    for ba in r["bad_acts"]:
+        verb, ident = ba.split(" ", 1)
+        right = "解除 %s" % ident if verb == "推翻" else "推翻 %s" % ident
+        raise TicketError("「%s」写错了：推翻只用于决定（D 编号），解除只用于禁区（X 编号）；%s 要写成「%s：<原因>」。"
+                          % (ba, ident, right))
+    have = {k: {e["id"]: e for e in entries(a, k)} for k in ("D", "X")}
+    targets = [i for i, _ in r["overturn"]] + [i for i, _ in r["lift"]]
+    bad = [i for i in targets if i not in have[i[0]]]
     if bad:
         raise TicketError("「推翻 <id>」/「解除 <id>」的编号在档案里不存在：%s。" % "、".join(bad))
+    for i in targets:
+        if not have[i[0]][i]["src"]:  # 手写条目没有出处，合并时没法标注，也没法撤回
+            raise TicketError("%s 是手写条目，不能用编号推翻/解除；请用户直接改档案" % i)
 
 
 # ---------- 任务卡摘要 ----------
@@ -643,6 +669,15 @@ def import_archive(con, name: str, src: str, replace: bool = False) -> Path:
     with db.tx(con):
         if path.exists() and not replace:
             raise TicketError("项目「%s」已存在；要覆盖加 --replace" % name)
+        try:
+            old = parse(path.read_text(encoding="utf-8")) if path.exists() else None
+        except (OSError, UnicodeDecodeError, ValueError):
+            old = None  # 旧档案读不了或已损坏：照草稿写
+        if old is not None:
+            # 覆盖时版本和已用编号只增不减：在跑的单不会误以为没过期，新条目也不会拿到旧号
+            a["version"] = max(old["version"], a["version"]) + 1
+            a["used"] = {k: max(old["used"].get(k, 0), a["used"].get(k, 0)) for k in ("D", "X")}
+            text = render(a)
         _write_atomic(path, text)
     return path
 
@@ -671,7 +706,7 @@ def resolve(arg: Optional[str], title: str, request: str, note: Optional[str],
     text = _norm(" ".join(x for x in (title, request, note) if x))
     scores = []
     for p in all_projects():
-        s = sum(1 for k in p["keywords"] if _norm(k) in text)
+        s = sum(1 for k in p["keywords"] if paradigms.has_keyword(text, _norm(k)))
         s += 10 * sum(1 for g in grants if any(_under(g, d) for d in p["dirs"]))
         if s > 0:
             scores.append((s, p["name"]))
@@ -761,7 +796,7 @@ def _listed_in(name: str, ticket_id: str) -> bool:
         a = parse(archive_path(name).read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, ValueError, TicketError):
         return False
-    return any((m := _TICKET_RE.match(l)) and m.group("tid") == ticket_id for l in a["sections"].get("相关工单", []))
+    return _has_ticket_line(a, ticket_id)
 
 
 def reassign(con, ticket_id: str, name: Optional[str]) -> str:
