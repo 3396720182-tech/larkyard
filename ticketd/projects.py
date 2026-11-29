@@ -15,7 +15,7 @@ HISTORY_KEEP = 5          # 「现状历史」留几版
 TIDY_DECISIONS = 40       # 有效决定超过这么多条时提示整理
 TIDY_BYTES = 32 * 1024    # 档案超过这么大时提示整理
 BRIEF_BANS = 600          # 摘要里各部分的上限（字节）：禁区最多这么多
-BRIEF_STATUS = 700        # 现状最多这么多（整行截断）；剩下的全给决定
+BRIEF_STATUS = 900        # 现状最多这么多（整行截断）；剩下的全给决定
 BRIEF_DECISIONS_MIN = 3   # 决定至少放最新的这么多条
 BRIEF_DECISION_LINE = 120 # 每条决定在摘要里最多这么多字节
 
@@ -24,7 +24,7 @@ SECTIONS = ("现状", "禁区", "已定的决定", "待办", "相关工单", "�
 _KIND_SECTION = {"D": "已定的决定", "X": "禁区"}
 CUT = "…（全文见档案）"
 
-# 结果.md 里三个固定小节的写法：任务卡的档案摘要、worker 提示和 ready 检查共用这一份
+# 结果.md 里三个固定小节的写法：worker 提示和 ready 检查共用这一份（任务卡的档案摘要只指向 worker 提示）
 RESULT_FORMAT = """## 本单决定
 - <决定> —— <为什么>
 - 推翻 D7：<原因>
@@ -356,10 +356,11 @@ def brief(text: str, archive_path: str) -> str:
     v = a["version"]
     head = "## 项目档案：%s（背景，不是需求；和用户原话冲突时以原话为准）\n版本：%d\n" % (a["name"], v)
     n_tickets = sum(1 for l in a["sections"].get("相关工单", []) if _TICKET_RE.match(l))
+    # 三个小节的写法（RESULT_FORMAT）在 worker 系统提示的「项目档案」一节里，这里只指过去，省下的字节给现状
     foot = ("\n档案全文：%s（相关工单 %d 张；细节自己读，档案由 ticketd 合并，不要直接改）\n"
-            "报 ready 前在结果.md 里写这三个小节：\n%s\n"
-            "「项目现状」第一行写「基于档案版本：%d」；开工后档案被别的工单改过时，报 ready 会要求你重读档案、重写这一节。"
-            % (archive_path, n_tickets, RESULT_FORMAT, v))
+            "报 ready 前在结果.md 写「本单决定」「禁区」「项目现状」三个小节（写法见系统提示里的「项目档案」），"
+            "「项目现状」第一行写「基于档案版本：%d」"
+            % (archive_path, n_tickets, v))
 
     def short(e: dict) -> str:  # 摘要里只带出处工单号，日期留在全文里
         return "- %s %s（%s）" % (e["id"], e["text"], e["src"]) if e["src"] else "- %s %s" % (e["id"], e["text"])

@@ -177,7 +177,8 @@ class ProjectsTest(unittest.TestCase):
         self.assertIn("第01行", status_part)
         self.assertNotIn("第40行", status_part)
         self.assertTrue(status_part.rstrip().endswith(projects.CUT))
-        self.assertLessEqual(len(status_part.encode("utf-8")), 700)
+        self.assertLessEqual(len(status_part.encode("utf-8")), 900)
+        self.assertIn("第06行", status_part)  # 格式块移出后腾出的字节给了现状（之前只放得下 4 行）
         dec_part = self._between(b, "### 最近的决定", "档案全文：")
         for i in (60, 59, 58):  # 至少最新的 3 条
             self.assertIn("D%d 决定%d：接口统一" % (i, i), dec_part)
@@ -187,8 +188,20 @@ class ProjectsTest(unittest.TestCase):
             self.assertLessEqual(len(line.encode("utf-8")), 120, line)
         self.assertIn("/tmp/项目/控制台/档案.md", b)
         self.assertIn("相关工单 1 张", b)
-        self.assertIn(projects.RESULT_FORMAT, b)
-        self.assertIn("基于档案版本：2", b)
+        self.assertIn("报 ready 前在结果.md 写「本单决定」「禁区」「项目现状」三个小节（写法见系统提示里的「项目档案」），"
+                      "「项目现状」第一行写「基于档案版本：2」", b)
+        self.assertNotIn(projects.RESULT_FORMAT, b)  # 写法放在 worker 提示里，不进每张任务卡
+        self.assertNotIn("## 本单决定", b)
+
+    def test_brief_status_capped_at_900_bytes(self):
+        b = projects.brief(self._realistic([]), "/tmp/项目/控制台/档案.md")
+        self.assertLessEqual(len(b.encode("utf-8")), projects.BRIEF_MAX)
+        status_part = self._between(b, "### 现状", "### 最近的决定")
+        self.assertLessEqual(len(status_part.encode("utf-8")), projects.BRIEF_STATUS)
+        self.assertGreater(len(status_part.encode("utf-8")), 800)
+        self.assertTrue(status_part.rstrip().endswith(projects.CUT))
+        for i in (60, 59, 58):
+            self.assertIn("D%d 决定%d" % (i, i), b)
 
     def test_brief_bans_over_budget_are_cut(self):
         bans = ["禁区%02d：不要在没有备份的情况下直接修改生产数据库的表结构" % i for i in range(1, 31)]
