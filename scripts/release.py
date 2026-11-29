@@ -717,8 +717,14 @@ def _ship_preflight(a, ops) -> dict:
     if not remote:
         raise ReleaseError("读不到 origin/main")
     if remote[0] != head:
-        p = subprocess.run(["git", "-C", str(repo), "merge-base", "--is-ancestor", head, remote[0]], capture_output=True)
-        if p.returncode != 0:
+        def on_remote():
+            return subprocess.run(["git", "-C", str(repo), "merge-base", "--is-ancestor", head, remote[0]],
+                                  capture_output=True).returncode == 0
+        # 发版之后别人又推过：远端的提交本地还没有，判断不了祖先关系，先 fetch 一次（只更新 origin/main）
+        if not on_remote() and subprocess.run(["git", "-C", str(repo), "cat-file", "-e", remote[0] + "^{commit}"],
+                                              capture_output=True).returncode != 0:
+            subprocess.run(["git", "-C", str(repo), "fetch", "-q", "origin", "main"], capture_output=True)
+        if not on_remote():
             raise ReleaseError("发版提交 %s 还没推到 origin/main（远端是 %s）：先推送（标签一起推）" % (head[:7], remote[0][:7]))
     code, out, _ = ops.run(["ssh-add", "-l", "-E", "sha256"])
     agent = {parts[1] for parts in (l.split() for l in out.splitlines()) if len(parts) > 1}

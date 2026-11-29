@@ -290,6 +290,17 @@ class ShipTest(unittest.TestCase):
         self.assertIn("origin/main", err)
         self.assertEqual(len(self.signlog()), n_sign)
 
+    def test_origin_moved_on_after_release_ok(self):
+        """发版之后别人又往 main 推了提交（本地还没 fetch 过）：发版提交仍在 origin/main 上，不算没推送。"""
+        other = self.tmp / "other"
+        git(self.tmp, "clone", "-q", "-b", "main", str(self.origin), str(other))
+        (other / "NEXT").write_text("x\n")
+        git(other, "add", "-A")
+        git(other, "commit", "-qm", "after release")
+        git(other, "push", "-q", "origin", "HEAD:main")
+        code, out, err = self.ship("--dry-run")
+        self.assertEqual(code, 0, err + out)
+
     def test_deploy_key_not_in_agent_refused(self):
         self.ops.agent_fps = []
         self.assert_refused("部署钥匙")
