@@ -364,6 +364,21 @@ class CliProjectTest(TicketdTestCase):
         self.assertIn("可能属于项目 A / B，没有归入（要归入就说「归到 <名>」）", p.stdout)
         self.assertIsNone(self.con.execute("SELECT project FROM tickets").fetchone()[0])
 
+    def test_project_show_and_import_errors(self):
+        p = self.run_cli("project", "show", "../x")
+        self.assertEqual(p.returncode, 2)
+        self.assertIn("项目名不合法", p.stderr)
+        p = self.run_cli("project", "show", "没有的")
+        self.assertEqual(p.returncode, 2)
+        self.assertIn("没有项目「没有的」", p.stderr)
+        from ticketd import projects
+        f = self.tmp / "m.md"
+        f.write_text(projects.new_archive("乙", ["乙乙"], []), encoding="utf-8")
+        p = self.run_cli("project", "import", "甲", str(f))
+        self.assertEqual(p.returncode, 2)
+        self.assertIn("不一致", p.stderr)
+        self.assertFalse(projects.archive_path("甲").exists())
+
     def test_project_cli_roundtrip(self):
         p = self.run_cli("project", "new", "控制台", "--keyword", "控制台", "--keyword", "console")
         self.assertEqual(p.returncode, 0, p.stderr)

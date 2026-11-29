@@ -525,11 +525,13 @@ def _fit(title: str, lines: List[str], budget: int, keep: int = 0) -> List[str]:
 
 # ---------- 登记、匹配、文件读写 ----------
 
-NAME_RE = re.compile(r"^[^\s/\\.][^/\\]{0,39}$")
+NAME_RE = re.compile(r"[^\s/\\.][^/\\\x00-\x1f]{0,39}")  # 用 fullmatch
 ARCHIVE_FILE = "档案.md"
 
 
 def archive_path(name: str) -> Path:
+    if not isinstance(name, str) or not NAME_RE.fullmatch(name):
+        raise TicketError("项目名不合法：%r" % (name,))
     return config.projects_dir() / name / ARCHIVE_FILE
 
 
@@ -548,9 +550,12 @@ def all_projects() -> List[dict]:
         return []
     for f in files:
         try:
-            out.append(_info(f, parse(f.read_text(encoding="utf-8"))))
+            a = parse(f.read_text(encoding="utf-8"))
         except (OSError, UnicodeDecodeError, ValueError):
             continue
+        if a["name"] != f.parent.name:  # 目录名和标题名对不上：按目录名找不到档案，不登记
+            continue
+        out.append(_info(f, a))
     return sorted(out, key=lambda p: p["name"])
 
 
@@ -570,7 +575,7 @@ def _write_atomic(path: Path, text: str) -> None:
 
 
 def _check_name(name: str) -> None:
-    if not NAME_RE.match(name or "") or name == "none":
+    if not isinstance(name, str) or not NAME_RE.fullmatch(name) or name == "none":
         raise TicketError("项目名不合法：%r（不能为空、不能以 . 或空白开头、不能含 / \\、最多 40 个字符）" % name)
 
 
@@ -598,7 +603,7 @@ def create(name: str, keywords: List[str], dirs: List[str]) -> Path:
 
 
 def write_archive(con, name: str, fn: Callable[[str], str]) -> str:
-    """在数据库事务里读出、改写、原子替换档案，返回新文本；守护进程和 CLI 靠这个串行。"""
+    """调用方不能已经在 db.tx 里（BEGIN IMMEDIATE 不嵌套）。在数据库事务里读出、改写、原子替换档案，返回新文本；守护进程和 CLI 靠这个串行。"""
     from . import db
     path = archive_path(name)
     with db.tx(con):
@@ -651,7 +656,7 @@ def resolve(arg: Optional[str], title: str, request: str, note: Optional[str],
     if arg == "none":
         return None, []
     if arg:
-        if not NAME_RE.match(arg) or not archive_path(arg).is_file():
+        if not NAME_RE.fullmatch(arg) or not archive_path(arg).is_file():
             raise TicketError("没有项目「%s」：先 ticket project new %s --keyword …" % (arg, arg))
         return arg, []
     text = _norm(" ".join(x for x in (title, request, note) if x))

@@ -382,16 +382,13 @@ class ResultParseTest(unittest.TestCase):
         self.assertIn("缺：", check("## 本单决定\n- 推翻 D9：x\n"))
 
 
-if __name__ == "__main__":
-    unittest.main()
-
 
 class RegistryTest(TicketdTestCase):
     def mk(self, name, kws, dirs=()):
         return projects.create(name, list(kws), list(dirs))
 
     def test_create_rejects_bad_names_and_short_keywords(self):
-        for bad in ("../x", "a/b", ".h", ""):
+        for bad in ("../x", "a/b", ".h", "", "a\n"):
             with self.assertRaises(core.TicketError, msg=bad):
                 projects.create(bad, ["控制台"], [])
         with self.assertRaises(core.TicketError):
@@ -461,3 +458,21 @@ class RegistryTest(TicketdTestCase):
         self.assertEqual(projects.archive_path("甲").read_text(encoding="utf-8"), new)
         with self.assertRaises(core.TicketError):
             projects.write_archive(self.con, "无", lambda t: t)
+
+    def test_archive_path_and_write_archive_reject_bad_names(self):
+        for bad in ("../x", "a/b", "a\n", ""):
+            with self.assertRaises(core.TicketError, msg=repr(bad)):
+                projects.archive_path(bad)
+            with self.assertRaises(core.TicketError, msg=repr(bad)):
+                projects.write_archive(self.con, bad, lambda t: t)
+
+    def test_title_dir_mismatch_not_listed_or_matched(self):
+        d = config.projects_dir() / "甲"
+        d.mkdir(parents=True)
+        (d / "档案.md").write_text(projects.new_archive("乙", ["独特词"], []), encoding="utf-8")
+        self.assertEqual(projects.all_projects(), [])
+        self.assertEqual(projects.resolve(None, "独特词", "", None, []), (None, []))
+
+
+if __name__ == "__main__":
+    unittest.main()
