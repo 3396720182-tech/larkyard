@@ -345,7 +345,7 @@ def ingest_spool(con: sqlite3.Connection, ticket_id: str, spool_dir: str, limit:
                     from . import metrics, projects
                     try:
                         projects.reassign(con, ticket_id, None if data["project"] == "none" else data["project"])
-                    except TicketError as e:
+                    except (TicketError, OSError, sqlite3.Error) as e:
                         metrics.record(con, ticket_id, "project_set_failed", str(e))
                         raise
                     os.unlink(claimed, dir_fd=dfd)

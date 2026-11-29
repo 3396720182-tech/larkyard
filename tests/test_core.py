@@ -290,6 +290,8 @@ class SpoolProjectSetTest(TicketdTestCase):
         self.assertEqual(core.ingest_spool(self.con, self.tid, str(self.spool)), 1)
         self.assertEqual(self.proj(), "B")
         self.assertEqual(list(self.spool.iterdir()), [])
+        ev = self.con.execute("SELECT detail FROM events WHERE kind='project_set'").fetchone()[0]
+        self.assertEqual(ev, "A → B")
         core.write_spool_project(str(self.spool), "none")
         core.ingest_spool(self.con, self.tid, str(self.spool))
         self.assertIsNone(self.proj())
@@ -311,6 +313,23 @@ class SpoolProjectSetTest(TicketdTestCase):
         self.assertEqual(core.ingest_spool(self.con, self.tid, str(self.spool)), 0)
         self.assertEqual(len(list(self.spool.glob("*.json.bad"))), 1)
         self.assertEqual(self.proj(), "A")
+        n = self.con.execute("SELECT COUNT(*) FROM events WHERE kind='project_set_failed'").fetchone()[0]
+        self.assertEqual(n, 1)
+
+    def test_oserror_marks_bad_and_records_event(self):
+        from ticketd import core, projects
+        real = projects.reassign
+
+        def boom(*a, **k):
+            raise OSError("disk")
+        projects.reassign = boom
+        try:
+            core.write_spool_project(str(self.spool), "B")
+            self.assertEqual(core.ingest_spool(self.con, self.tid, str(self.spool)), 0)
+        finally:
+            projects.reassign = real
+        self.assertEqual([p.name for p in self.spool.iterdir() if p.name.startswith(".claimed")], [])
+        self.assertEqual(len(list(self.spool.glob("*.json.bad"))), 1)
         n = self.con.execute("SELECT COUNT(*) FROM events WHERE kind='project_set_failed'").fetchone()[0]
         self.assertEqual(n, 1)
 

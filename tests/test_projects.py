@@ -577,6 +577,36 @@ class ReassignTest(TicketdTestCase):
         self.assertEqual(msg, "已把 %s 从「无」改到「B」" % t2)
         self.assertIn(t2, self.text("B"))
 
+    def test_failed_merge_after_update_reports_and_heals(self):
+        real = projects.write_archive
+        calls = []
+
+        def flaky(con, name, fn):
+            calls.append(name)
+            if len(calls) == 2:
+                raise core.TicketError("磁盘满了")
+            return real(con, name, fn)
+        projects.write_archive = flaky
+        try:
+            msg = projects.reassign(self.con, self.tid, "B")
+        finally:
+            projects.write_archive = real
+        self.assertEqual(msg, "已把 %s 改到「B」，但档案没写进去（磁盘满了）；再执行一次同样的命令会补上" % self.tid)
+        self.assertEqual(self.proj(), "B")
+        self.assertNotIn(self.tid, self.text("B"))
+        n = self.con.execute("SELECT COUNT(*) FROM events WHERE kind='project_merge_failed' AND detail LIKE '%磁盘满了%'").fetchone()[0]
+        self.assertEqual(n, 1)
+        msg = projects.reassign(self.con, self.tid, "B")
+        self.assertEqual(msg, "已补写进项目「B」的档案")
+        self.assertIn(self.tid, self.text("B"))
+        self.assertIn("用蓝色", self.text("B"))
+
+    def test_noop_on_merged_ticket_keeps_version(self):
+        projects.reassign(self.con, self.tid, "B")
+        before = self.text("B")
+        self.assertEqual(projects.reassign(self.con, self.tid, "B"), "%s 已经在项目「B」里" % self.tid)
+        self.assertEqual(self.text("B"), before)
+
 
 if __name__ == "__main__":
     unittest.main()

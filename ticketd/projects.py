@@ -734,9 +734,40 @@ def on_final_report(con, ticket_id: str, status: str) -> None:
 
 # ---------- 改归属 ----------
 
+def _merge_ready(con, t, name: str) -> None:
+    """把一张已报过 ready 的单按它现在的结果.md 并进 name 的档案（结果.md 读不了就按空小节合并）。"""
+    from . import metrics
+    parsed: dict = {}
+    try:
+        text = _read_result(t["workdir"])
+        if text is not None:
+            parsed = parse_result(text)
+    except Exception as e:
+        metrics.record(con, t["id"], "project_merge_failed", "读不了结果.md：%s" % e)
+    sections = {k: parsed.get(k) for k in ("decisions", "overturn", "bans", "lift", "status")}
+    today = time.strftime("%Y-%m-%d")
+    write_archive(con, name, lambda text: merge(text, tid=t["id"], title=t["title"], outcome="ready",
+                                                result_path=str(Path(t["workdir"]) / "结果.md"),
+                                                sections=sections, today=today))
+
+
+def _has_ready(con, ticket_id: str) -> bool:
+    return bool(con.execute("SELECT 1 FROM reports WHERE ticket_id=? AND status='ready' LIMIT 1",
+                            (ticket_id,)).fetchone())
+
+
+def _listed_in(name: str, ticket_id: str) -> bool:
+    try:
+        a = parse(archive_path(name).read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError, TicketError):
+        return False
+    return any((m := _TICKET_RE.match(l)) and m.group("tid") == ticket_id for l in a["sections"].get("相关工单", []))
+
+
 def reassign(con, ticket_id: str, name: Optional[str]) -> str:
     """把一张单改到别的项目（name 为 None = 移出项目）：先从旧档案撤回，再改 tickets.project，已报过 ready 的再并进新档案。
-    三步各自一个事务（write_archive 自带 db.tx，不能嵌套）；中途失败的残留可以再执行一次修好。"""
+    三步各自一个事务（write_archive 自带 db.tx，不能嵌套）。UPDATE 之后新档案没写成不抛异常：记 project_merge_failed 并在返回文案里说明；
+    再执行一次同样的命令，发现已报 ready 的单在新档案里没有相关工单行，就补写。"""
     from . import core, db, metrics
     t = core.get(con, ticket_id)
     old = t["project"] if "project" in t.keys() else None
@@ -745,7 +776,17 @@ def reassign(con, ticket_id: str, name: Optional[str]) -> str:
         if not archive_path(name).is_file():
             raise TicketError("没有项目「%s」：先 ticket project new %s --keyword …" % (name, name))
     if (old or None) == name:
-        return "%s 已经在项目「%s」里" % (ticket_id, name) if name else "%s 本来就不属于任何项目" % ticket_id
+        if not name:
+            return "%s 本来就不属于任何项目" % ticket_id
+        if _has_ready(con, ticket_id) and not _listed_in(name, ticket_id):
+            try:
+                _merge_ready(con, t, name)
+            except Exception as e:
+                metrics.record(con, ticket_id, "project_merge_failed", str(e))
+                return "补写失败（%s）；再执行一次同样的命令会重试" % e
+            metrics.record(con, ticket_id, "project_set", "补写 %s" % name)
+            return "已补写进项目「%s」的档案" % name
+        return "%s 已经在项目「%s」里" % (ticket_id, name)
     if old:
         try:
             write_archive(con, old, lambda text: revert(text, ticket_id))
@@ -753,21 +794,13 @@ def reassign(con, ticket_id: str, name: Optional[str]) -> str:
             pass  # 旧档案已经没了：没有可撤的东西
     with db.tx(con):
         con.execute("UPDATE tickets SET project=? WHERE id=?", (name, ticket_id))
-    if name and con.execute("SELECT 1 FROM reports WHERE ticket_id=? AND status='ready' LIMIT 1",
-                            (ticket_id,)).fetchone():
-        parsed: dict = {}
-        try:
-            text = _read_result(t["workdir"])
-            if text is not None:
-                parsed = parse_result(text)
-        except Exception as e:
-            metrics.record(con, ticket_id, "project_merge_failed", "读不了结果.md：%s" % e)
-        sections = {k: parsed.get(k) for k in ("decisions", "overturn", "bans", "lift", "status")}
-        today = time.strftime("%Y-%m-%d")
-        write_archive(con, name, lambda text: merge(text, tid=ticket_id, title=t["title"], outcome="ready",
-                                                    result_path=str(Path(t["workdir"]) / "结果.md"),
-                                                    sections=sections, today=today))
     metrics.record(con, ticket_id, "project_set", "%s → %s" % (old or "无", name or "无"))
+    if name and _has_ready(con, ticket_id):
+        try:
+            _merge_ready(con, t, name)
+        except Exception as e:
+            metrics.record(con, ticket_id, "project_merge_failed", str(e))
+            return "已把 %s 改到「%s」，但档案没写进去（%s）；再执行一次同样的命令会补上" % (ticket_id, name, e)
     if name:
         return "已把 %s 从「%s」改到「%s」" % (ticket_id, old or "无", name)
     return "已把 %s 移出项目「%s」" % (ticket_id, old)
