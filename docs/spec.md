@@ -443,8 +443,9 @@ cp <工作区>/CLAUDE.md.bak-<时间> <工作区>/CLAUDE.md
 
 **序号和预签**：回滚清单、暂停标记、发布清单共用 `release.py` 的一个序号计数。签过回滚清单之后，早先预签、还没放出去的发布清单序号更小，客户端会按旧清单拒绝，要重新签。
 
-**一条命令发版上线（调整，2026-11-29）**：原来每次发版都在工单里现写一份上百行的部署脚本（签名、发布、拷一份裁剪过的更新源、控制台打包、上传安装、记台账、核对），沙箱外执行申请里约一半是这类脚本，每次都要从头审；11-28 发 0.3.13 时还发现全量更新源（88M）超过控制台包 50MB 的上限，只能手工挑最近 3 个包。改成 `release.py ship --tag vX --key <主公钥> --bridge <目录> --console <控制台仓库> [--keep 3] [--dry-run]`，按顺序：
-- 预检（只读，任何一项不过都不签名、不动更新源和服务器）：工作树干净、标签就是 HEAD、HEAD 已在 origin/main、`--key` 给 .pub 时签名钥匙在 ssh-agent 里、部署钥匙（默认 `~/.ssh/larkyard_deploy.pub` 的指纹）在 ssh-agent 里、服务器上 `larkyard-deploy status` 的版本和台账（`$LARKYARD_RELEASE_HOME/server/current.env`）一致。
+**一条命令发版上线（调整，2026-11-29）**：原来每次发版都在工单里现写一份上百行的部署脚本（签名、发布、拷一份裁剪过的更新源、控制台打包、上传安装、记台账、核对），沙箱外执行申请里约一半是这类脚本，每次都要从头审；11-28 发 0.3.13 时还发现全量更新源（88M）超过控制台包 50MB 的上限，只能手工挑最近 3 个包。改成 `release.py ship --tag vX --key <主公钥> --console <控制台仓库> [--bridge <目录>] [--keep 3] [--dry-run]`，按顺序：
+- 预检（只读，任何一项不过都不签名、不动更新源和服务器）：工作树干净、标签就是 HEAD、HEAD 已在 origin/main（远端在发版之后又前进过、本地没有那个提交时先 fetch 一次再判断）、`--key` 给 .pub 时签名钥匙在 ssh-agent 里、部署钥匙（默认 `~/.ssh/larkyard_deploy.pub` 的指纹）在 ssh-agent 里、服务器上 `larkyard-deploy status` 的版本和台账（`$LARKYARD_RELEASE_HOME/server/current.env`）一致；给了 `--bridge` 时它的 BRIDGE.json 记的源码标识必须就是 `<tag>:bridge` 的树对象号（和 `release` 的核对相同，只是提前到签名之前）。
+- 构建 bridge（tag 里有 `bridge/` 源码、没给 `--bridge` 时）：`$LARKYARD_RELEASE_HOME/bridge-out-<版本>` 里已经是这份源码的构建就复用，否则按 `build_bridge.py --ref <tag>` 的方式构建到那里（构建取 `--repo` 指定的仓库）。已经签过名时不需要 bridge，这一步跳过。
 - 签名：`out/signed/<版本>/stable.json` 已经是这个提交签的就复用，不重复占序号；是别的提交签的（标签被移动过）就拒绝。
 - 发布 stable：更新源里的序号已经是它就跳过。
 - 打包：把更新源拷一份到临时目录，`packages/` 只留按版本号最新的 `--keep` 个包加上任何通道清单正指向的包（原更新源不动、不带扩展属性），交给控制台仓库现有的 `scripts/package.sh --feed`。裁剪放在 larkyard 这边而不改控制台的打包脚本：包里的更新源怎么取舍属于发版流程，控制台那边的 `feed check` 照样逐项核对。

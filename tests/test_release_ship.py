@@ -54,6 +54,20 @@ class FakeOps:
     def sleep(self, s):
         pass
 
+    def build_bridge(self, repo, ref, out):
+        """假的 build_bridge.build：按 <ref>:bridge 的树对象号写一个最小的构建产物。"""
+        from ticketd import bridge
+        self.calls.append(["build_bridge", str(repo), ref, str(out)])
+        tree = subprocess.run(["git", "-C", str(repo), "rev-parse", "%s:bridge" % ref], capture_output=True,
+                              text=True, check=True).stdout.strip()
+        shutil.rmtree(str(out), ignore_errors=True)
+        (out / "bin").mkdir(parents=True)
+        (out / "bin" / "lark-channel-bridge.mjs").write_text("// entry\n")
+        info = {"repo": "larkyard", "source": "bridge/", "commit": tree, "version": "0.7.1",
+                "tree_sha256": bridge.tree_digest(out)}
+        (out / "BRIDGE.json").write_text(json.dumps(info))
+        return info
+
     def run(self, argv, cwd=None):
         self.calls.append(list(argv))
         tool = os.path.basename(argv[0])
@@ -135,7 +149,9 @@ class ShipTest(unittest.TestCase):
             (self.feed / "packages" / ("larkyard-%s.tar.gz" % v)).write_bytes(b"old " + v.encode())
         # 新版本 0.3.1：提交、打标签、推到 origin/main
         self.write_version("0.3.1")
-        git(self.repo, "commit", "-qam", "release: 0.3.1")
+        self.add_new_version_files()
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-qm", "release: 0.3.1")
         git(self.repo, "tag", "v0.3.1")
         git(self.repo, "push", "-q", "origin", "main")
         # 控制台仓库（假的 package.sh）和它的本机部署配置
@@ -155,6 +171,9 @@ class ShipTest(unittest.TestCase):
         self.ops.live = json.loads((self.feed / "channels" / "stable" / "manifest.json").read_text())
         self.addCleanup(setattr, release, "make_ship_ops", release.make_ship_ops)
         release.make_ship_ops = lambda: self.ops
+
+    def add_new_version_files(self):
+        pass
 
     @staticmethod
     def quiet(argv):
@@ -351,6 +370,89 @@ class ShipTest(unittest.TestCase):
         code, out, err = self.ship()
         self.assertNotEqual(code, 0)
         self.assertIn("线上", err)
+
+
+class ShipBridgeTest(ShipTest):
+    """tag 里带 bridge/ 源码：没给 --bridge 时 ship 自己构建（已有同一份源码的构建就复用）；给了就先核对再签名。"""
+
+    def add_new_version_files(self):
+        (self.repo / "bridge").mkdir()
+        (self.repo / "bridge" / "package.json").write_text('{"name": "bridge", "version": "0.7.1"}\n')
+
+    def tree(self):
+        return subprocess.run(["git", "-C", str(self.repo), "rev-parse", "v0.3.1:bridge"], capture_output=True,
+                              text=True, check=True).stdout.strip()
+
+    def builds(self):
+        return [c for c in self.ops.calls if c[0] == "build_bridge"]
+
+    def test_builds_bridge_when_not_given(self):
+        code, out, err = self.ship()
+        self.assertEqual(code, 0, err + out)
+        self.assertEqual(len(self.builds()), 1)
+        self.assertEqual(self.builds()[0][2:], ["v0.3.1", str(self.rh / "bridge-out-0.3.1")])
+        with tarfile.open(str(self.out / "packages" / "larkyard-0.3.1.tar.gz")) as tf:
+            names = {m.name for m in tf.getmembers()}
+        self.assertIn("larkyard-0.3.1/vendor/bridge/bin/lark-channel-bridge.mjs", names)
+        self.assertFalse([n for n in names if n.startswith("larkyard-0.3.1/bridge/")])  # 源码不进包
+
+    def test_reuses_matching_build(self):
+        self.ops.build_bridge(self.repo, "v0.3.1", self.rh / "bridge-out-0.3.1")
+        self.ops.calls.clear()
+        code, out, err = self.ship()
+        self.assertEqual(code, 0, err + out)
+        self.assertEqual(self.builds(), [])
+        self.assertIn("复用", out)
+
+    def test_rebuilds_stale_build(self):
+        d = self.rh / "bridge-out-0.3.1"
+        self.ops.build_bridge(self.repo, "v0.3.1", d)
+        info = json.loads((d / "BRIDGE.json").read_text())
+        info["commit"] = "e" * 40
+        (d / "BRIDGE.json").write_text(json.dumps(info))
+        self.ops.calls.clear()
+        code, out, err = self.ship()
+        self.assertEqual(code, 0, err + out)
+        self.assertEqual(len(self.builds()), 1)
+
+    def test_given_bridge_from_other_source_refused_before_signing(self):
+        d = self.tmp / "my-bridge"
+        self.ops.build_bridge(self.repo, "v0.3.1", d)
+        info = json.loads((d / "BRIDGE.json").read_text())
+        info["commit"] = "e" * 40
+        (d / "BRIDGE.json").write_text(json.dumps(info))
+        self.ops.calls.clear()
+        self.assert_refused("不是从这个 tag 的 bridge/ 源码构建的", "--bridge", str(d))
+        self.assertEqual(self.builds(), [])
+
+    def test_given_matching_bridge_used(self):
+        d = self.tmp / "my-bridge"
+        self.ops.build_bridge(self.repo, "v0.3.1", d)
+        self.ops.calls.clear()
+        code, out, err = self.ship("--bridge", str(d))
+        self.assertEqual(code, 0, err + out)
+        self.assertEqual(self.builds(), [])
+        self.assertEqual(self.tree(), json.loads((d / "BRIDGE.json").read_text())["commit"])
+
+    def test_resume_after_signing(self):
+        """已经用同一份 bridge 签过：重跑复用签名，不再构建 bridge。"""
+        d = self.rh / "bridge-out-0.3.1"
+        self.ops.build_bridge(self.repo, "v0.3.1", d)
+        self.assertEqual(self.quiet(["release", "--tag", "v0.3.1", "--key", str(self.main), "--repo", str(self.repo),
+                                     "--bridge", str(d)]), 0)
+        self.ops.calls.clear()
+        n_sign = len(self.signlog())
+        code, out, err = self.ship()
+        self.assertEqual(code, 0, err + out)
+        self.assertEqual(len(self.signlog()), n_sign)
+        self.assertEqual(self.builds(), [])
+        self.assertEqual(self.ops.live["version"], "0.3.1")
+
+    def test_dry_run_does_not_build(self):
+        code, out, err = self.ship("--dry-run")
+        self.assertEqual(code, 0, err + out)
+        self.assertEqual(self.builds(), [])
+        self.assertIn("构建 bridge", out)
 
 
 class TrimFeedTest(unittest.TestCase):

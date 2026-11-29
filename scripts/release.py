@@ -19,8 +19,8 @@
         从更新源里取一个通道的当前版本，做成离线升级包 larkyard-<版本>-upgrade/（feed/ + upgrade.sh + 说明）和同名 .zip：
         发布地址打不开时，把 zip 拷到旧机器上，sh upgrade.sh [--dry-run] 升级已经在跑的旧安装（放在任何路径都行）
 
-  release.py ship     --tag v0.3.0 --key <主公钥.pub> --bridge <目录> --console <控制台仓库> [--keep 3] [--dry-run]
-        日常发版一条命令：预检 → 签名（已签过就复用）→ 发布 stable → 裁剪更新源并用控制台的 package.sh 打包
+  release.py ship     --tag v0.3.0 --key <主公钥.pub> --console <控制台仓库> [--bridge <目录>] [--keep 3] [--dry-run]
+        日常发版一条命令：预检 → 构建 bridge（没给 --bridge 时；同一份源码已构建过就复用）→ 签名（已签过就复用）→ 发布 stable → 裁剪更新源并用控制台的 package.sh 打包
         → 部署 → 台账 → 核对 healthz 和线上清单；做过的步骤重跑时跳过（spec §11「一条命令发版上线」）
 
 签名用 `ssh-keygen -Y sign -n larkyard-release`，只接受 Ed25519（含硬件密钥 ed25519-sk）；--key 给 .pub 时用 ssh-agent 里的私钥。
@@ -598,6 +598,15 @@ class ShipOps:
     def sleep(self, seconds: float) -> None:
         time.sleep(seconds)
 
+    def build_bridge(self, repo: Path, ref: str, out: Path) -> dict:
+        """等同 scripts/build_bridge.py --ref <ref> --out <out>，只是取 --repo 指定的仓库（要 git、Node、pnpm）。"""
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import build_bridge
+        try:
+            return build_bridge.build(out, state_home() / "bridge-build", ref, repo=repo)
+        except build_bridge.BuildError as e:
+            raise ReleaseError("构建 bridge 失败：%s" % e)
+
 
 def make_ship_ops() -> ShipOps:
     return ShipOps()
@@ -752,12 +761,32 @@ def _ship_preflight(a, ops) -> dict:
     ledger = _env_file(server_dir / "current.env")
     if not ledger.get("VERSION"):
         raise ReleaseError("没有部署台账 %s：第一次部署按控制台仓库 deploy/README.md 手工做" % (server_dir / "current.env"))
+    bridge_want = _bridge_want(repo, commit)
+    if a.bridge:
+        info = _bridge.bridge_info(Path(a.bridge).expanduser()) or {}
+        if bridge_want is None:
+            raise ReleaseError("这个 tag 里没有 bridge/ 源码，不能给 --bridge")
+        if info.get("commit") != bridge_want:
+            raise ReleaseError("--bridge %s 不是从这个 tag 的 bridge/ 源码构建的（它的 BRIDGE.json 记 %s，tag 里是 %s）："
+                               "去掉 --bridge 让 ship 自己构建，或者 build_bridge.py --ref %s 重新构建"
+                               % (a.bridge, info.get("commit") or "无", bridge_want, a.tag))
     srv = _Server(ops, ip, url)
     cur = srv.status()
     if cur != ledger["VERSION"]:
         raise ReleaseError("服务器上是 %s，台账记的是 %s：有人绕过台账部署过，先核对再发" % (cur, ledger["VERSION"]))
     return {"repo": repo, "key": key, "version": version, "commit": commit, "console": console, "srv": srv,
-            "server_dir": server_dir, "ledger": ledger, "current": cur}
+            "server_dir": server_dir, "ledger": ledger, "current": cur, "bridge_want": bridge_want}
+
+
+def _ship_bridge_dir(a, s) -> "tuple":
+    """签名要用的 bridge 构建目录：(目录或 None, 是否已经就绪)。给了 --bridge 用它（预检核对过）；
+    没给就用 $LARKYARD_RELEASE_HOME/bridge-out-<版本>，里面已经是这份源码的构建才算就绪。"""
+    if s["bridge_want"] is None:
+        return None, True
+    if a.bridge:
+        return Path(a.bridge).expanduser(), True
+    d = state_home() / ("bridge-out-%s" % s["version"])
+    return d, (_bridge.bridge_info(d) or {}).get("commit") == s["bridge_want"]
 
 
 def _signed_stable(out: Path, version: str, commit: str):
@@ -793,7 +822,10 @@ def cmd_ship(a) -> list:
     live = srv.live_stable()
     is_live = bool(doc) and (live.get("version"), live.get("seq")) == (version, doc["seq"])
 
+    bdir, bready = _ship_bridge_dir(a, s)
     if a.dry_run:
+        if not doc and bdir is not None:
+            say("0 bridge：" + ("复用 %s" % bdir if bready else "将从 %s 的 bridge/ 源码构建 bridge 到 %s" % (a.tag, bdir)))
         say("1 签名：" + ("已签过（stable 序号 %d），复用" % doc["seq"] if doc else "将签 canary / early / stable 三份清单"))
         say("2 发布 stable：" + ("已发布" if doc and feed_seq == doc["seq"] else "将发布到 %s" % feed))
         if is_live:
@@ -809,8 +841,14 @@ def cmd_ship(a) -> list:
     if doc:
         say("1 签名：已签过（stable 序号 %d），复用" % doc["seq"])
     else:
+        if bdir is not None and bready:
+            say("0 bridge：复用 %s" % bdir)
+        elif bdir is not None:
+            info = ops.build_bridge(s["repo"], a.tag, bdir)
+            say("0 bridge：已从 %s 的 bridge/ 源码构建（%s）→ %s" % (a.tag, info.get("version"), bdir))
         for line in cmd_release(argparse.Namespace(repo=str(s["repo"]), out=str(out), key=str(s["key"]), tag=a.tag,
-                                                   min_from=a.min_from, notes=a.notes, bridge=a.bridge)):
+                                                   min_from=a.min_from, notes=a.notes,
+                                                   bridge=None if bdir is None else str(bdir))):
             say("  " + line)
         doc = _signed_stable(out, version, s["commit"])
         say("1 签名：完成（stable 序号 %d）" % doc["seq"])
@@ -927,7 +965,8 @@ def build_parser() -> argparse.ArgumentParser:
     sh = sub.add_parser("ship", help="签名 → 发布 stable → 裁剪更新源 → 控制台打包 → 部署 → 台账 → 核对")
     sh.add_argument("--tag", required=True)
     sh.add_argument("--key", required=True, help="Ed25519 主私钥（或 .pub，私钥在 ssh-agent 里）")
-    sh.add_argument("--bridge", help="scripts/build_bridge.py 的输出目录（tag 带 vendor/bridge.lock.json 时必须给）")
+    sh.add_argument("--bridge", help="已经构建好的 bridge 目录（不给就从 tag 的 bridge/ 源码自己构建，"
+                                     "放在 $LARKYARD_RELEASE_HOME/bridge-out-<版本>）")
     sh.add_argument("--console", required=True, help="控制台仓库（用它的 scripts/package.sh 和 deploy.local.env）")
     sh.add_argument("--deploy-key", default=str(Path.home() / ".ssh" / "larkyard_deploy.pub"),
                     help="部署钥匙的公钥（私钥要临时加载在 ssh-agent 里）")
