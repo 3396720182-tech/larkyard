@@ -447,6 +447,19 @@ cp <工作区>/CLAUDE.md.bak-<时间> <工作区>/CLAUDE.md
 
 **序号和预签**：回滚清单、暂停标记、发布清单共用 `release.py` 的一个序号计数。签过回滚清单之后，早先预签、还没放出去的发布清单序号更小，客户端会按旧清单拒绝，要重新签。
 
+**一条命令发版上线（调整，2026-11-29）**：原来每次发版都在工单里现写一份上百行的部署脚本（签名、发布、拷一份裁剪过的更新源、控制台打包、上传安装、记台账、核对），沙箱外执行申请里约一半是这类脚本，每次都要从头审；11-28 发 0.3.13 时还发现全量更新源（88M）超过控制台包 50MB 的上限，只能手工挑最近 3 个包。改成 `release.py ship --tag vX --key <主公钥> --console <控制台仓库> [--bridge <目录>] [--keep 3] [--dry-run]`，按顺序：
+- 预检（只读，任何一项不过都不签名、不动更新源和服务器）：工作树干净、标签就是 HEAD、HEAD 已在 origin/main（远端在发版之后又前进过、本地没有那个提交时先 fetch 一次再判断）、`--key` 给 .pub 时签名钥匙在 ssh-agent 里、部署钥匙（默认 `~/.ssh/larkyard_deploy.pub` 的指纹）在 ssh-agent 里、服务器上 `larkyard-deploy status` 的版本和台账（`$LARKYARD_RELEASE_HOME/server/current.env`）一致；给了 `--bridge` 时它的 BRIDGE.json 记的源码标识必须就是 `<tag>:bridge` 的树对象号（和 `release` 的核对相同，只是提前到签名之前）。
+- 构建 bridge（tag 里有 `bridge/` 源码、没给 `--bridge` 时）：`$LARKYARD_RELEASE_HOME/bridge-out-<版本>` 里已经是这份源码的构建就复用，否则按 `build_bridge.py --ref <tag>` 的方式构建到那里（构建取 `--repo` 指定的仓库）。已经签过名时不需要 bridge，这一步跳过。
+- 签名：`out/signed/<版本>/stable.json` 已经是这个提交签的就复用，不重复占序号；是别的提交签的（标签被移动过）就拒绝。
+- 发布 stable：更新源里的序号已经是它就跳过。
+- 打包：把更新源拷一份到临时目录，`packages/` 只留按版本号最新的 `--keep` 个包加上任何通道清单正指向的包（原更新源不动、不带扩展属性），交给控制台仓库现有的 `scripts/package.sh --feed`。裁剪放在 larkyard 这边而不改控制台的打包脚本：包里的更新源怎么取舍属于发版流程，控制台那边的 `feed check` 照样逐项核对。
+- 部署：先把控制台包备份到 `server/packages/`，服务器版本不是它才上传、`sudo larkyard-deploy install`；失败带上最近的 journalctl 报错停下，不写台账。
+- 台账：`current.env`（VERSION / COMMIT / PREV / RELEASE / DEPLOYED_AT）原子替换，`history.log` 追加一行。
+- 核对：等一会儿（默认 20 秒）看 status 和 journalctl 里的报错，`/healthz` 必须 200，线上 `/api/v1/updates/channels/stable/manifest.json` 的版本和序号必须就是刚发的。
+- 重跑：线上 stable 已经是这个版本和序号就跳过打包、部署和台账，只做核对；中途失败后改好原因直接重跑。
+- 公开仓库里没有服务器信息：IP 和域名从控制台仓库的 `deploy.local.env`（`ECS_PUBLIC_IP`、`CONSOLE_DOMAIN`，不进仓库）读，域名也可以 `--url` 给。第一次部署（没有台账）不走这条命令，按控制台仓库 `deploy/README.md` 手工做。
+- 部署钥匙仍按控制台的约定只临时加载（`ssh-add -t 3600`），命令本身不读私钥。
+
 **没做的**（后续变更）：控制台、入网、心跳上报、按心跳对比版本来发现冻结攻击（这一期只在 `ticket doctor` 里对超过 `TICKETD_UPDATE_STALE_DAYS` 天没换过的清单标黄）。
 
 ## 12. 控制台接入（2026-11-20，T0046）
@@ -564,6 +577,7 @@ worker 判断靠环境变量，worker 去掉变量再用伪终端可以发起 `e
 - 存量机器补环境变量：bridge 服务文件只在 `ticket setup` / `ticket bridge adopt` 时生成，自动更新不重写，较早接管的机器上一直没有 `LARKYARD_TICKET_BIN`（会议纪要的「派成工单」靠 PATH 兜底才能用，快速通道则不会启用）。`bridge.refresh_service` 在每次 `ticket bridge restart`（含每天 `--if-stale` 的定时重启和升级后的重启）时检查：缺这个变量或路径不对就按现在的模板重写，原有的 PATH、`LARK_CHANNEL_HOME`、日志位置照旧，并用 `load`（macOS bootout + bootstrap，Linux daemon-reload + restart）让新环境生效——光 kickstart 读不到改过的 plist；即使 bridge 已是当前版本，`--if-stale` 也会为此重启一次。两个平台都有单测。
 - 还没覆盖：原生 Windows（PR #43）用的是 npm 上的上游 bridge，没有这条快速通道；以后 Windows 改用打包的 bridge 时，`ticket.cmd` 不能被 Node 直接 spawn（新版 Node 拒绝不经 shell 执行 .cmd / .bat），执行器要改成经 shell 调用，并在 windows-latest 上补测试。
 - 测试（先写测试）：fork 里意图判断、路由、真实进程的执行器的单测，以及经 `startChannel` 跑完整收消息流程、用真实可执行的假 `ticket` 验证主会话一次都没启动的集成测试；fork 全部 837 个测试、类型检查、构建通过。
+- **调整（2026-11-29）效果进统计**：`ticket stats` 加一行「快速通道：N 条直接交给 ticketd，主会话收到 M 条（快速通道占 x%）」，用来判断快速通道省了多少、要不要再扩规则。数据来自 bridge 日志（和「主会话当前累计」读同一批文件：`$LARK_CHANNEL_HOME/config.json` 的 activeProfile 下的 `logs/bridge-YYYYMMDD.jsonl`），按 intake 阶段的 `larkyard-fast-path`（交给 ticketd）和 `queued`（进主会话）计数，按消息 id 去重，窗口按每行的 `ts` 筛；斜杠命令两边都不算。两类都是 0、日志不存在或读不懂时不显示这一行，坏行跳过，不影响别的统计。日志路径两个平台相同，没有平台分支。
 
 ### 13.y 源码并入仓库、空闲换新（2026-11-28，T0112）
 

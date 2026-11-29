@@ -11,6 +11,7 @@ import json
 import os
 import statistics
 import time
+from datetime import datetime
 from pathlib import Path
 from typing import List, Optional
 
@@ -316,6 +317,10 @@ def stats(con, days: float = 7, now: Optional[float] = None) -> str:
         if hint and any(c >= hint for _, c in bridge):
             line += "。主会话每条消息都按整段历史计费，在那个聊天里发 /new 重开就好（工单不受影响）"
         lines.append(line)
+    fast, main = fast_path_counts(since)
+    if fast or main:
+        lines.append("快速通道：%d 条直接交给 ticketd，主会话收到 %d 条（快速通道占 %.0f%%）" % (
+            fast, main, 100.0 * fast / (fast + main)))
     dead = q("SELECT COUNT(*) n FROM outbox WHERE status='dead' AND created_at>=?", since)[0]["n"]
     alerts = _alerts_since(since)
     lines.append("投递：%s；本机告警 %d 条%s" % ("全部送达" if not dead else "%d 条没送达" % dead, alerts,
@@ -351,17 +356,53 @@ def _project_lines(con, since: float) -> List[str]:
     return out
 
 
-def bridge_costs(since: float) -> List[tuple]:
-    """主会话（bridge 里做判断和派单的会话）当前的累计成本：[(私聊 / 群聊 N, 美元)]，按 bridge 日志里每轮的 usage 事件
-    （costUsd 是会话累计值，取每个聊天最近一次）。日志是上游的格式：只读，读不到或读不懂就返回空，不影响别的统计。"""
+def _bridge_logs(since: float) -> List[Path]:
+    """bridge 当前 profile 从 since 那天起的日志文件（bridge-YYYYMMDD.jsonl）；读不到配置就返回空。"""
     try:
         home = os.environ.get("LARK_CHANNEL_HOME") or os.path.expanduser("~/.lark-channel")
         cfg = json.loads(Path(home, "config.json").read_text(encoding="utf-8"))
         logs = Path(home, "profiles", cfg["activeProfile"], "logs")
         day = time.strftime("%Y%m%d", time.localtime(since))
-        files = sorted(p for p in logs.glob("bridge-*.jsonl") if p.stem.split("-")[-1] >= day)
+        return sorted(p for p in logs.glob("bridge-*.jsonl") if p.stem.split("-")[-1] >= day)
     except Exception:
         return []
+
+
+def fast_path_counts(since: float) -> tuple:
+    """工单快速通道（spec §13.x）的效果：(交给 ticketd 的消息数, 进主会话的消息数)，按消息 id 去重。
+    bridge 每条消息先记 intake/enter，快速通道接住的再记 larkyard-fast-path，交给主会话的记 queued；斜杠命令两边都不算。"""
+    fast, main = set(), set()
+    for p in _bridge_logs(since):
+        try:
+            lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            continue
+        for line in lines:
+            if '"larkyard-fast-path"' not in line and '"queued"' not in line:
+                continue
+            try:
+                d = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(d, dict) or d.get("phase") != "intake":
+                continue
+            try:
+                if datetime.fromisoformat(str(d.get("ts"))).timestamp() < since:
+                    continue
+            except ValueError:
+                pass  # 没有能读的时间：按日志文件的日期算
+            mid = d.get("msgId") or line
+            if d.get("event") == "larkyard-fast-path":
+                fast.add(mid)
+            elif d.get("event") == "queued":
+                main.add(mid)
+    return len(fast), len(main - fast)
+
+
+def bridge_costs(since: float) -> List[tuple]:
+    """主会话（bridge 里做判断和派单的会话）当前的累计成本：[(私聊 / 群聊 N, 美元)]，按 bridge 日志里每轮的 usage 事件
+    （costUsd 是会话累计值，取每个聊天最近一次）。日志是上游的格式：只读，读不到或读不懂就返回空，不影响别的统计。"""
+    files = _bridge_logs(since)
     kinds, last = {}, {}
     for p in files:
         try:
