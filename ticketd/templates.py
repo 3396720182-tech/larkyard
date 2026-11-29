@@ -321,7 +321,7 @@ def run_prior_line(run: dict) -> str:
     if not p:
         return ""
     if p.get("kind") == "same":
-        return "与 %s 的 R%s（%s 批准）完全一致" % (p["ticket_id"], p["id"],
+        return "脚本内容与 %s 的 R%s（%s 批准）完全一致；它调用的其他文件不在比对范围内" % (p["ticket_id"], p["id"],
                                                   time.strftime("%m-%d", time.localtime(p["approved_at"])))
     return "与本单 R%s 同名但内容有改动，请看完再批" % p["id"]
 

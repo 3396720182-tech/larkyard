@@ -119,7 +119,7 @@ class RunPriorApprovalTest(TicketdTestCase):
         when = time.strftime("%m-%d", time.localtime(
             self.con.execute("SELECT approved_at FROM runs WHERE id=?", (r1,)).fetchone()[0]))
         r2 = self.request(b, "push.sh", "echo deploy\n")  # 路径不同、内容相同
-        line = "与 %s 的 R%d（%s 批准）完全一致" % (a, r1, when)
+        line = "脚本内容与 %s 的 R%d（%s 批准）完全一致；它调用的其他文件不在比对范围内" % (a, r1, when)
         row = self.last_outbox()
         self.assertIn(line, row["card_json"])
         self.assertIn(line, row["text"])
