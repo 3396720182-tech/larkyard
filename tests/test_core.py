@@ -339,6 +339,80 @@ class SpoolProjectSetTest(TicketdTestCase):
         n = self.con.execute("SELECT COUNT(*) FROM events WHERE kind='project_set_failed'").fetchone()[0]
         self.assertEqual(n, 1)
 
+    def pending(self, kind):
+        return [r[0] for r in self.con.execute("SELECT text FROM inputs WHERE ticket_id=? AND kind=? AND status='pending'",
+                                               (self.tid, kind))]
+
+    def spool_set(self, name):
+        from ticketd import core
+        core.write_spool_project(str(self.spool), name)
+        return core.ingest_spool(self.con, self.tid, str(self.spool))
+
+    def test_worker_set_same_project_queues_notice(self):
+        # worker 申请改到本来就在的项目：没有可改的，也要给下一轮一条通知，否则它报 progress 结束后被判「未交汇报就退出」
+        self.assertEqual(self.spool_set("A"), 1)
+        self.assertEqual(self.proj(), "A")
+        rows = self.pending("project_brief")
+        self.assertEqual(len(rows), 1)
+        self.assertIn("本来就在项目「A」", rows[0])
+        self.assertEqual(self.pending("project_set_failed"), [])
+
+    def test_worker_set_none_on_none_queues_notice(self):
+        from ticketd import db
+        with db.tx(self.con):
+            self.con.execute("UPDATE tickets SET project=NULL WHERE id=?", (self.tid,))
+        self.assertEqual(self.spool_set("none"), 1)
+        rows = self.pending("project_brief")
+        self.assertEqual(len(rows), 1)
+        self.assertIn("本来就不属于任何项目", rows[0])
+
+    def test_same_project_notice_sqlite_error_does_not_break_batch(self):
+        # 排通知时数据库出错：不能让异常冲出收件循环，同批后面的汇报照常收
+        import sqlite3
+        from ticketd import core
+        real = core.add_input
+
+        def boom(con, tid, kind, *a, **k):
+            if kind == "project_brief":
+                raise sqlite3.OperationalError("locked")
+            return real(con, tid, kind, *a, **k)
+        core.write_spool_project(str(self.spool), "A")
+        core.write_spool(str(self.spool), "progress", "接着做")
+        core.add_input = boom
+        try:
+            self.assertEqual(core.ingest_spool(self.con, self.tid, str(self.spool)), 2)
+        finally:
+            core.add_input = real
+        self.assertEqual(core.last_report(self.con, self.tid)["status"], "progress")
+
+    def test_worker_reassign_event_marked_as_worker(self):
+        self.spool_set("B")
+        self.assertEqual(self.con.execute("SELECT code FROM events WHERE kind='project_set'").fetchone()[0], "worker")
+
+    def test_worker_reassigns_capped_until_user_speaks(self):
+        # A↔B 来回改：每次都起付费的交接轮。两次用户消息之间 worker 最多申请两次，第三次不改、告诉它按现在的归属做
+        from ticketd import core, db
+        self.spool_set("B")
+        self.spool_set("A")
+        self.spool_set("B")
+        self.assertEqual(self.proj(), "A")
+        rows = self.pending("project_set_failed")
+        self.assertEqual(len(rows), 1)
+        self.assertIn("「A」", rows[0])
+        self.assertIn("问用户", rows[0])
+        # 用户又说话了：重新计数
+        with db.tx(self.con):
+            core.add_input(self.con, self.tid, "followup", "归到 B", "om_9")
+        self.spool_set("B")
+        self.assertEqual(self.proj(), "B")
+
+    def test_user_reassign_not_counted_toward_worker_cap(self):
+        from ticketd import projects
+        projects.reassign(self.con, self.tid, "B")
+        projects.reassign(self.con, self.tid, "A")
+        self.spool_set("B")
+        self.assertEqual(self.proj(), "B")
+
 
 class SpoolProjectSetSqliteTest(TicketdTestCase):
     def test_sqlite_error_marks_bad_and_batch_continues(self):
