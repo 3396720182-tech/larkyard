@@ -117,7 +117,8 @@ def add_input(con: sqlite3.Connection, ticket_id: str, kind: str, text: str,
 def create_ticket(con: sqlite3.Connection, *, chat_id: str, message_id: str, title: str, slug: str,
                   request_text: str, ack_text: str, note: Optional[str] = None,
                   grant_paths: Iterable[str] = (), sender: Optional[str] = None,
-                  executor: Optional[str] = None, cat: Optional[str] = None) -> str:
+                  executor: Optional[str] = None, cat: Optional[str] = None,
+                  project: Optional[str] = None) -> str:
     if sender is not None:
         if not config.owner():
             raise TicketError("没有配置主用户：在 %s 里写 TICKETD_OWNER=<你的 open_id>" % config.config_file())
@@ -144,10 +145,10 @@ def create_ticket(con: sqlite3.Connection, *, chat_id: str, message_id: str, tit
         t = db.now()
         con.execute(
             "INSERT INTO tickets(id, slug, title, chat_id, origin_message_id, request_text, router_note,"
-            " ack_text, workdir, session_id, state, card_wanted, created_at, updated_at, executor, cat)"
-            " VALUES(?,?,?,?,?,?,?,?,?,?,?,1,?,?,?,?)",
+            " ack_text, workdir, session_id, state, card_wanted, created_at, updated_at, executor, cat, project)"
+            " VALUES(?,?,?,?,?,?,?,?,?,?,?,1,?,?,?,?,?)",
             (tid, slug, title, chat_id, message_id, request_text, note, ack_text, workdir,
-             str(uuid.uuid4()), "queued", t, t, executor, cat))
+             str(uuid.uuid4()), "queued", t, t, executor, cat, project or None))
         for p in paths:
             con.execute("INSERT INTO grants VALUES(?,?,?)", (tid, p, t))
         con.execute("INSERT INTO bindings VALUES(?,?)", (message_id, tid))

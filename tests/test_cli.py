@@ -325,3 +325,65 @@ class NetGrantCliTest(TicketdTestCase):
         rc, out, _ = self.cli("grant", tid, "--local-net")
         self.assertEqual(rc, 0)
         self.assertIn("Codex 单", out)
+
+
+class CliProjectTest(TicketdTestCase):
+    def setUp(self):
+        super().setUp()
+        from ticketd import config
+        config.heartbeat_path().parent.mkdir(parents=True, exist_ok=True)
+        config.heartbeat_path().touch()
+
+    def run_cli(self, *args):
+        return subprocess.run([TICKET] + list(args), capture_output=True, text=True, env=dict(os.environ))
+
+    def new(self, msg, title, *extra):
+        return self.run_cli("new", "--chat", "oc_1", "--message", msg, "--title", title, "--slug", "s" + msg[-1],
+                            "--request", "x", "--ack", "a", *extra)
+
+    def test_new_ticket_records_project_and_ack_line(self):
+        p = self.run_cli("project", "new", "控制台", "--keyword", "控制台")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        p = self.new("om_1", "改控制台按钮")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("归入项目：控制台（不对就说「不是这个项目」或「归到 <别的项目>」）", p.stdout)
+        self.assertEqual(self.con.execute("SELECT project FROM tickets WHERE id='T0001'").fetchone()[0], "控制台")
+        p = self.new("om_2", "改控制台按钮", "--project", "none")
+        self.assertNotIn("归入项目", p.stdout)
+        self.assertIsNone(self.con.execute("SELECT project FROM tickets WHERE id='T0002'").fetchone()[0])
+        p = self.new("om_3", "无关的事")
+        self.assertNotIn("项目", p.stdout)
+        p = self.new("om_4", "x", "--project", "没有的")
+        self.assertEqual(p.returncode, 2)
+        self.assertIn("没有项目「没有的」", p.stderr)
+
+    def test_new_ticket_tie_line(self):
+        self.run_cli("project", "new", "A", "--keyword", "共同词")
+        self.run_cli("project", "new", "B", "--keyword", "共同词")
+        p = self.new("om_1", "共同词的事")
+        self.assertIn("可能属于项目 A / B，没有归入（要归入就说「归到 <名>」）", p.stdout)
+        self.assertIsNone(self.con.execute("SELECT project FROM tickets").fetchone()[0])
+
+    def test_project_cli_roundtrip(self):
+        p = self.run_cli("project", "new", "控制台", "--keyword", "控制台", "--keyword", "console")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        p = self.run_cli("project", "ls")
+        self.assertIn("控制台 版本 1 关键词 控制台、console", p.stdout)
+        from ticketd import projects
+        path = projects.archive_path("控制台")
+        p = self.run_cli("project", "show", "控制台")
+        self.assertEqual(p.stdout, path.read_text(encoding="utf-8"))
+        p = self.run_cli("project", "import", "控制台", str(path))
+        self.assertEqual(p.returncode, 2)
+        p = self.run_cli("project", "import", "控制台", str(path), "--replace")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        other = self.tmp / "o.md"
+        other.write_text(projects.new_archive("别名", ["别名词"], []), encoding="utf-8")
+        p = self.run_cli("project", "import", "控制台", str(other), "--replace")
+        self.assertEqual(p.returncode, 2)
+        p = self.run_cli("project", "import", "别名", str(other))
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertTrue(projects.archive_path("别名").is_file())
+        bad = self.tmp / "bad.md"
+        bad.write_text("乱写", encoding="utf-8")
+        self.assertEqual(self.run_cli("project", "import", "坏", str(bad)).returncode, 2)

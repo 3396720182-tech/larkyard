@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import os
 import unittest
 
 import helpers  # noqa: F401  （把仓库根目录放进 sys.path）
 
-from ticketd import projects
+from helpers import TicketdTestCase
+from ticketd import config, core, projects
 
 DAY = "2026-11-29"
 RESULT = "/tmp/w/结果.md"
@@ -382,3 +384,80 @@ class ResultParseTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class RegistryTest(TicketdTestCase):
+    def mk(self, name, kws, dirs=()):
+        return projects.create(name, list(kws), list(dirs))
+
+    def test_create_rejects_bad_names_and_short_keywords(self):
+        for bad in ("../x", "a/b", ".h", ""):
+            with self.assertRaises(core.TicketError, msg=bad):
+                projects.create(bad, ["控制台"], [])
+        with self.assertRaises(core.TicketError):
+            projects.create("甲", ["工"], [])
+        with self.assertRaises(core.TicketError):
+            projects.create("甲", [], [])
+        with self.assertRaises(core.TicketError):
+            projects.create("甲", ["控制台"], ["relative/dir"])
+        with self.assertRaises(core.TicketError):
+            projects.create("甲", ["控制台"], [str(self.tmp / "nope")])
+        p = projects.create("甲", ["控制台"], [])
+        self.assertTrue(p.is_file())
+        with self.assertRaises(core.TicketError):
+            projects.create("甲", ["控制台"], [])
+
+    def test_all_projects_sorted_and_skips_broken(self):
+        self.mk("乙", ["bbb"])
+        self.mk("甲", ["aaa"])
+        bad = config.projects_dir() / "坏" / "档案.md"
+        bad.parent.mkdir(parents=True)
+        bad.write_text("随便写的", encoding="utf-8")
+        got = projects.all_projects()
+        self.assertEqual([p["name"] for p in got], sorted(["乙", "甲"]))
+        self.assertEqual(got[0]["keywords"], ["aaa"] if got[0]["name"] == "甲" else ["bbb"])
+        self.assertEqual(got[0]["version"], 1)
+        self.assertEqual(got[0]["path"], projects.archive_path(got[0]["name"]))
+
+    def test_resolve_unique_tie_none_and_explicit(self):
+        self.mk("控制台", ["控制台"])
+        self.mk("A", ["alpha", "shared"])
+        self.mk("B", ["beta", "shared"])
+        self.assertEqual(projects.resolve(None, "改控制台", "按钮", None, []), ("控制台", []))
+        self.assertEqual(projects.resolve(None, "shared 的事", "", None, []), (None, ["A", "B"]))
+        self.assertEqual(projects.resolve(None, "无关", "无关", None, []), (None, []))
+        self.assertEqual(projects.resolve("none", "控制台", "", None, []), (None, []))
+        self.assertEqual(projects.resolve("A", "无关", "", None, []), ("A", []))
+        with self.assertRaises(core.TicketError) as cm:
+            projects.resolve("不存在", "x", "y", None, [])
+        self.assertIn("没有项目「不存在」", str(cm.exception))
+
+    def test_resolve_normalizes_case_and_width(self):
+        self.mk("W", ["Console"])
+        self.assertEqual(projects.resolve(None, "ＣＯＮＳＯＬＥ 改版", "", None, []), ("W", []))
+
+    def test_resolve_grant_under_project_dir_wins(self):
+        d = self.tmp / "repo"
+        (d / "sub").mkdir(parents=True)
+        other = self.tmp / "repo2"
+        other.mkdir()
+        self.mk("代码", ["zzzz"], [str(d)])
+        self.mk("别的", ["别的词"])
+        self.assertEqual(projects.resolve(None, "没命中", "", None, [str(d / "sub")]), ("代码", []))
+        self.assertEqual(projects.resolve(None, "没命中", "", None, [str(d)]), ("代码", []))
+        self.assertEqual(projects.resolve(None, "没命中", "", None, [str(other)]), (None, []))
+
+    def test_write_archive_atomic_and_missing(self):
+        self.mk("甲", ["aaa"])
+        new = projects.write_archive(self.con, "甲", lambda t: t + "\n补一行\n")
+        self.assertEqual(projects.archive_path("甲").read_text(encoding="utf-8"), new)
+        self.assertIn("补一行", new)
+        self.assertEqual(os.listdir(str(projects.archive_path("甲").parent)), ["档案.md"])
+
+        def boom(t):
+            raise ValueError("x")
+        with self.assertRaises(ValueError):
+            projects.write_archive(self.con, "甲", boom)
+        self.assertEqual(projects.archive_path("甲").read_text(encoding="utf-8"), new)
+        with self.assertRaises(core.TicketError):
+            projects.write_archive(self.con, "无", lambda t: t)

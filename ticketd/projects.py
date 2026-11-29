@@ -5,11 +5,15 @@
 """
 from __future__ import annotations
 
+import os
 import re
+import tempfile
+import unicodedata
 from collections import OrderedDict
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Tuple
 
+from . import config
 from .core import TicketError
 
 BRIEF_MAX = 2048          # 任务卡里档案摘要的上限（字节）
@@ -517,3 +521,148 @@ def _fit(title: str, lines: List[str], budget: int, keep: int = 0) -> List[str]:
     if len(out) == 1 and room < 0:  # 连一行加截断标记都放不下：整节不放
         return []
     return out + [CUT]
+
+
+# ---------- 登记、匹配、文件读写 ----------
+
+NAME_RE = re.compile(r"^[^\s/\\.][^/\\]{0,39}$")
+ARCHIVE_FILE = "档案.md"
+
+
+def archive_path(name: str) -> Path:
+    return config.projects_dir() / name / ARCHIVE_FILE
+
+
+def _info(path: Path, a: dict) -> dict:
+    return {"name": a["name"], "keywords": a["keywords"], "dirs": a["dirs"], "version": a["version"],
+            "path": path}
+
+
+def all_projects() -> List[dict]:
+    """projects_dir()/*/档案.md 里能解析的项目，按名字排序；解析不了的跳过。"""
+    root = config.projects_dir()
+    out = []
+    try:
+        files = sorted(root.glob("*/" + ARCHIVE_FILE))
+    except OSError:
+        return []
+    for f in files:
+        try:
+            out.append(_info(f, parse(f.read_text(encoding="utf-8"))))
+        except (OSError, UnicodeDecodeError, ValueError):
+            continue
+    return sorted(out, key=lambda p: p["name"])
+
+
+def _write_atomic(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".档案-", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.replace(tmp, str(path))
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _check_name(name: str) -> None:
+    if not NAME_RE.match(name or "") or name == "none":
+        raise TicketError("项目名不合法：%r（不能为空、不能以 . 或空白开头、不能含 / \\、最多 40 个字符）" % name)
+
+
+def create(name: str, keywords: List[str], dirs: List[str]) -> Path:
+    _check_name(name)
+    kws = [k.strip() for k in keywords]
+    if not kws:
+        raise TicketError("至少要一个关键词：--keyword K")
+    for k in kws:
+        if len(k) < 2:
+            raise TicketError("关键词太短（至少 2 个字符）：%r" % k)
+    resolved = []
+    for d in dirs:
+        p = Path(d).expanduser()
+        if not p.is_absolute():
+            raise TicketError("项目目录必须是绝对路径：%s" % d)
+        if not p.is_dir():
+            raise TicketError("项目目录不存在：%s" % p)
+        resolved.append(str(p.resolve()))
+    path = archive_path(name)
+    if path.exists():
+        raise TicketError("项目「%s」已存在" % name)
+    _write_atomic(path, new_archive(name, kws, resolved))
+    return path
+
+
+def write_archive(con, name: str, fn: Callable[[str], str]) -> str:
+    """在数据库事务里读出、改写、原子替换档案，返回新文本；守护进程和 CLI 靠这个串行。"""
+    from . import db
+    path = archive_path(name)
+    with db.tx(con):
+        try:
+            text = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            raise TicketError("没有项目「%s」：先 ticket project new %s --keyword …" % (name, name))
+        new = fn(text)
+        _write_atomic(path, new)
+    return new
+
+
+def import_archive(con, name: str, src: str, replace: bool = False) -> Path:
+    """从文件导入档案：标题里的名字必须和 <名> 一致；已有项目要 replace。"""
+    _check_name(name)
+    try:
+        text = Path(src).read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as e:
+        raise TicketError("读不了 %s：%s" % (src, e))
+    try:
+        a = parse(text)
+    except ValueError as e:
+        raise TicketError("档案不合格：%s" % e)
+    if a["name"] != name:
+        raise TicketError("档案标题里的名字是「%s」，和 %s 不一致" % (a["name"], name))
+    path = archive_path(name)
+    from . import db
+    with db.tx(con):
+        if path.exists() and not replace:
+            raise TicketError("项目「%s」已存在；要覆盖加 --replace" % name)
+        _write_atomic(path, text)
+    return path
+
+
+def _norm(s: str) -> str:
+    return unicodedata.normalize("NFKC", s).lower()
+
+
+def _under(p: str, d: str) -> bool:
+    try:
+        pp, dp = Path(p).expanduser().resolve().parts, Path(d).expanduser().resolve().parts
+    except (OSError, RuntimeError):
+        return False
+    return len(pp) >= len(dp) and pp[:len(dp)] == dp
+
+
+def resolve(arg: Optional[str], title: str, request: str, note: Optional[str],
+            grants: List[str]) -> Tuple[Optional[str], List[str]]:
+    """（归入的项目，平局时的候选）。得分 = 命中关键词数 + 10 × 落在项目目录里的授权数。"""
+    if arg == "none":
+        return None, []
+    if arg:
+        if not NAME_RE.match(arg) or not archive_path(arg).is_file():
+            raise TicketError("没有项目「%s」：先 ticket project new %s --keyword …" % (arg, arg))
+        return arg, []
+    text = _norm(" ".join(x for x in (title, request, note) if x))
+    scores = []
+    for p in all_projects():
+        s = sum(1 for k in p["keywords"] if _norm(k) in text)
+        s += 10 * sum(1 for g in grants if any(_under(g, d) for d in p["dirs"]))
+        if s > 0:
+            scores.append((s, p["name"]))
+    if not scores:
+        return None, []
+    top = max(s for s, _ in scores)
+    best = sorted(n for s, n in scores if s == top)
+    return (best[0], []) if len(best) == 1 else (None, best)
