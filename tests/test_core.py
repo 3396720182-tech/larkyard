@@ -334,6 +334,32 @@ class SpoolProjectSetTest(TicketdTestCase):
         self.assertEqual(n, 1)
 
 
+class SpoolProjectSetSqliteTest(TicketdTestCase):
+    def test_sqlite_error_marks_bad_and_batch_continues(self):
+        import sqlite3
+        from ticketd import core, projects
+        projects.create("A", ["甲甲"], [])
+        tid = self.new_ticket(project="A")
+        spool = self.tmp / "spool"
+        core.write_spool_project(str(spool), "A")
+        core.write_spool(str(spool), "progress", "还在做")
+        real = projects.reassign
+
+        def boom(*a, **k):
+            raise sqlite3.OperationalError("locked")
+        projects.reassign = boom
+        try:
+            n = core.ingest_spool(self.con, tid, str(spool))
+        finally:
+            projects.reassign = real
+        self.assertEqual(n, 1)
+        self.assertEqual([p.name for p in spool.iterdir() if p.name.startswith(".claimed")], [])
+        self.assertEqual(len(list(spool.glob("*.json.bad"))), 1)
+        self.assertEqual(core.last_report(self.con, tid)["summary"], "还在做")
+        c = self.con.execute("SELECT COUNT(*) FROM events WHERE kind='project_set_failed'").fetchone()[0]
+        self.assertEqual(c, 1)
+
+
 class SpoolHardenTest(TicketdTestCase):
     def setUp(self):
         super().setUp()
