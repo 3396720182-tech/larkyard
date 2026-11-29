@@ -443,6 +443,18 @@ cp <工作区>/CLAUDE.md.bak-<时间> <工作区>/CLAUDE.md
 
 **序号和预签**：回滚清单、暂停标记、发布清单共用 `release.py` 的一个序号计数。签过回滚清单之后，早先预签、还没放出去的发布清单序号更小，客户端会按旧清单拒绝，要重新签。
 
+**一条命令发版上线（调整，2026-11-29）**：原来每次发版都在工单里现写一份上百行的部署脚本（签名、发布、拷一份裁剪过的更新源、控制台打包、上传安装、记台账、核对），沙箱外执行申请里约一半是这类脚本，每次都要从头审；11-28 发 0.3.13 时还发现全量更新源（88M）超过控制台包 50MB 的上限，只能手工挑最近 3 个包。改成 `release.py ship --tag vX --key <主公钥> --bridge <目录> --console <控制台仓库> [--keep 3] [--dry-run]`，按顺序：
+- 预检（只读，任何一项不过都不签名、不动更新源和服务器）：工作树干净、标签就是 HEAD、HEAD 已在 origin/main、`--key` 给 .pub 时签名钥匙在 ssh-agent 里、部署钥匙（默认 `~/.ssh/larkyard_deploy.pub` 的指纹）在 ssh-agent 里、服务器上 `larkyard-deploy status` 的版本和台账（`$LARKYARD_RELEASE_HOME/server/current.env`）一致。
+- 签名：`out/signed/<版本>/stable.json` 已经是这个提交签的就复用，不重复占序号；是别的提交签的（标签被移动过）就拒绝。
+- 发布 stable：更新源里的序号已经是它就跳过。
+- 打包：把更新源拷一份到临时目录，`packages/` 只留按版本号最新的 `--keep` 个包加上任何通道清单正指向的包（原更新源不动、不带扩展属性），交给控制台仓库现有的 `scripts/package.sh --feed`。裁剪放在 larkyard 这边而不改控制台的打包脚本：包里的更新源怎么取舍属于发版流程，控制台那边的 `feed check` 照样逐项核对。
+- 部署：先把控制台包备份到 `server/packages/`，服务器版本不是它才上传、`sudo larkyard-deploy install`；失败带上最近的 journalctl 报错停下，不写台账。
+- 台账：`current.env`（VERSION / COMMIT / PREV / RELEASE / DEPLOYED_AT）原子替换，`history.log` 追加一行。
+- 核对：等一会儿（默认 20 秒）看 status 和 journalctl 里的报错，`/healthz` 必须 200，线上 `/api/v1/updates/channels/stable/manifest.json` 的版本和序号必须就是刚发的。
+- 重跑：线上 stable 已经是这个版本和序号就跳过打包、部署和台账，只做核对；中途失败后改好原因直接重跑。
+- 公开仓库里没有服务器信息：IP 和域名从控制台仓库的 `deploy.local.env`（`ECS_PUBLIC_IP`、`CONSOLE_DOMAIN`，不进仓库）读，域名也可以 `--url` 给。第一次部署（没有台账）不走这条命令，按控制台仓库 `deploy/README.md` 手工做。
+- 部署钥匙仍按控制台的约定只临时加载（`ssh-add -t 3600`），命令本身不读私钥。
+
 **没做的**（后续变更）：控制台、入网、心跳上报、按心跳对比版本来发现冻结攻击（这一期只在 `ticket doctor` 里对超过 `TICKETD_UPDATE_STALE_DAYS` 天没换过的清单标黄）。
 
 ## 12. 控制台接入（2026-11-20，T0046）
