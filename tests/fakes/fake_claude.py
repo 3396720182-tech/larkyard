@@ -86,6 +86,16 @@ elif mode in ("orphan", "orphan_ready"):
         time.sleep(60)
     else:
         report("--status", "ready", "--summary", "留下了脱组进程")
+elif mode == "reassign_b":
+    # 用户说「归到 B」：按 worker 提示改归属、报 progress 结束本轮；下一轮拿到 B 的摘要后报 ready
+    if "改到项目「B」" in card:
+        v = re.search(r"^- 版本：(\d+)$", Path(os.environ["TICKETD_PROJECT_ARCHIVE"]).read_text(encoding="utf-8"), re.M)
+        Path("结果.md").write_text("## 本单决定\n- 无\n\n## 禁区\n- 无\n\n## 项目现状\n基于档案版本：%s\n按 B 做完\n"
+                                 % v.group(1), encoding="utf-8")
+        report("--status", "ready", "--summary", "按 B 的档案做完了")
+    else:
+        subprocess.run(["ticket", "project", "set", "B"], check=True)
+        report("--status", "progress", "--summary", "已申请改到 B")
 elif mode == "progress":
     report("--status", "progress", "--summary", "写核心代码")
     emit({"type": "assistant", "message": {"content": [

@@ -262,6 +262,7 @@ sudo loginctl enable-linger "$USER"
 |---|---|---|
 | `TICKETD_OWNER` | （必填） | 主用户 open_id；只为这个人发起的消息派单 |
 | `TICKETD_WORKROOT` | `~/larkyard-tickets` | 工单目录的根，每张单一个子目录 |
+| `TICKETD_PROJECTS` | `<TICKETD_WORKROOT>/项目` | 项目档案的根，每个项目一个子目录（里面是 `档案.md`） |
 | `TICKETD_MAX_WORKERS` | `3` | 同时运行的 worker 数 |
 | `TICKETD_TURN_TIMEOUT` | `7200` | 单轮超时（秒） |
 | `TICKETD_WORKER_PATH` | 空 | 追加到 worker 和沙箱外执行脚本 PATH 里的目录（冒号分隔）。服务的 PATH 比登录 shell 短，装在 `/opt/homebrew/bin`、Docker.app 里的工具要加在这里 |

@@ -53,6 +53,98 @@ class SchedulerTest(TicketdTestCase):
         self.assertIn("会话就绪", log)
         self.assertIsNone(self.con.execute("SELECT * FROM locks").fetchone())
 
+    def _events(self, tid):
+        return [r["kind"] for r in self.con.execute("SELECT kind FROM events WHERE ticket_id=?", (tid,))]
+
+    def test_ready_report_merges_into_archive(self):
+        from ticketd import projects
+        projects.create("控制台", ["控制台"], [])
+        tid = self.new_ticket(request="改控制台 [[fake:ready]]", project="控制台")
+        wd = self.core.get(self.con, tid)["workdir"]
+        os.makedirs(wd, exist_ok=True)
+        with open(os.path.join(wd, "结果.md"), "w", encoding="utf-8") as f:
+            f.write("## 本单决定\n- 用 SQLite —— 零依赖\n\n## 禁区\n- 无\n\n## 项目现状\n基于档案版本：1\n已完成第一版\n")
+        self.wait(lambda: self.state(tid) == "idle", self.sched)
+        a = projects.parse(projects.archive_path("控制台").read_text(encoding="utf-8"))
+        self.assertEqual(a["version"], 2)
+        self.assertIn("D1", [e["id"] for e in projects.entries(a, "D")])
+        self.assertTrue(any(l.startswith("- %s " % tid) for l in a["sections"]["相关工单"]))
+        self.assertIn("project_merge", self._events(tid))
+
+    def test_project_brief_wakes_only_mid_work_ticket(self):
+        from ticketd import db, projects
+        projects.create("A", ["甲甲"], [])
+        projects.create("B", ["乙乙"], [])
+        ok = "## 本单决定\n- 无\n\n## 禁区\n- 无\n\n## 项目现状\n基于档案版本：1\n- 无\n"
+
+        def result_md(t):
+            wd = self.core.get(self.con, t)["workdir"]
+            os.makedirs(wd, exist_ok=True)
+            with open(os.path.join(wd, "结果.md"), "w", encoding="utf-8") as f:
+                f.write(ok)
+        tid = self.new_ticket(project="A")
+        result_md(tid)
+        self.wait(lambda: self.state(tid) == "idle", self.sched)
+        self.assertEqual(self.core.last_report(self.con, tid)["status"], "ready")
+        projects.reassign(self.con, tid, "B")  # 已做完的单：摘要留给下一次追问，不为它单独起一轮
+        for _ in range(3):
+            self.sched.tick()
+        self.assertEqual(len(self.argv_log(tid)), 1)
+        # worker 读到新摘要后按 B 的当前版本重写「项目现状」（改归属合并不把本单记成 B 的「最近合并」，不能沿用旧版本号）
+        bv = projects.parse(projects.archive_path("B").read_text(encoding="utf-8"))["version"]
+        with open(os.path.join(self.core.get(self.con, tid)["workdir"], "结果.md"), "w", encoding="utf-8") as f:
+            f.write(ok.replace("基于档案版本：1", "基于档案版本：%d" % bv))
+        with db.tx(self.con):
+            self.core.add_input(self.con, tid, "followup", "再改改", "om_9")
+        self.wait(lambda: len(self.argv_log(tid)) == 2 and self.state(tid) == "idle", self.sched)
+        self.assertIn("## 项目档案：B", self.argv_log(tid)[1]["card"])
+        # worker 自己改归属后报 progress 结束本轮：不算「未交汇报」，摘要触发下一轮
+        tid2 = self.new_ticket(message="om_2", slug="s2", project="A", request="改 [[fake:reassign_b]]")
+        result_md(tid2)
+        log2 = os.path.join(self.core.get(self.con, tid2)["workdir"], ".fake_argv.jsonl")
+        self.wait(lambda: os.path.exists(log2) and len(self.argv_log(tid2)) == 2 and self.state(tid2) == "idle",
+                  self.sched)
+        self.assertIn("## 项目档案：B", self.argv_log(tid2)[1]["card"])
+        self.assertEqual([r["status"] for r in self.con.execute(
+            "SELECT status FROM reports WHERE ticket_id=? ORDER BY id", (tid2,))], ["progress", "ready"])
+        self.assertEqual(self.core.get(self.con, tid2)["project"], "B")
+
+    def test_ready_without_sections_records_missing(self):
+        from ticketd import projects
+        projects.create("控制台", ["控制台"], [])
+        tid = self.new_ticket(request="改控制台", project="控制台")
+        wd = self.core.get(self.con, tid)["workdir"]
+        os.makedirs(wd, exist_ok=True)
+        with open(os.path.join(wd, "结果.md"), "w", encoding="utf-8") as f:
+            f.write("## 本单决定\n- 无\n")
+        self.core.add_report(self.con, tid, "ready", "做完了")
+        self.assertIn("project_sections_missing", self._events(tid))
+        a = projects.parse(projects.archive_path("控制台").read_text(encoding="utf-8"))
+        self.assertTrue(any(l.startswith("- %s " % tid) for l in a["sections"]["相关工单"]))
+
+    def test_result_md_symlink_or_huge_is_safe(self):
+        from ticketd import projects
+        for kind in ("link", "huge"):
+            projects.create("控制台" + kind, ["控制台" + kind], [])
+            tid = self.new_ticket(request="x", message="om_" + kind, project="控制台" + kind)
+            wd = self.core.get(self.con, tid)["workdir"]
+            os.makedirs(wd, exist_ok=True)
+            p = os.path.join(wd, "结果.md")
+            if kind == "link":
+                outside = self.tmp / "outside.md"
+                outside.write_text("## 本单决定\n- 外部秘密 —— x\n\n## 禁区\n- 无\n\n## 项目现状\n基于档案版本：1\n外部\n",
+                                   encoding="utf-8")
+                os.symlink(str(outside), p)
+            else:
+                with open(p, "w", encoding="utf-8") as f:
+                    f.write("## 本单决定\n- 大文件决定 —— x\n" + "x" * (300 * 1024))
+            self.core.add_report(self.con, tid, "ready", "做完了")
+            text = projects.archive_path("控制台" + kind).read_text(encoding="utf-8")
+            self.assertNotIn("外部秘密", text)
+            self.assertNotIn("大文件决定", text)
+            self.assertTrue(set(self._events(tid)) & {"project_sections_missing", "project_merge_failed"})
+            self.assertIn("- %s " % tid, text)
+
     def test_followup_resumes_session(self):
         tid = self.new_ticket()
         self.wait(lambda: self.state(tid) == "idle", self.sched)

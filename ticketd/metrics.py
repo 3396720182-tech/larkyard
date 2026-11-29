@@ -26,7 +26,10 @@ EVENT_LABELS = {
     "outage_start": "进入故障等待", "api_error": "模型接口报错", "run_requested": "申请沙箱外执行",
     "run_approved": "批准沙箱外执行", "delivery_dead": "结果没送达", "media_stuck": "媒体任务卡住",
     "card_giveup": "状态卡放弃", "compact": "压缩会话", "compact_failed": "压缩会话失败",
+    "project_merge_failed": "档案合并失败", "project_set": "改工单归属", "project_set_failed": "改工单归属失败",
+    "project_status_skipped": "档案现状未替换", "project_brief_failed": "任务卡读不了档案",
 }
+PROJECT_LINE_KINDS = ("project_merge", "project_sections_missing")  # 已在「项目档案」一行里统计，事件行不再列
 
 # 只为细分统计记的事件（模型接口错误归类、飞书错误码、投递方式、媒体上传）：数量多，不进 ticket stats 的「事件」一行
 # update（自动更新的事件）也在这里：它有自己的 `ticket update status`，匿名统计不读它（统计字段不变）
@@ -290,6 +293,7 @@ def stats(con, days: float = 7, now: Optional[float] = None) -> str:
     if long_sessions:
         lines.append("会话已很长（每次追问都按整段上下文计费）：" + "，".join(
             "%s 累计 %s" % (x["id"], _usd(x["session_cost"])) for x in long_sessions) + "；可以换新会话或开新单")
+    lines.extend(_project_lines(con, since))
     blocked = q("SELECT COUNT(*) n FROM reports WHERE status IN ('blocked','waiting') AND created_at>=?", since)[0]["n"]
     runs = q("SELECT COUNT(*) n, SUM(status IN ('approved','running','done','interrupted')) a FROM runs"
              " WHERE created_at>=?", since)[0]
@@ -304,7 +308,7 @@ def stats(con, days: float = 7, now: Optional[float] = None) -> str:
         lines.append("失败 %d 次，最近：%s" % (len(fails), "；".join(
             "%s %s" % (f["ticket_id"], templates.short(f["summary"], 40)) for f in fails[:3])))
     ev = q("SELECT kind, COUNT(*) n FROM events WHERE created_at>=? GROUP BY kind ORDER BY n DESC", since)
-    ev = [e for e in ev if e["kind"] not in ("run_requested", "run_approved") + DETAIL_KINDS]
+    ev = [e for e in ev if e["kind"] not in ("run_requested", "run_approved") + DETAIL_KINDS + PROJECT_LINE_KINDS]
     if ev:
         lines.append("事件：" + "，".join("%s %d" % (EVENT_LABELS.get(e["kind"], e["kind"]), e["n"]) for e in ev))
     bridge = bridge_costs(since)
@@ -322,6 +326,34 @@ def stats(con, days: float = 7, now: Optional[float] = None) -> str:
     lines.append("投递：%s；本机告警 %d 条%s" % ("全部送达" if not dead else "%d 条没送达" % dead, alerts,
                                          "（详见 ~/.ticketd/logs/alerts.log）" if alerts else ""))
     return "\n".join(lines)
+
+
+def _project_lines(con, since: float) -> List[str]:
+    """「项目档案」「写代码单」两行：没有项目 / 窗口里没有写代码单时各自不显示。"""
+    from . import projects
+    out = []
+    projs = projects.all_projects()
+    if projs:
+        n = {k: v for k, v in con.execute("SELECT kind, COUNT(*) FROM events WHERE created_at>=? AND kind IN (?,?)"
+                                          " GROUP BY kind", (since,) + PROJECT_LINE_KINDS)}
+        tidy = []
+        for p in projs:
+            try:
+                text = Path(p["path"]).read_text(encoding="utf-8")
+                live = sum(1 for e in projects.entries(projects.parse(text), "D") if not e["retired"])
+                big = len(text.encode("utf-8")) > projects.TIDY_BYTES
+            except (OSError, UnicodeDecodeError, ValueError):
+                continue
+            if live > projects.TIDY_DECISIONS or big:
+                tidy.append("%s（有效决定 %d 条）" % (p["name"], live))
+        out.append("项目档案：%d 个项目；本期合并 %d 次，%d 次缺小节%s" % (
+            len(projs), n.get("project_merge", 0), n.get("project_sections_missing", 0),
+            "；档案该整理了：" + "、".join(tidy) if tidy else ""))
+    c = con.execute("SELECT COUNT(*) n, COALESCE(SUM(cost_usd),0) c FROM tickets WHERE cat='code' AND created_at>=?",
+                    (since,)).fetchone()
+    if c["n"]:
+        out.append("写代码单：%d 张，平均每张 %s" % (c["n"], _usd(c["c"] / c["n"])))
+    return out
 
 
 def _bridge_logs(since: float) -> List[Path]:
