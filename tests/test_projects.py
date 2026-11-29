@@ -293,6 +293,92 @@ class ProjectsTest(unittest.TestCase):
         self.assertEqual(list(a["sections"]), list(projects.SECTIONS))
         self.assertEqual(a["sections"]["现状"][1:], ["第一行", " ## 不是小节", " <!-- 来源 T0009 2026-01-01 -->"])
 
+RESULT_FULL = """# 结果
+
+## 本单决定
+- 用 SQLite —— 零依赖
+- 不加缓存
+- 推翻 D7：换方案了
+- 无
+
+## 禁区
+- 不要引入 ORM
+- 解除 X3：不再适用
+
+## 项目现状
+基于档案版本：3
+后端在 server/
+前端在 web/
+"""
+
+
+class ResultParseTest(unittest.TestCase):
+    def test_parse_result_all_forms(self):
+        r = projects.parse_result(RESULT_FULL)
+        self.assertEqual(r["decisions"], [("用 SQLite", "零依赖"), ("不加缓存", "")])
+        self.assertEqual(r["overturn"], [("D7", "换方案了")])
+        self.assertEqual(r["bans"], ["不要引入 ORM"])
+        self.assertEqual(r["lift"], [("X3", "不再适用")])
+        self.assertEqual(r["status"], "后端在 server/\n前端在 web/")
+        self.assertEqual(r["base_version"], 3)
+        self.assertEqual(r["missing"], [])
+        none = projects.parse_result("## 本单决定\n- 无\n\n## 禁区\n- 无\n\n## 项目现状\n基于档案版本：2\n")
+        self.assertEqual((none["decisions"], none["overturn"], none["bans"], none["lift"], none["status"]),
+                         ([], [], [], [], None))
+        self.assertEqual(none["base_version"], 2)
+        self.assertEqual(none["missing"], [])
+        empty = projects.parse_result("## 本单决定\n\n## 禁区\n## 项目现状\n")  # 有标题没有条目也算在场
+        self.assertEqual(empty["missing"], [])
+        self.assertIsNone(empty["base_version"])
+
+    def test_parse_result_missing_sections(self):
+        r = projects.parse_result("## 本单决定\n- 无\n")
+        self.assertEqual(r["missing"], ["禁区", "项目现状"])
+        self.assertIsNone(r["status"])
+
+    def test_check_result_messages(self):
+        import tempfile
+        from pathlib import Path
+        from ticketd import core
+        a = projects.merge(_new(), tid="T0001", title="t", outcome="ready", result_path=RESULT, today=DAY,
+                           sections=_sections(decisions=[("决定一", "")], bans=["禁一"]))
+        a = projects.merge(a, tid="T0002", title="t", outcome="ready", result_path=RESULT, today=DAY,
+                           sections=_sections(status="现状"))
+        a = projects.merge(a, tid="T0003", title="t", outcome="ready", result_path=RESULT, today=DAY,
+                           sections=_sections())
+        self.assertEqual(projects.parse(a)["version"], 4)
+        d = Path(tempfile.mkdtemp())
+        ar, rs = d / "控制台.md", d / "结果.md"
+        ar.write_text(a, encoding="utf-8")
+
+        def check(body):
+            rs.write_text(body, encoding="utf-8")
+            try:
+                projects.check_result(rs, ar)
+            except core.TicketError as e:
+                return str(e)
+            return None
+
+        def full(version="4", status="新现状", dec="- 无", ban="- 无"):
+            return "## 本单决定\n%s\n\n## 禁区\n%s\n\n## 项目现状\n基于档案版本：%s\n%s\n" % (dec, ban, version, status)
+
+        self.assertIsNone(check(full()))
+        self.assertIsNone(check(full(dec="- 推翻 D1：x", ban="- 解除 X1：y")))
+        msg = check("## 本单决定\n- 无\n\n## 项目现状\n基于档案版本：4\n x\n")
+        self.assertIn("缺：禁区", msg)
+        self.assertIn("属于项目「控制台」", msg)
+        self.assertIn("缺：本单决定、禁区、项目现状", check("随便写点"))
+        self.assertIn("已更新到版本 4（你基于版本 3）", check(full(version="3")))
+        self.assertIn(str(ar), check(full(version="3")))
+        self.assertIn("第一行要写「基于档案版本：<n>」", check("## 本单决定\n- 无\n## 禁区\n- 无\n## 项目现状\n没写版本\n"))
+        self.assertIn("超过 40 行", check(full(status="\n".join("行%d" % i for i in range(41)))))
+        self.assertIsNone(check(full(status="\n".join("行%d" % i for i in range(40)))))
+        self.assertIn("编号在档案里不存在：D9", check(full(dec="- 推翻 D9：x")))
+        self.assertIn("X9", check(full(ban="- 解除 X9：x")))
+        self.assertIn("不存在：X1", check(full(dec="- 推翻 X1：x")) or "")  # 种类不符：X1 不是决定
+        # 顺序：缺小节优先于版本
+        self.assertIn("缺：", check("## 本单决定\n- 推翻 D9：x\n"))
+
 
 if __name__ == "__main__":
     unittest.main()

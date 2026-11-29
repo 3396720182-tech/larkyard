@@ -7,7 +7,10 @@ from __future__ import annotations
 
 import re
 from collections import OrderedDict
+from pathlib import Path
 from typing import Dict, List, Optional, Tuple
+
+from .core import TicketError
 
 BRIEF_MAX = 2048          # 任务卡里档案摘要的上限（字节）
 STATUS_MAX_LINES = 40     # 「现状」最多几行
@@ -346,6 +349,93 @@ def revert(text: str, tid: str) -> str:
     secs["现状历史"] = _join_blocks(pre, [b for _, b in blocks])
     _set_ticket_line(a, tid, None)
     return render(a)
+
+
+# ---------- 结果.md 的三个小节和 ready 检查 ----------
+
+RESULT_SECTIONS = ("本单决定", "禁区", "项目现状")
+_VERSION_LINE_RE = re.compile(r"^基于档案版本\s*[：:]\s*(?P<n>\d+)\s*$")
+_ACT_RE = re.compile(r"^(?P<verb>推翻|解除)\s*(?P<id>[DXdx]\d+)\s*(?:[：:]\s*(?P<why>.*))?$")
+
+
+def _bullets(lines: List[str]) -> List[str]:
+    out = []
+    for l in lines:
+        l = l.strip()
+        if l.startswith("- ") and l[2:].strip() and l[2:].strip() != "无":
+            out.append(l[2:].strip())
+    return out
+
+
+def parse_result(text: str) -> dict:
+    """结果.md 里的「本单决定」「禁区」「项目现状」→ merge 要的 sections 字典，外加 base_version 和 missing。
+
+    「- 无」和只有标题没有条目都算在场且为空；只有找不到标题才算缺。
+    """
+    found: Dict[str, List[str]] = {}
+    cur: Optional[str] = None
+    for line in text.splitlines():
+        s = _SECTION_RE.match(line)
+        if s:
+            title = s.group("title").strip()
+            cur = title if title in RESULT_SECTIONS else None
+            if cur:
+                found.setdefault(cur, [])
+        elif cur:
+            found[cur].append(line)
+    r: dict = {"decisions": [], "overturn": [], "bans": [], "lift": [], "status": None,
+               "base_version": None, "missing": [n for n in RESULT_SECTIONS if n not in found]}
+    for b in _bullets(found.get("本单决定", [])):
+        m = _ACT_RE.match(b)
+        if m and m.group("verb") == "推翻":
+            r["overturn"].append((m.group("id").upper(), (m.group("why") or "").strip()))
+            continue
+        what, sep, why = b.partition(" —— ")
+        r["decisions"].append((what.strip(), why.strip() if sep else ""))
+    for b in _bullets(found.get("禁区", [])):
+        m = _ACT_RE.match(b)
+        if m and m.group("verb") == "解除":
+            r["lift"].append((m.group("id").upper(), (m.group("why") or "").strip()))
+        else:
+            r["bans"].append(b)
+    body: List[str] = []
+    for l in found.get("项目现状", []):
+        v = _VERSION_LINE_RE.match(l.strip())
+        if v and r["base_version"] is None:
+            r["base_version"] = int(v.group("n"))
+        else:
+            body.append(l)
+    body = _strip_blank(body)
+    r["_status_lines"] = len(body)
+    if body and [l.strip() for l in body] not in (["无"], ["- 无"]):
+        r["status"] = "\n".join(body)
+    return r
+
+
+def check_result(result_path: Path, archive_path: Path) -> None:
+    """worker 报 ready 前的检查：三个小节齐全、基于最新档案版本、现状不超长、推翻 / 解除的编号存在。"""
+    a = parse(Path(archive_path).read_text(encoding="utf-8"))
+    try:
+        text = Path(result_path).read_text(encoding="utf-8")
+    except FileNotFoundError:
+        text = ""
+    r = parse_result(text)
+    if r["missing"]:
+        raise TicketError("属于项目「%s」的工单报 ready 前，结果.md 要有「本单决定」「禁区」「项目现状」三个小节"
+                          "（没有内容就写「- 无」）。缺：%s。写法见 worker 提示里的「项目档案」。"
+                          % (a["name"], "、".join(r["missing"])))
+    n, m = a["version"], r["base_version"]
+    if m is None:
+        raise TicketError("「项目现状」第一行要写「基于档案版本：<n>」（当前档案版本 %d）。" % n)
+    if m != n:
+        raise TicketError("项目档案在你开工后已更新到版本 %d（你基于版本 %d）：重新读 %s，按新现状重写「项目现状」，"
+                          "第一行改成「基于档案版本：%d」，然后再报 ready。" % (n, m, archive_path, n))
+    if r["_status_lines"] > STATUS_MAX_LINES:
+        raise TicketError("「项目现状」超过 %d 行，精简后再报。" % STATUS_MAX_LINES)
+    have = {"D": {e["id"] for e in entries(a, "D")}, "X": {e["id"] for e in entries(a, "X")}}
+    bad = [i for i, _ in r["overturn"] if i not in have["D"]] + [i for i, _ in r["lift"] if i not in have["X"]]
+    if bad:
+        raise TicketError("「推翻 <id>」/「解除 <id>」的编号在档案里不存在：%s。" % "、".join(bad))
 
 
 # ---------- 任务卡摘要 ----------

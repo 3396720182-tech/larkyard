@@ -609,6 +609,17 @@ COMMANDS = {
 }
 
 
+def _check_project_result(workdir: str, archive: str) -> None:
+    """属于项目的工单报 ready 前检查结果.md；档案读不了时只提示、不拦。"""
+    from . import projects
+    try:
+        projects.parse(Path(archive).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        print("提示：读不了项目档案 %s，跳过检查" % archive, file=sys.stderr)
+        return
+    projects.check_result(Path(workdir) / "结果.md", Path(archive))
+
+
 def main(argv=None) -> int:
     args = build_parser().parse_args(argv)
     con = None
@@ -619,6 +630,9 @@ def main(argv=None) -> int:
             workdir = os.path.dirname(spool.rstrip("/"))
             if args.status != "progress":
                 core.check_media_artifacts(workdir, args.artifact)
+            archive = os.environ.get("TICKETD_PROJECT_ARCHIVE")
+            if args.status == "ready" and archive:
+                _check_project_result(workdir, archive)
             run = core.read_run_script(workdir, args.run) if args.run else None
             core.write_spool(spool, args.status, args.summary, args.artifact, args.ask, run)
             print("已记录汇报：%s" % args.status)

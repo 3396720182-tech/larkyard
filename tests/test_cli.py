@@ -224,6 +224,43 @@ class ReportMediaCheckTest(TicketdTestCase):
         self.assertEqual(p.returncode, 0, p.stderr)
 
 
+class ReportProjectCheckTest(TicketdTestCase):
+    def run_report(self, workdir, archive, *args):
+        env = dict(os.environ, TICKETD_SPOOL=os.path.join(workdir, ".reports"), TICKETD_TICKET="T0001",
+                   TICKETD_PROJECT_ARCHIVE=archive)
+        return subprocess.run([TICKET, "report"] + list(args),
+                              cwd=workdir, env=env, capture_output=True, text=True)
+
+    def test_worker_side_ready_rejected_without_sections(self):
+        from ticketd import projects
+        wd = self.tmp / "work" / "T0001-x"
+        wd.mkdir(parents=True)
+        archive = self.tmp / "控制台.md"
+        archive.write_text(projects.new_archive("控制台", ["控制台"], []), encoding="utf-8")
+        (wd / "结果.md").write_text("## 本单决定\n- 无\n", encoding="utf-8")
+        ready = ("--status", "ready", "--summary", "好了")
+        p = self.run_report(str(wd), str(archive), *ready)
+        self.assertEqual(p.returncode, 2)
+        self.assertIn("缺：禁区、项目现状", p.stderr)
+        self.assertFalse(list((wd / ".reports").glob("*.json")) if (wd / ".reports").exists() else [])
+        p = self.run_report(str(wd), str(archive), "--status", "blocked", "--summary", "卡住")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        (wd / "结果.md").write_text(
+            "## 本单决定\n- 无\n## 禁区\n- 无\n## 项目现状\n基于档案版本：1\n已完成\n", encoding="utf-8")
+        p = self.run_report(str(wd), str(archive), *ready)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        # 没有结果.md：同样按缺小节拦
+        (wd / "结果.md").unlink()
+        self.assertEqual(self.run_report(str(wd), str(archive), *ready).returncode, 2)
+        # 档案读不了：提示一行，照常写 spool
+        p = self.run_report(str(wd), str(self.tmp / "不存在.md"), *ready)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("读不了项目档案", p.stderr)
+        # 没设环境变量：不检查
+        p = self.run_report(str(wd), "", *ready)
+        self.assertEqual(p.returncode, 0, p.stderr)
+
+
 class StopSummaryTest(TicketdTestCase):
     def test_stop_running_ticket_says_where_it_stopped(self):  # issue #17
         from ticketd import cli, core
