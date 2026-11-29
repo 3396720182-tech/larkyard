@@ -4,6 +4,7 @@
 """
 from __future__ import annotations
 
+import re
 import unicodedata
 from pathlib import Path
 from typing import Dict, List, NamedTuple, Optional
@@ -79,23 +80,26 @@ _RULES = [
 ]
 
 
+def _has(text: str, kw: str) -> bool:
+    if kw.isascii():  # 短英文词只按单词边界匹配，免得 ui 命中 build、pr 命中 project
+        return re.search(r"(?<![a-z0-9])" + re.escape(kw) + r"(?![a-z0-9])", text) is not None
+    return kw in text
+
+
 def pick(cat: Optional[str], title: str, request: str) -> List[str]:
     if cat != "code":
         return []
     text = unicodedata.normalize("NFKC", "%s\n%s" % (title or "", request or "")).lower()
     names = list(_CODE_ALWAYS)
     for name, words in _RULES:
-        if any(w in text for w in words):
+        if any(_has(text, w) for w in words):
             names.append(name)
     return names
 
 
 def card_section(names: List[str]) -> str:
-    lines = []
-    for n in names:
-        path = path_of(n)
-        if path:
-            lines.append("- %s：%s" % (n, path))
+    paths = {p.name: p.path for p in load()}
+    lines = ["- %s：%s" % (n, paths[n]) for n in names if n in paths]
     if not lines:
         return ""
     return "\n".join([SECTION_TITLE] + lines)

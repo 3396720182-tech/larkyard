@@ -61,6 +61,15 @@ class ParadigmsTest(TicketdTestCase):
         self.assertIn("frontend-components", paradigms.pick("code", "x", "用 ＲＥＡＣＴ 写"))
         self.assertIn("privacy", paradigms.pick("code", "x", "推到 GitHub"))
 
+    def test_pick_ascii_keywords_need_word_boundaries(self):
+        got = paradigms.pick("code", "build the project", "improve the specific mapping, quick guide, apply it")
+        for n in ("privacy", "frontend-components", "fullstack-split", "spec-first"):
+            self.assertNotIn(n, got)
+        got = paradigms.pick("code", "fix the UI", "open a PR")
+        self.assertIn("frontend-components", got)
+        self.assertIn("privacy", got)
+        self.assertIn("fullstack-split", paradigms.pick("code", "x", "write an app, ok"))
+
     def test_card_section(self):
         self.assertEqual(paradigms.card_section([]), "")
         text = paradigms.card_section(["tdd"])
