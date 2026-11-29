@@ -92,6 +92,84 @@ class RunRequestTest(TicketdTestCase):
         self.assertIn("已批准 %s 的沙箱外执行（R1）" % tid, buf.getvalue())
 
 
+class RunPriorApprovalTest(TicketdTestCase):
+    """申请卡上提示「和之前批准过的脚本一致 / 同名但有改动」；只是提示，批准流程不变。"""
+
+    def setUp(self):
+        super().setUp()
+        from ticketd import core
+        self.core = core
+
+    def request(self, tid, path, script):
+        self.core.add_report(self.con, tid, "blocked", "要部署", run={"path": path, "script": script})
+        return self.con.execute("SELECT MAX(id) FROM runs").fetchone()[0]
+
+    def approve_latest(self, tid):
+        self.con.execute("UPDATE tickets SET state='idle' WHERE id=?", (tid,))
+        return self.core.approve(self.con, tid)
+
+    def last_outbox(self):
+        return self.con.execute("SELECT text, card_json FROM outbox ORDER BY rowid DESC LIMIT 1").fetchone()
+
+    def test_identical_script_from_other_ticket(self):
+        a = self.new_ticket(message="om_1")
+        b = self.new_ticket(message="om_2")
+        r1 = self.request(a, "deploy.sh", "echo deploy\n")
+        self.approve_latest(a)
+        when = time.strftime("%m-%d", time.localtime(
+            self.con.execute("SELECT approved_at FROM runs WHERE id=?", (r1,)).fetchone()[0]))
+        r2 = self.request(b, "push.sh", "echo deploy\n")  # 路径不同、内容相同
+        line = "脚本内容与 %s 的 R%d（%s 批准）完全一致；它调用的其他文件不在比对范围内" % (a, r1, when)
+        row = self.last_outbox()
+        self.assertIn(line, row["card_json"])
+        self.assertIn(line, row["text"])
+        run = self.core.pending_run(self.con, b)  # 仍待批准，没有自动批准
+        self.assertEqual((run["id"], run["status"], run["approved_at"]), (r2, "pending", None))
+
+    def test_most_recent_approved_match_wins(self):
+        a = self.new_ticket(message="om_1")
+        r1 = self.request(a, "d.sh", "echo x\n")
+        self.approve_latest(a)
+        r2 = self.request(a, "d.sh", "echo x\n")
+        self.approve_latest(a)
+        r3 = self.request(a, "d.sh", "echo x\n")
+        self.assertIn("R%d（" % r2, self.last_outbox()["text"])
+        self.assertNotIn("R%d（" % r1, self.last_outbox()["text"])
+        self.assertEqual(self.core.pending_run(self.con, a)["id"], r3)
+
+    def test_same_path_changed_script_same_ticket(self):
+        a = self.new_ticket(message="om_1")
+        r1 = self.request(a, "deploy.sh", "echo v1\n")
+        self.approve_latest(a)
+        self.request(a, "deploy.sh", "echo v2\n")
+        line = "与本单 R%d 同名但内容有改动，请看完再批" % r1
+        row = self.last_outbox()
+        self.assertIn(line, row["card_json"])
+        self.assertIn(line, row["text"])
+        self.assertNotIn("完全一致", row["text"])
+
+    def test_changed_script_other_ticket_gets_no_line(self):
+        a = self.new_ticket(message="om_1")
+        b = self.new_ticket(message="om_2")
+        self.request(a, "deploy.sh", "echo v1\n")
+        self.approve_latest(a)
+        self.request(b, "deploy.sh", "echo v2\n")
+        self.assertNotIn("同名但内容有改动", self.last_outbox()["text"])
+        self.assertNotIn("完全一致", self.last_outbox()["text"])
+
+    def test_never_approved_identical_script_gets_no_line(self):
+        a = self.new_ticket(message="om_1")
+        b = self.new_ticket(message="om_2")
+        self.request(a, "deploy.sh", "echo deploy\n")
+        self.request(a, "deploy.sh", "echo other\n")  # 前一份被取代，从未批准
+        self.request(b, "deploy.sh", "echo deploy\n")
+        row = self.last_outbox()
+        for s in (row["text"], row["card_json"]):
+            self.assertNotIn("完全一致", s)
+            self.assertNotIn("同名但内容有改动", s)
+        self.assertEqual(self.core.pending_run(self.con, b)["status"], "pending")
+
+
 class RunExecutionTest(TicketdTestCase):
     """执行（守护进程侧）。"""
 
