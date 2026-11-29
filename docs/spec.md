@@ -689,5 +689,6 @@ worker 判断靠环境变量，worker 去掉变量再用伪终端可以发起 `e
 
 - 事件：`project_merge`、`project_sections_missing`、`project_merge_failed`、`project_status_skipped`（ready 合并没替换现状）、`project_brief_failed`（任务卡读不了档案，不放摘要照常开工）、`project_set`、`project_set_failed`。
 - `ticket stats` 加两行（`metrics._project_lines`）：`项目档案：<N> 个项目；本期合并 <M> 次，<K> 次缺小节[；档案该整理了：<名>（有效决定 <n> 条）]`，没有项目时不显示；整理提示的条件是有效（未被推翻）决定超过 `TIDY_DECISIONS`=40 条，或档案超过 `TIDY_BYTES`=32KB；`写代码单：<n> 张，平均每张 $<x>`，取窗口内新建、`cat='code'` 的工单的 `cost_usd`，没有就不显示（范式分级的成本护栏）。事件行不再重复列 `project_merge` / `project_sections_missing`。v1 不做自动整理：真要整理时开一张整理单，由 worker 读全文、合并重复决定，用户确认后再 `import --replace`。
+- 匿名统计（调整 2026-11-29，终审 M2）：`project_*` 事件不在 `events` 的白名单里，加键要升 schema，这一版先不计入（不落进 `other`）。
 - 配置：`TICKETD_PROJECTS`（项目档案根目录）。
 - 主会话约定（`workspace/CLAUDE.md.tmpl`「长期项目」一段）：提议建项目、`--project`、转述「归入项目」行、「不是这个项目」改归属、建档；旧版模板摘要已追加进 `CLAUDE.md.history`，停在旧版的电脑启动时自动换新（§14）。

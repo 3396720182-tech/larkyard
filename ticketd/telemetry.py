@@ -378,7 +378,8 @@ def build(con, day: str, iid: str) -> dict:
                     _add(m.setdefault("seconds", {}), _bucket(max(0.0, e["seconds"]), *MEDIA_SECONDS))
                 if e["size"] is not None:
                     _add(m.setdefault("size_mb", {}), _bucket(max(0, e["size"]) / 1e6, *MEDIA_MB))
-        elif kind not in metrics.DETAIL_KINDS:
+        elif kind not in metrics.DETAIL_KINDS and not kind.startswith("project_"):
+            # 项目档案事件（project_*）不在 events 白名单里，加键要升 schema（docs/telemetry.md 的清单）：先不计入，不撑大 other
             _add(events, _enum(kind, _keys("events")))
     rep.update(events=events, model_errors=model, lark_errors=lark, delivery=delivery, media=media)
 

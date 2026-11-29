@@ -111,6 +111,17 @@ class BuildTest(TelemetryTestCase):
         self.assertTrue(rep["config"]["model_set"])
         self.assertTrue(rep["config"]["video_folder_set"])
 
+    def test_project_events_are_not_counted_as_other(self):
+        # 项目档案事件不在 events 白名单里（加键要改 schema）：不计入，免得把 other 撑大
+        self.seed()
+        for kind in ("project_merge", "project_sections_missing", "project_merge_failed", "project_status_skipped",
+                     "project_brief_failed", "project_set", "project_set_failed"):
+            self.con.execute("INSERT INTO events(ticket_id, kind, detail, created_at) VALUES(?,?,?,?)",
+                             ("T0001", kind, SECRETS[0], ts(DAY, 10)))
+        rep = self.tm.build(self.con, DAY, "3f1c9a52-6a0e-4c1e-9a1f-1d2b8f0c7e44")
+        self.tm.validate(rep)
+        self.assertEqual(rep["events"], {"stall_flag": 1, "api_error": 1, "other": 1})
+
     def test_other_days_are_not_counted(self):
         self.seed("2026-11-17")
         rep = self.tm.build(self.con, DAY, "3f1c9a52-6a0e-4c1e-9a1f-1d2b8f0c7e44")
