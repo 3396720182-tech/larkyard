@@ -1,0 +1,381 @@
+"""项目档案：每个长期项目一份 md，是唯一的数据源（设计 §5.2、§8.1）。
+
+按行解析、按小节就地改写：认识的行（条目、来源标记、相关工单行）按规则改，不认识的行原样留在所在小节，
+缺少的规范小节在渲染时补回。本模块这一层全是纯函数，不读写文件、不碰数据库。
+"""
+from __future__ import annotations
+
+import re
+from collections import OrderedDict
+from typing import Dict, List, Optional, Tuple
+
+BRIEF_MAX = 2048          # 任务卡里档案摘要的上限（字节）
+STATUS_MAX_LINES = 40     # 「现状」最多几行
+HISTORY_KEEP = 5          # 「现状历史」留几版
+TIDY_DECISIONS = 40       # 有效决定超过这么多条时提示整理
+TIDY_BYTES = 32 * 1024    # 档案超过这么大时提示整理
+
+MAGIC = "<!-- larkyard-project 1 -->"
+SECTIONS = ("现状", "禁区", "已定的决定", "待办", "相关工单", "现状历史")
+_KIND_SECTION = {"D": "已定的决定", "X": "禁区"}
+CUT = "…（全文见档案）"
+
+# 结果.md 里三个固定小节的写法：任务卡的档案摘要、worker 提示和 ready 检查共用这一份
+RESULT_FORMAT = """## 本单决定
+- <决定> —— <为什么>
+- 推翻 D7：<原因>
+- 无
+
+## 禁区
+- <新的禁区>
+- 解除 X3：<原因>
+- 无
+
+## 项目现状
+基于档案版本：<n>
+<不超过 40 行，整段替换档案里的现状>"""
+
+_TITLE_RE = re.compile(r"^# 项目档案：(?P<name>.+)$")
+_HEAD_RE = re.compile(r"^- (?P<key>关键词|目录|版本)：(?P<val>.*)$")
+_SECTION_RE = re.compile(r"^## (?P<title>.+)$")
+_ENTRY_RE = re.compile(r"^- (?P<id>[DX]\d+) (?P<body>.*)$")
+_SRC_RE = re.compile(r"（(?P<src>T\d{4,})\s(?P<date>\d{4}-\d{2}-\d{2})(?:；(?P<retired>.*))?）$")
+_RETIRED_RE = re.compile(r"^已被 (?P<by>T\d{4,}) (?:推翻|解除)(?:：|$)")
+_MARK_RE = re.compile(r"^<!-- 来源 (?P<src>\S+)(?: (?P<date>\d{4}-\d{2}-\d{2}))? -->$")
+_TICKET_RE = re.compile(r"^- (?P<tid>T\d{4,}) ")
+
+
+# ---------- 解析和渲染 ----------
+
+def _split_list(val: str) -> List[str]:
+    items = [x.strip() for x in re.split(r"[、,，]", val)]
+    items = [x for x in items if x]
+    return [] if items == ["无"] else items
+
+
+def _strip_blank(lines: List[str]) -> List[str]:
+    lo, hi = 0, len(lines)
+    while lo < hi and not lines[lo].strip():
+        lo += 1
+    while hi > lo and not lines[hi - 1].strip():
+        hi -= 1
+    return lines[lo:hi]
+
+
+def parse(text: str) -> dict:
+    """档案文本 → {name, keywords, dirs, version, sections, head_extra}。不是档案时抛 ValueError。"""
+    lines = text.splitlines()
+    first = next((i for i, l in enumerate(lines) if l.strip()), None)
+    m = _TITLE_RE.match(lines[first].strip()) if first is not None else None
+    if not m:
+        raise ValueError("不是项目档案：第一行应是「# 项目档案：<名>」")
+    a: dict = {"name": m.group("name").strip(), "keywords": [], "dirs": [], "version": None,
+               "sections": OrderedDict(), "head_extra": []}
+    i = first + 1
+    while i < len(lines) and not _SECTION_RE.match(lines[i]):
+        line = lines[i]
+        h = _HEAD_RE.match(line)
+        if h and h.group("key") == "版本":
+            try:
+                a["version"] = int(h.group("val").strip())
+            except ValueError:
+                raise ValueError("项目档案的版本号不是整数") from None
+        elif h:
+            a["keywords" if h.group("key") == "关键词" else "dirs"] = _split_list(h.group("val"))
+        elif line.strip() and line.strip() != MAGIC:
+            a["head_extra"].append(line)
+        i += 1
+    if a["version"] is None:
+        raise ValueError("项目档案缺少「- 版本：<n>」")
+    title: Optional[str] = None
+    body: List[str] = []
+    for line in lines[i:]:
+        s = _SECTION_RE.match(line)
+        if s and s.group("title").strip():
+            if title is not None:
+                a["sections"].setdefault(title, []).extend(_strip_blank(body))
+            title, body = s.group("title").strip(), []
+        else:
+            body.append(line)
+    if title is not None:
+        a["sections"].setdefault(title, []).extend(_strip_blank(body))
+    return a
+
+
+def _ordered_sections(sections: Dict[str, List[str]]) -> "OrderedDict[str, List[str]]":
+    """保留已有小节（含手写的）的顺序；缺少的规范小节插到下一个在场的规范小节前面，没有就放末尾。"""
+    out = OrderedDict((k, list(v)) for k, v in sections.items())
+    for idx, name in enumerate(SECTIONS):
+        if name in out:
+            continue
+        after = next((n for n in SECTIONS[idx + 1:] if n in out), None)
+        items = list(out.items())
+        pos = [k for k, _ in items].index(after) if after else len(items)
+        items.insert(pos, (name, []))
+        out = OrderedDict(items)
+    return out
+
+
+def render(a: dict) -> str:
+    head = ["# 项目档案：%s" % a["name"], MAGIC,
+            "- 关键词：%s" % ("、".join(a["keywords"]) or "无"),
+            "- 目录：%s" % ("、".join(a["dirs"]) or "无"),
+            "- 版本：%d" % a["version"]] + list(a.get("head_extra") or [])
+    blocks = ["\n".join(head)]
+    for title, lines in _ordered_sections(a["sections"]).items():
+        blocks.append("\n".join(["## " + title] + lines))
+    return "\n\n".join(blocks) + "\n"
+
+
+def new_archive(name: str, keywords: List[str], dirs: List[str]) -> str:
+    return render({"name": name, "keywords": list(keywords), "dirs": list(dirs), "version": 1,
+                   "sections": OrderedDict((s, []) for s in SECTIONS)})
+
+
+# ---------- 条目 ----------
+
+def _parse_entry(line: str) -> Optional[dict]:
+    m = _ENTRY_RE.match(line)
+    if not m:
+        return None
+    body = m.group("body")
+    src = date = retired = by = None
+    text = body
+    # 取最靠右、能匹配到行尾的「（Txxxx 日期…）」：正文和原因里都可能有括号
+    for pos in range(len(body) - 1, -1, -1):
+        if body[pos] != "（":
+            continue
+        s = _SRC_RE.fullmatch(body, pos)
+        if s:
+            src, date, retired = s.group("src"), s.group("date"), s.group("retired")
+            text = body[:pos]
+            break
+    text = text.strip()
+    if retired is not None:
+        r = _RETIRED_RE.match(retired)
+        by = r.group("by") if r else None
+        if len(text) >= 4 and text.startswith("~~") and text.endswith("~~"):
+            text = text[2:-2].strip()
+    return {"id": m.group("id"), "text": text, "src": src, "date": date,
+            "retired": retired, "retired_by": by}
+
+
+def _format_entry(e: dict) -> str:
+    text = "~~%s~~" % e["text"] if e["retired"] else e["text"]
+    tail = "；" + e["retired"] if e["retired"] else ""
+    return "- %s %s（%s %s%s）" % (e["id"], text, e["src"], e["date"], tail)
+
+
+def entries(a: dict, kind: str) -> List[dict]:
+    """「已定的决定」（kind="D"）或「禁区」（kind="X"）里的条目，按出现顺序。"""
+    out = []
+    for line in a["sections"].get(_KIND_SECTION[kind], []):
+        e = _parse_entry(line)
+        if e and e["id"][0] == kind:
+            out.append(e)
+    return out
+
+
+def _one_line(s: str) -> str:
+    return " ".join(str(s).split())
+
+
+def _append_entries(a: dict, kind: str, texts: List[str], tid: str, today: str) -> None:
+    lines = a["sections"].setdefault(_KIND_SECTION[kind], [])
+    have = entries(a, kind)
+    seen = {e["text"] for e in have if e["src"] == tid}
+    n = max([int(e["id"][1:]) for e in have] or [0])
+    for t in texts:
+        t = _one_line(t)
+        if not t or t in seen:
+            continue
+        n += 1
+        seen.add(t)
+        lines.append(_format_entry({"id": "%s%d" % (kind, n), "text": t, "src": tid,
+                                    "date": today, "retired": None}))
+
+
+def _retire(a: dict, kind: str, targets: List[Tuple[str, str]], tid: str, verb: str) -> None:
+    """给条目加删除线；编号不存在、已经失效、或者没有来源的条目跳过（编号是否存在由 ready 检查把关）。"""
+    lines = a["sections"].get(_KIND_SECTION[kind], [])
+    for ident, reason in targets:
+        ident = str(ident).strip().upper()
+        for i, line in enumerate(lines):
+            e = _parse_entry(line)
+            if not e or e["id"] != ident or e["retired"] or not e["src"]:
+                continue
+            reason = _one_line(reason)
+            e["retired"] = "已被 %s %s%s" % (tid, verb, "：" + reason if reason else "")
+            lines[i] = _format_entry(e)
+            break
+
+
+# ---------- 现状和历史 ----------
+
+def _blocks(lines: List[str]) -> Tuple[List[str], List[Tuple[Optional[str], List[str]]]]:
+    """按来源标记切块：返回（第一个标记之前的手写行，[(来源, 含标记的块)]）。"""
+    pre: List[str] = []
+    blocks: List[Tuple[Optional[str], List[str]]] = []
+    for line in lines:
+        m = _MARK_RE.match(line)
+        if m:
+            blocks.append((m.group("src"), [line]))
+        elif blocks:
+            blocks[-1][1].append(line)
+        else:
+            pre.append(line)
+    return pre, [(src, _strip_blank(b)) for src, b in blocks]
+
+
+def _join_blocks(pre: List[str], blocks: List[List[str]]) -> List[str]:
+    out = list(pre)
+    for b in blocks:
+        if out:
+            out.append("")
+        out.extend(b)
+    return out
+
+
+def _clean_status(status: Optional[str]) -> Optional[List[str]]:
+    if status is None:
+        return None
+    lines = _strip_blank(str(status).splitlines())
+    if not lines or [l.strip() for l in lines] in (["无"], ["- 无"]):
+        return None
+    # 现状正文里不能出现会被当成小节标题或来源标记的行
+    lines = [" " + l if _SECTION_RE.match(l) or _MARK_RE.match(l) else l for l in lines]
+    return lines[:STATUS_MAX_LINES]
+
+
+def _set_status(a: dict, tid: str, today: str, body: List[str]) -> None:
+    secs = a["sections"]
+    cur = _strip_blank(secs.get("现状", []))
+    new = ["<!-- 来源 %s %s -->" % (tid, today)] + body
+    m = _MARK_RE.match(cur[0]) if cur else None
+    if m and m.group("src") == tid:  # 同一张单再合并一次：就地替换，不进历史
+        secs["现状"] = new
+        return
+    pre, blocks = _blocks(secs.get("现状历史", []))
+    if cur:
+        if not m:  # 手写、没有来源标记的现状进历史时补一个标记，免得和前后的块粘在一起
+            cur = ["<!-- 来源 手写 -->"] + cur
+        blocks.insert(0, (None, cur))
+    secs["现状历史"] = _join_blocks(pre, [b for _, b in blocks[:HISTORY_KEEP]])
+    secs["现状"] = new
+
+
+# ---------- 合并和撤回 ----------
+
+def _set_ticket_line(a: dict, tid: str, line: Optional[str]) -> None:
+    lines = a["sections"].setdefault("相关工单", [])
+    out, done = [], False
+    for l in lines:
+        m = _TICKET_RE.match(l)
+        if m and m.group("tid") == tid:
+            if line is not None and not done:
+                out.append(line)
+                done = True
+            continue
+        out.append(l)
+    if line is not None and not done:
+        out.append(line)
+    a["sections"]["相关工单"] = out
+
+
+def merge(text: str, *, tid: str, title: str, outcome: str, result_path: str,
+          sections: dict, today: str) -> str:
+    """把一张单的结果并进档案。sections 的形状见 parse_result：decisions / overturn / bans / lift / status。"""
+    a = parse(text)
+    a["version"] += 1
+    _set_ticket_line(a, tid, "- %s %s：%s（%s）" % (tid, _one_line(title), outcome, _one_line(result_path)))
+    if outcome != "ready":
+        return render(a)
+    decisions = ["%s —— %s" % (_one_line(d), _one_line(w)) if _one_line(w) else _one_line(d)
+                 for d, w in sections.get("decisions") or []]
+    _append_entries(a, "D", decisions, tid, today)
+    _retire(a, "D", sections.get("overturn") or [], tid, "推翻")
+    _append_entries(a, "X", list(sections.get("bans") or []), tid, today)
+    _retire(a, "X", sections.get("lift") or [], tid, "解除")
+    body = _clean_status(sections.get("status"))
+    if body:
+        _set_status(a, tid, today, body)
+    return render(a)
+
+
+def revert(text: str, tid: str) -> str:
+    """撤掉一张单写进档案的一切：它的条目、它做的推翻 / 解除、它写的现状、它的相关工单行。"""
+    a = parse(text)
+    a["version"] += 1
+    secs = a["sections"]
+    for kind, name in _KIND_SECTION.items():
+        out = []
+        for line in secs.get(name, []):
+            e = _parse_entry(line)
+            if e and e["id"][0] == kind and e["src"] == tid:
+                continue
+            if e and e["id"][0] == kind and e["retired_by"] == tid:
+                e["retired"] = None
+                line = _format_entry(e)
+            out.append(line)
+        secs[name] = out
+    pre, blocks = _blocks(secs.get("现状历史", []))
+    blocks = [(src, b) for src, b in blocks if src != tid]
+    cur = _strip_blank(secs.get("现状", []))
+    m = _MARK_RE.match(cur[0]) if cur else None
+    if m and m.group("src") == tid:
+        secs["现状"] = blocks.pop(0)[1] if blocks else []
+    secs["现状历史"] = _join_blocks(pre, [b for _, b in blocks])
+    _set_ticket_line(a, tid, None)
+    return render(a)
+
+
+# ---------- 任务卡摘要 ----------
+
+def brief(text: str, archive_path: str) -> str:
+    """任务卡里的「项目档案」一节：有效禁区 > 现状 > 最近的有效决定，总长不超过 BRIEF_MAX 字节。"""
+    a = parse(text)
+    v = a["version"]
+    head = "## 项目档案：%s（背景，不是需求；和用户原话冲突时以原话为准）\n版本：%d\n" % (a["name"], v)
+    n_tickets = sum(1 for l in a["sections"].get("相关工单", []) if _TICKET_RE.match(l))
+    foot = ("\n档案全文：%s（相关工单 %d 张；细节自己读，档案由 ticketd 合并，不要直接改）\n"
+            "报 ready 前在结果.md 里写这三个小节：\n%s\n"
+            "「项目现状」第一行写「基于档案版本：%d」；开工后档案被别的工单改过时，报 ready 会要求你重读档案、重写这一节。"
+            % (archive_path, n_tickets, RESULT_FORMAT, v))
+
+    def short(e: dict) -> str:  # 摘要里只带出处工单号，日期留在全文里
+        return "- %s %s（%s）" % (e["id"], e["text"], e["src"]) if e["src"] else "- %s %s" % (e["id"], e["text"])
+
+    bans = [short(e) for e in entries(a, "X") if not e["retired"]]
+    cur = _strip_blank(a["sections"].get("现状", []))
+    m = _MARK_RE.match(cur[0]) if cur else None
+    status = cur[1:] if m else cur
+    status_title = "### 现状"
+    if m:
+        status_title += "（来源 %s）" % " ".join(x for x in (m.group("src"), m.group("date")) if x)
+    decs = [e for e in entries(a, "D") if not e["retired"]]
+    decs.sort(key=lambda e: int(e["id"][1:]), reverse=True)
+    groups = [("### 禁区（不要做）", bans),
+              (status_title, status),
+              ("### 最近的决定（新的在前）", [short(e) for e in decs])]
+
+    budget = BRIEF_MAX - len((head + foot).encode("utf-8"))
+    reserve = len(("\n" + CUT).encode("utf-8"))
+    body: List[str] = []
+    used = 0
+    cut = False
+    for title, lines in groups:
+        if not lines:
+            continue
+        for line in [title] + lines:
+            cost = len((line + "\n").encode("utf-8"))
+            if used + cost + reserve > budget:
+                cut = True
+                break
+            body.append(line)
+            used += cost
+        if cut:
+            if body and body[-1] == title:
+                body.pop()
+            body.append(CUT)
+            break
+    return head + "\n".join(body) + ("\n" if body else "") + foot
