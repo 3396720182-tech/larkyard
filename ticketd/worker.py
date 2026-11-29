@@ -18,7 +18,7 @@ ASSIGNMENT = """# 工单 {id}：{title}
 {request}
 
 ## 派单备注（只是背景，不是需求）
-{note}{paradigms}"""
+{note}{project}{paradigms}"""
 
 FOLLOWUP = """## 用户追问（消息 {mid}）
 {text}
@@ -29,7 +29,7 @@ FOLLOWUP = """## 用户追问（消息 {mid}）
 # 压缩会话时的保留要求（2026-11-09 实测：不带要求时「已经部署过、不能再部署」这类决定会被丢掉，带上之后保住了）
 COMPACT_PROMPT = ("/compact 压缩时必须逐条原样保留：用户明确做出的决定和限制（尤其是「不要做 / 不能再做」的）、授权和审批（可写目录、"
                   "沙箱外执行的申请和结果）、已经执行过的外部动作（部署、推送、发消息、花钱的生成）及其结果、未完成的事项和下一步、"
-                  "用户最初的目标和验收标准、关键文件路径和函数名、工单号和工单目录、结果.md 里记的进度。"
+                  "用户最初的目标和验收标准、关键文件路径和函数名、工单号和工单目录、所属项目和项目档案路径、结果.md 里已写下的本单决定 / 禁区 / 项目现状、结果.md 里记的进度。"
                   "可以丢掉：读过的文件全文、命令的原始输出、探索过程。")
 
 REMINDER = """---
@@ -120,7 +120,28 @@ def last_step(d: dict) -> Optional[str]:
     return step
 
 
-def compose_card(ticket, grant_paths: List[str], inputs, include_assignment: bool) -> str:
+def _ticket_project(ticket) -> Optional[str]:
+    try:
+        return ticket["project"] or None
+    except (KeyError, IndexError):
+        return None
+
+
+def _project_section(ticket, con) -> str:
+    """任务卡里的项目档案摘要（含前导空行）；没有项目或档案读不了时是空串（读不了记 project_merge_failed）。"""
+    name = _ticket_project(ticket)
+    if not name:
+        return ""
+    from . import metrics, projects
+    try:
+        path = projects.archive_path(name)
+        return "\n\n" + projects.brief(path.read_text(encoding="utf-8"), str(path))
+    except Exception as e:  # 档案不在 / 损坏 / 名字不合法：不放这一节，工单照常开工
+        metrics.record(con, ticket["id"], "project_merge_failed", "任务卡读不了项目档案「%s」：%s" % (name, e))
+        return ""
+
+
+def compose_card(ticket, grant_paths: List[str], inputs, include_assignment: bool, con=None) -> str:
     parts = []
     if include_assignment:
         cat = ticket["cat"] if "cat" in ticket.keys() else None
@@ -130,6 +151,7 @@ def compose_card(ticket, grant_paths: List[str], inputs, include_assignment: boo
             scope="、".join([ticket["workdir"]] + list(grant_paths)) if grant_paths
             else templates.scope_text([]) + "（%s）" % ticket["workdir"],
             request=ticket["request_text"], note=ticket["router_note"] or "无", sandbox=_sandbox_line(ticket),
+            project=_project_section(ticket, con),
             paradigms="\n\n" + section if section else ""))
     for i in inputs:
         if i["kind"] == "assignment":
@@ -216,6 +238,13 @@ def worker_env(ticket) -> dict:
     for name in (gateway.ENV_TOKEN, gateway.ENV_URL, gateway.ENV_STATE):
         env.pop(name, None)  # 只认这一轮签的，不继承守护进程环境里的
     env.update(gateway.worker_env(ticket["id"]))  # 生图网关的子令牌（spec §12），没入网 / 没领到时为空
+    name = _ticket_project(ticket)
+    if name:
+        from . import projects
+        try:
+            env["TICKETD_PROJECT_ARCHIVE"] = str(projects.archive_path(name))
+        except Exception:
+            pass
     if executor_of(ticket) == "codex" and config.codex_home():
         env["CODEX_HOME"] = config.codex_home()
     return env

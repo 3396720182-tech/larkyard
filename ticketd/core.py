@@ -340,6 +340,13 @@ def add_report(con: sqlite3.Connection, ticket_id: str, status: str, summary: st
     arts = list(artifacts)
     if run is not None and not ask:
         ask = RUN_DEFAULT_ASK
+    _add_report(con, ticket_id, status, summary, arts, ask, run)
+    if status in ("ready", "failed", "dropped"):
+        from . import projects  # 事务已结束；projects 在模块顶部导入 core，这里只能延迟导入
+        projects.on_final_report(con, ticket_id, status)
+
+
+def _add_report(con, ticket_id, status, summary, arts, ask, run) -> None:
     with db.tx(con):
         t = get(con, ticket_id)
         now = db.now()

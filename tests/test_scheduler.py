@@ -53,6 +53,60 @@ class SchedulerTest(TicketdTestCase):
         self.assertIn("会话就绪", log)
         self.assertIsNone(self.con.execute("SELECT * FROM locks").fetchone())
 
+    def _events(self, tid):
+        return [r["kind"] for r in self.con.execute("SELECT kind FROM events WHERE ticket_id=?", (tid,))]
+
+    def test_ready_report_merges_into_archive(self):
+        from ticketd import projects
+        projects.create("控制台", ["控制台"], [])
+        tid = self.new_ticket(request="改控制台 [[fake:ready]]", project="控制台")
+        wd = self.core.get(self.con, tid)["workdir"]
+        os.makedirs(wd, exist_ok=True)
+        with open(os.path.join(wd, "结果.md"), "w", encoding="utf-8") as f:
+            f.write("## 本单决定\n- 用 SQLite —— 零依赖\n\n## 禁区\n- 无\n\n## 项目现状\n基于档案版本：1\n已完成第一版\n")
+        self.wait(lambda: self.state(tid) == "idle", self.sched)
+        a = projects.parse(projects.archive_path("控制台").read_text(encoding="utf-8"))
+        self.assertEqual(a["version"], 2)
+        self.assertIn("D1", [e["id"] for e in projects.entries(a, "D")])
+        self.assertTrue(any(l.startswith("- %s " % tid) for l in a["sections"]["相关工单"]))
+        self.assertIn("project_merge", self._events(tid))
+
+    def test_ready_without_sections_records_missing(self):
+        from ticketd import projects
+        projects.create("控制台", ["控制台"], [])
+        tid = self.new_ticket(request="改控制台", project="控制台")
+        wd = self.core.get(self.con, tid)["workdir"]
+        os.makedirs(wd, exist_ok=True)
+        with open(os.path.join(wd, "结果.md"), "w", encoding="utf-8") as f:
+            f.write("## 本单决定\n- 无\n")
+        self.core.add_report(self.con, tid, "ready", "做完了")
+        self.assertIn("project_sections_missing", self._events(tid))
+        a = projects.parse(projects.archive_path("控制台").read_text(encoding="utf-8"))
+        self.assertTrue(any(l.startswith("- %s " % tid) for l in a["sections"]["相关工单"]))
+
+    def test_result_md_symlink_or_huge_is_safe(self):
+        from ticketd import projects
+        for kind in ("link", "huge"):
+            projects.create("控制台" + kind, ["控制台" + kind], [])
+            tid = self.new_ticket(request="x", message="om_" + kind, project="控制台" + kind)
+            wd = self.core.get(self.con, tid)["workdir"]
+            os.makedirs(wd, exist_ok=True)
+            p = os.path.join(wd, "结果.md")
+            if kind == "link":
+                outside = self.tmp / "outside.md"
+                outside.write_text("## 本单决定\n- 外部秘密 —— x\n\n## 禁区\n- 无\n\n## 项目现状\n基于档案版本：1\n外部\n",
+                                   encoding="utf-8")
+                os.symlink(str(outside), p)
+            else:
+                with open(p, "w", encoding="utf-8") as f:
+                    f.write("## 本单决定\n- 大文件决定 —— x\n" + "x" * (300 * 1024))
+            self.core.add_report(self.con, tid, "ready", "做完了")
+            text = projects.archive_path("控制台" + kind).read_text(encoding="utf-8")
+            self.assertNotIn("外部秘密", text)
+            self.assertNotIn("大文件决定", text)
+            self.assertTrue(set(self._events(tid)) & {"project_sections_missing", "project_merge_failed"})
+            self.assertIn("- %s " % tid, text)
+
     def test_followup_resumes_session(self):
         tid = self.new_ticket()
         self.wait(lambda: self.state(tid) == "idle", self.sched)

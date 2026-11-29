@@ -8,6 +8,7 @@ from __future__ import annotations
 import os
 import re
 import tempfile
+import time
 import unicodedata
 from collections import OrderedDict
 from pathlib import Path
@@ -671,3 +672,53 @@ def resolve(arg: Optional[str], title: str, request: str, note: Optional[str],
     top = max(s for s, _ in scores)
     best = sorted(n for s, n in scores if s == top)
     return (best[0], []) if len(best) == 1 else (None, best)
+
+
+# ---------- 收尾时自动合并 ----------
+
+RESULT_READ_MAX = 256 * 1024
+
+
+def _read_result(workdir: str) -> Optional[str]:
+    """读工单目录下的结果.md：不跟随链接、最多 256KB；不存在返回 None，超大或读不了抛异常。"""
+    from . import safefs
+    fd = safefs.open_read_under(workdir, "结果.md")
+    if fd is None:
+        return None
+    try:
+        data = safefs.read_at(fd, 0, RESULT_READ_MAX + 1)
+    finally:
+        os.close(fd)
+    if len(data) > RESULT_READ_MAX:
+        raise ValueError("结果.md 超过 %dKB" % (RESULT_READ_MAX // 1024))
+    return data.decode("utf-8")
+
+
+def on_final_report(con, ticket_id: str, status: str) -> None:
+    """终态汇报之后（事务外）把结果.md 并进所属项目的档案。不抛异常：失败只记 project_merge_failed 事件。"""
+    from . import core, metrics
+    try:
+        if status not in ("ready", "failed", "dropped"):
+            return
+        t = core.get(con, ticket_id)
+        name = t["project"] if "project" in t.keys() else None
+        if not name:
+            return
+        parsed: dict = {}
+        try:
+            text = _read_result(t["workdir"])
+            if text is not None:
+                parsed = parse_result(text)
+        except Exception as e:  # 链接、超大、读不了：照空小节合并，至少更新相关工单行
+            metrics.record(con, ticket_id, "project_merge_failed", "读不了结果.md：%s" % e)
+        if status == "ready" and (not parsed or parsed.get("missing")):
+            metrics.record(con, ticket_id, "project_sections_missing",
+                           "、".join(parsed.get("missing") or list(RESULT_SECTIONS)))
+        sections = {k: parsed.get(k) for k in ("decisions", "overturn", "bans", "lift", "status")}
+        result_path = str(Path(t["workdir"]) / "结果.md")
+        today = time.strftime("%Y-%m-%d")
+        write_archive(con, name, lambda text: merge(text, tid=ticket_id, title=t["title"], outcome=status,
+                                                    result_path=result_path, sections=sections, today=today))
+        metrics.record(con, ticket_id, "project_merge", "%s %s" % (name, status))
+    except Exception as e:
+        metrics.record(con, ticket_id, "project_merge_failed", str(e))

@@ -391,7 +391,7 @@ class Scheduler:
         try:
             # 工单目录对 worker 可写而守护进程不在沙箱里：这里的文件一律经 safefs 打开（不跟随链接、不阻塞）
             workdir.mkdir(parents=True, exist_ok=True)
-            card = worker.compose_card(t, gp, inputs, include_assignment=not t["session_started"])
+            card = worker.compose_card(t, gp, inputs, include_assignment=not t["session_started"], con=self.con)
             n = len(list(workdir.glob(".input-*.md"))) + 1
             card_path = workdir / (".input-%03d-%d.md" % (n, time.time_ns()))
             safefs.create_excl(card_path, card.encode("utf-8"))
