@@ -640,7 +640,7 @@ worker 判断靠环境变量，worker 去掉变量再用伪终端可以发起 `e
 ### 15.1 工作范式（全局层）
 
 - `prompts/paradigms/*.md`，一份一个范式，文件头写名字和「什么时候读」；首批十份：`change-grading`（改动分级 S/M/L）、`tdd`、`review`、`spec-first`、`privacy`（去敏）、`handoff`（上下文快满时写进度）、`honest-delivery`（已生成不等于线上生效）、`root-cause`、`fullstack-split`、`frontend-components`。
-- worker 系统提示里只放索引（`paradigms.index_text()`，每条一行），正文由 worker 自己 Read。
+- worker 系统提示里只放索引（`paradigms.index_text()`，每条一行），正文由 worker 自己 Read。调整（2026-11-29）：随仓库发的范式只在索引开头写一次目录（「正文在 <目录>/<名字>.md」），条目只写名字和什么时候读，本机追加的照写完整路径——原来每条都写完整路径，安装路径长时（如 worktree、受管安装的版本目录）索引会超过 1500 字节，现在约 700 字节、和安装路径无关。
 - 任务卡的「本单建议先读的工作范式」由 `paradigms.pick(cat, 标题, 原话)` 点名，只对 `cat=code` 的单：固定点名 `change-grading`、`tdd`、`review`、`honest-delivery`；再按标题和原话里的关键词加点名（`paradigms._RULES` 一张表：修 bug 点 `root-cause`，前端 / 页面 / 组件点 `frontend-components`，小软件 / 网站 / 应用点 `fullstack-split`，推送 / 开源点 `privacy`，设计文档 / 改行为点 `spec-first`），加规则只改这张表。
 - 前后端分离指代码结构上分开（前端可直接打开或静态部署，后端是独立的接口 / 数据层，各有目录和测试），不要求交付常驻后端服务；用户明确拒绝时例外，并把「用户要求不分离」记成项目决定。
 - 范式按改动大小分级：小改只过自查清单，中等以上才先写测试并起独立审查，防止写代码单的成本悄悄上涨（见 §15.6 的统计行）。

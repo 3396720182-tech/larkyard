@@ -55,8 +55,13 @@ def load() -> List[Paradigm]:
 
 
 def index_text() -> str:
-    lines = [INDEX_HEADER]
-    lines += ["- %s：%s（%s）" % (p.name, p.when, p.path) for p in load()]
+    """系统提示里的索引。随仓库发的范式只写一次目录、条目只写名字（正文是 <目录>/<名字>.md），
+    索引大小不随安装路径变长；本机追加的（少见）照写完整路径。"""
+    shipped = config.REPO / "prompts" / "paradigms"
+    lines = [INDEX_HEADER, "正文在 %s/<名字>.md" % shipped]
+    for p in load():
+        where = "" if p.path.parent == shipped else "（%s）" % p.path
+        lines.append("- %s：%s%s" % (p.name, p.when, where))
     return "\n".join(lines)
 
 

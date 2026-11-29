@@ -24,9 +24,20 @@ class ParadigmsTest(TicketdTestCase):
         text = paradigms.index_text()
         self.assertLessEqual(len(text.encode("utf-8")), 1500)
         self.assertTrue(text.startswith("## 工作范式（索引；需要时用 Read 读正文，任务卡点名的先读）"))
+        shipped = str(config.REPO / "prompts" / "paradigms")
+        self.assertEqual(text.count(shipped), 1)  # 目录只写一次，条目只写名字：大小不随安装路径变长
         for p in paradigms.load():
-            self.assertIn(p.name, text)
-            self.assertIn(str(p.path), text)
+            self.assertIn("- %s：%s" % (p.name, p.when), text)
+
+    def test_index_size_does_not_grow_with_install_path(self):
+        import shutil
+        from unittest import mock
+        deep = self.tmp / ("很长的安装目录" * 12) / "app" / "versions" / "9.9.9"
+        shutil.copytree(config.REPO / "prompts" / "paradigms", deep / "prompts" / "paradigms")
+        with mock.patch.object(config, "REPO", deep):
+            text = paradigms.index_text()
+            self.assertEqual(len(paradigms.load()), 10)
+        self.assertLessEqual(len(text.encode("utf-8")), 1500)
 
     def test_local_override_wins(self):
         self._local("tdd", "---\nname: tdd\nwhen: 本机\n---\n正文\n")
