@@ -319,8 +319,9 @@ def _has_ticket_line(a: dict, tid: str) -> bool:
 
 
 def merge(text: str, *, tid: str, title: str, outcome: str, result_path: str,
-          sections: dict, today: str) -> str:
-    """把一张单的结果并进档案。sections 的形状见 parse_result：decisions / overturn / bans / lift / status。"""
+          sections: dict, today: str, mark_last: bool = True) -> str:
+    """把一张单的结果并进档案。sections 的形状见 parse_result：decisions / overturn / bans / lift / status。
+    mark_last=False：不把这张单记成「最近合并」（改归属时并入的结果.md 是对着原项目写的，不能借此跳过版本检查）。"""
     a = parse(text)
     line = "- %s %s：%s（%s）" % (tid, _one_line(title), outcome, _one_line(result_path))
     if outcome != "ready":
@@ -330,7 +331,8 @@ def merge(text: str, *, tid: str, title: str, outcome: str, result_path: str,
         return render(a)
     _set_ticket_line(a, tid, line)
     a["version"] += 1
-    a["last_merge"] = tid
+    if mark_last:
+        a["last_merge"] = tid
     decisions = ["%s —— %s" % (_one_line(d), _one_line(w)) if _one_line(w) else _one_line(d)
                  for d, w in sections.get("decisions") or []]
     _append_entries(a, "D", decisions, tid, today)
@@ -811,7 +813,8 @@ def _merge_ready(con, t, name: str) -> None:
     today = time.strftime("%Y-%m-%d")
     write_archive(con, name, lambda text: merge(text, tid=t["id"], title=t["title"], outcome="ready",
                                                 result_path=str(Path(t["workdir"]) / "结果.md"),
-                                                sections=dict(sections, status=None), today=today))
+                                                sections=dict(sections, status=None), today=today,
+                                                mark_last=False))
     if _clean_status(parsed.get("status")):
         metrics.record(con, t["id"], "project_status_skipped", "改归属合并不写现状：结果.md 是对着原来的项目写的")
 

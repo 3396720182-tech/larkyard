@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+from pathlib import Path
 import unittest
 
 import helpers  # noqa: F401  （把仓库根目录放进 sys.path）
@@ -775,6 +776,18 @@ class ReassignFlowTest(TicketdTestCase):
         self.assertIn("用蓝色", self.text("B"))
         self.assertTrue(any(l.startswith("- %s " % tid) for l in projects.parse(self.text("B"))["sections"]["相关工单"]))
         self.assertEqual(len(self.events(tid, "project_status_skipped")), 1)
+
+    def test_reassign_merge_does_not_make_ticket_last_merger(self):
+        # 改归属合并的结果.md 是对着 A 写的：不能让它成为 B 的「最近合并」，否则之后不改结果.md 再报 ready 会绕过版本检查
+        tid, wd = self.ticket(result=_result(1, dec="- 用蓝色 —— 好看", status="蓝色版完成"))
+        core.add_report(self.con, tid, "ready", "做完了")
+        projects.reassign(self.con, tid, "B")
+        self.assertEqual(projects.parse(self.text("B"))["last_merge"], "T0099")
+        self.con.execute("UPDATE inputs SET status='delivered' WHERE ticket_id=?", (tid,))  # 新摘要已送达
+        with self.assertRaises(core.TicketError):
+            projects.check_result(Path(wd) / "结果.md", projects.archive_path("B"), tid)
+        core.add_report(self.con, tid, "ready", "又做完了")  # 绕过 worker 侧检查直接报
+        self.assertEqual(self.status("B"), ["乙的现状"])
 
     def test_same_round_reassign_then_ready_keeps_new_status(self):
         # 结果.md 是对着 A 写的；版本号碰巧和 B 当前版本相同（2），也不能覆盖 B 的现状

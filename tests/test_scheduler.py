@@ -90,6 +90,10 @@ class SchedulerTest(TicketdTestCase):
         for _ in range(3):
             self.sched.tick()
         self.assertEqual(len(self.argv_log(tid)), 1)
+        # worker 读到新摘要后按 B 的当前版本重写「项目现状」（改归属合并不把本单记成 B 的「最近合并」，不能沿用旧版本号）
+        bv = projects.parse(projects.archive_path("B").read_text(encoding="utf-8"))["version"]
+        with open(os.path.join(self.core.get(self.con, tid)["workdir"], "结果.md"), "w", encoding="utf-8") as f:
+            f.write(ok.replace("基于档案版本：1", "基于档案版本：%d" % bv))
         with db.tx(self.con):
             self.core.add_input(self.con, tid, "followup", "再改改", "om_9")
         self.wait(lambda: len(self.argv_log(tid)) == 2 and self.state(tid) == "idle", self.sched)
