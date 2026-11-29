@@ -506,5 +506,77 @@ class RegistryTest(TicketdTestCase):
         self.assertEqual(projects.resolve(None, "独特词", "", None, []), (None, []))
 
 
+class ReassignTest(TicketdTestCase):
+    RESULT_MD = "## 本单决定\n- 用蓝色 —— 好看\n\n## 禁区\n- 无\n\n## 项目现状\n蓝色版完成\n"
+
+    def setUp(self):
+        super().setUp()
+        projects.create("A", ["甲甲"], [])
+        projects.create("B", ["乙乙"], [])
+        self.tid = self.new_ticket(project="A")
+        wd = self.con.execute("SELECT workdir FROM tickets WHERE id=?", (self.tid,)).fetchone()[0]
+        os.makedirs(wd, exist_ok=True)
+        with open(os.path.join(wd, "结果.md"), "w", encoding="utf-8") as f:
+            f.write(self.RESULT_MD)
+        core.add_report(self.con, self.tid, "ready", "做完了")
+
+    def text(self, name):
+        return projects.archive_path(name).read_text(encoding="utf-8")
+
+    def proj(self):
+        return self.con.execute("SELECT project FROM tickets WHERE id=?", (self.tid,)).fetchone()[0]
+
+    def test_reassign_reverts_old_and_merges_new(self):
+        self.assertIn("用蓝色", self.text("A"))
+        self.assertIn(self.tid, self.text("A"))
+        msg = projects.reassign(self.con, self.tid, "B")
+        self.assertEqual(msg, "已把 %s 从「A」改到「B」" % self.tid)
+        self.assertNotIn("用蓝色", self.text("A"))
+        self.assertNotIn(self.tid, self.text("A"))
+        self.assertIn("用蓝色", self.text("B"))
+        self.assertIn(self.tid, self.text("B"))
+        self.assertEqual(self.proj(), "B")
+        ev = self.con.execute("SELECT detail FROM events WHERE kind='project_set'").fetchone()[0]
+        self.assertEqual(ev, "A → B")
+
+    def test_reassign_to_none(self):
+        msg = projects.reassign(self.con, self.tid, None)
+        self.assertEqual(msg, "已把 %s 移出项目「A」" % self.tid)
+        self.assertIsNone(self.proj())
+        self.assertNotIn(self.tid, self.text("A"))
+        self.assertNotIn("用蓝色", self.text("A"))
+
+    def test_reassign_same_project_changes_nothing(self):
+        before = self.text("A")
+        msg = projects.reassign(self.con, self.tid, "A")
+        self.assertEqual(msg, "%s 已经在项目「A」里" % self.tid)
+        self.assertEqual(self.text("A"), before)
+
+    def test_reassign_unknown_project_raises_and_keeps_old(self):
+        with self.assertRaises(core.TicketError):
+            projects.reassign(self.con, self.tid, "没有的")
+        self.assertEqual(self.proj(), "A")
+        self.assertIn(self.tid, self.text("A"))
+
+    def test_reassign_not_ready_ticket_does_not_merge(self):
+        t2 = self.new_ticket(message="om_2", slug="s2", project="A")
+        projects.reassign(self.con, t2, "B")
+        self.assertNotIn(t2, self.text("B"))
+        self.assertEqual(self.con.execute("SELECT project FROM tickets WHERE id=?", (t2,)).fetchone()[0], "B")
+
+    def test_reassign_old_archive_gone_still_moves(self):
+        projects.archive_path("A").unlink()
+        projects.reassign(self.con, self.tid, "B")
+        self.assertEqual(self.proj(), "B")
+        self.assertIn(self.tid, self.text("B"))
+
+    def test_reassign_from_none_merges_ready_ticket(self):
+        t2 = self.new_ticket(message="om_2", slug="s2")
+        core.add_report(self.con, t2, "ready", "好了")
+        msg = projects.reassign(self.con, t2, "B")
+        self.assertEqual(msg, "已把 %s 从「无」改到「B」" % t2)
+        self.assertIn(t2, self.text("B"))
+
+
 if __name__ == "__main__":
     unittest.main()

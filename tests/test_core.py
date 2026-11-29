@@ -272,6 +272,49 @@ class SpoolTest(TicketdTestCase):
 GOOD = '{"status": "ready", "summary": "ok"}'
 
 
+class SpoolProjectSetTest(TicketdTestCase):
+    def setUp(self):
+        super().setUp()
+        from ticketd import projects
+        projects.create("A", ["甲甲"], [])
+        projects.create("B", ["乙乙"], [])
+        self.tid = self.new_ticket(project="A")
+        self.spool = self.tmp / "spool"
+
+    def proj(self):
+        return self.con.execute("SELECT project FROM tickets WHERE id=?", (self.tid,)).fetchone()[0]
+
+    def test_worker_spool_project_set(self):
+        from ticketd import core
+        core.write_spool_project(str(self.spool), "B")
+        self.assertEqual(core.ingest_spool(self.con, self.tid, str(self.spool)), 1)
+        self.assertEqual(self.proj(), "B")
+        self.assertEqual(list(self.spool.iterdir()), [])
+        core.write_spool_project(str(self.spool), "none")
+        core.ingest_spool(self.con, self.tid, str(self.spool))
+        self.assertIsNone(self.proj())
+
+    def test_bad_project_names_become_bad(self):
+        import json
+        from ticketd import core
+        self.spool.mkdir()
+        for i, v in enumerate(["../x", "x" * 41, 5, ""]):
+            (self.spool / ("0000000000000000000%d-1.json" % i)).write_text(
+                json.dumps({"kind": "project_set", "project": v}), encoding="utf-8")
+        self.assertEqual(core.ingest_spool(self.con, self.tid, str(self.spool)), 0)
+        self.assertEqual(len(list(self.spool.glob("*.json.bad"))), 4)
+        self.assertEqual(self.proj(), "A")
+
+    def test_missing_project_marks_bad_and_records_event(self):
+        from ticketd import core
+        core.write_spool_project(str(self.spool), "不存在")
+        self.assertEqual(core.ingest_spool(self.con, self.tid, str(self.spool)), 0)
+        self.assertEqual(len(list(self.spool.glob("*.json.bad"))), 1)
+        self.assertEqual(self.proj(), "A")
+        n = self.con.execute("SELECT COUNT(*) FROM events WHERE kind='project_set_failed'").fetchone()[0]
+        self.assertEqual(n, 1)
+
+
 class SpoolHardenTest(TicketdTestCase):
     def setUp(self):
         super().setUp()

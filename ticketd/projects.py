@@ -730,3 +730,44 @@ def on_final_report(con, ticket_id: str, status: str) -> None:
         metrics.record(con, ticket_id, "project_merge", "%s %s" % (name, status))
     except Exception as e:
         metrics.record(con, ticket_id, "project_merge_failed", str(e))
+
+
+# ---------- 改归属 ----------
+
+def reassign(con, ticket_id: str, name: Optional[str]) -> str:
+    """把一张单改到别的项目（name 为 None = 移出项目）：先从旧档案撤回，再改 tickets.project，已报过 ready 的再并进新档案。
+    三步各自一个事务（write_archive 自带 db.tx，不能嵌套）；中途失败的残留可以再执行一次修好。"""
+    from . import core, db, metrics
+    t = core.get(con, ticket_id)
+    old = t["project"] if "project" in t.keys() else None
+    if name is not None:
+        _check_name(name)
+        if not archive_path(name).is_file():
+            raise TicketError("没有项目「%s」：先 ticket project new %s --keyword …" % (name, name))
+    if (old or None) == name:
+        return "%s 已经在项目「%s」里" % (ticket_id, name) if name else "%s 本来就不属于任何项目" % ticket_id
+    if old:
+        try:
+            write_archive(con, old, lambda text: revert(text, ticket_id))
+        except TicketError:
+            pass  # 旧档案已经没了：没有可撤的东西
+    with db.tx(con):
+        con.execute("UPDATE tickets SET project=? WHERE id=?", (name, ticket_id))
+    if name and con.execute("SELECT 1 FROM reports WHERE ticket_id=? AND status='ready' LIMIT 1",
+                            (ticket_id,)).fetchone():
+        parsed: dict = {}
+        try:
+            text = _read_result(t["workdir"])
+            if text is not None:
+                parsed = parse_result(text)
+        except Exception as e:
+            metrics.record(con, ticket_id, "project_merge_failed", "读不了结果.md：%s" % e)
+        sections = {k: parsed.get(k) for k in ("decisions", "overturn", "bans", "lift", "status")}
+        today = time.strftime("%Y-%m-%d")
+        write_archive(con, name, lambda text: merge(text, tid=ticket_id, title=t["title"], outcome="ready",
+                                                    result_path=str(Path(t["workdir"]) / "结果.md"),
+                                                    sections=sections, today=today))
+    metrics.record(con, ticket_id, "project_set", "%s → %s" % (old or "无", name or "无"))
+    if name:
+        return "已把 %s 从「%s」改到「%s」" % (ticket_id, old or "无", name)
+    return "已把 %s 移出项目「%s」" % (ticket_id, old)

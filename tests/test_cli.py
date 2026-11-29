@@ -184,6 +184,22 @@ class CliSpoolTest(TicketdTestCase):
         self.assertEqual(p.returncode, 2)
         self.assertIn("错误", p.stderr)
 
+    def test_cli_project_set_in_sandbox_writes_spool(self):
+        import json
+        spool, env = self.spool_env()
+        p = self.run_cli("project", "set", "B", env=env)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("已登记改归属，ticketd 收件后生效", p.stdout)
+        files = list(spool.glob("*.json"))
+        self.assertEqual(len(files), 1)
+        self.assertEqual(json.loads(files[0].read_text(encoding="utf-8")), {"kind": "project_set", "project": "B"})
+
+    def test_cli_project_set_in_sandbox_bad_name_exits_2(self):
+        spool, env = self.spool_env()
+        p = self.run_cli("project", "set", "../x", env=env)
+        self.assertEqual(p.returncode, 2)
+        self.assertEqual(list(spool.glob("*.json")), [])
+
     def test_bin_honors_ticketd_python(self):
         import sys
         marker = self.tmp / "py-used"
@@ -382,6 +398,21 @@ class CliProjectTest(TicketdTestCase):
         p = self.new("om_1", "共同词的事")
         self.assertIn("可能属于项目 A / B，没有归入（要归入就说「归到 <名>」）", p.stdout)
         self.assertIsNone(self.con.execute("SELECT project FROM tickets").fetchone()[0])
+
+    def test_project_set_outside_sandbox(self):
+        self.run_cli("project", "new", "A", "--keyword", "甲甲")
+        self.run_cli("project", "new", "B", "--keyword", "乙乙")
+        self.new("om_1", "x", "--project", "A")
+        p = self.run_cli("project", "set", "B")
+        self.assertEqual(p.returncode, 2)
+        self.assertIn("缺少 --ticket", p.stderr)
+        p = self.run_cli("project", "set", "B", "--ticket", "T0001")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("已把 T0001 从「A」改到「B」", p.stdout)
+        self.assertEqual(self.con.execute("SELECT project FROM tickets WHERE id='T0001'").fetchone()[0], "B")
+        p = self.run_cli("project", "set", "none", "--ticket", "T0001")
+        self.assertIn("已把 T0001 移出项目「B」", p.stdout)
+        self.assertIsNone(self.con.execute("SELECT project FROM tickets WHERE id='T0001'").fetchone()[0])
 
     def test_project_show_and_import_errors(self):
         p = self.run_cli("project", "show", "../x")

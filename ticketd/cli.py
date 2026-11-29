@@ -75,7 +75,7 @@ def build_parser() -> argparse.ArgumentParser:
     g.add_argument("--local-net", action="store_true", help="放开本机网络：连本机端口、在本机监听（只对 Claude 单生效）")
     g.add_argument("--socket", help="放开一个 unix socket 路径（如 /var/run/docker.sock；只对 Claude 单生效）")
     sub.add_parser("ls")
-    pj = sub.add_parser("project", help="项目档案：new / ls / show / import")
+    pj = sub.add_parser("project", help="项目档案：new / ls / show / import / set")
     pjs = pj.add_subparsers(dest="action", required=True)
     pn = pjs.add_parser("new", help="登记一个项目")
     pn.add_argument("name")
@@ -84,6 +84,9 @@ def build_parser() -> argparse.ArgumentParser:
     pjs.add_parser("ls", help="列出项目")
     ps = pjs.add_parser("show", help="打印档案全文")
     ps.add_argument("name")
+    pt = pjs.add_parser("set", help="改一张单的归属：项目名，或 none = 移出项目")
+    pt.add_argument("name")
+    pt.add_argument("--ticket", default=os.environ.get("TICKETD_TICKET"))
     pi = pjs.add_parser("import", help="从文件导入档案")
     pi.add_argument("name")
     pi.add_argument("file")
@@ -188,6 +191,10 @@ def cmd_project(con, a) -> str:
             return projects.archive_path(a.name).read_text(encoding="utf-8").rstrip("\n")
         except (OSError, UnicodeDecodeError):
             raise core.TicketError("没有项目「%s」" % a.name)
+    if a.action == "set":
+        if not a.ticket:
+            raise core.TicketError("缺少 --ticket（或环境变量 TICKETD_TICKET）")
+        return projects.reassign(con, a.ticket, None if a.name == "none" else a.name)
     path = projects.import_archive(con, a.name, a.file, a.replace)
     return "已导入项目「%s」：%s" % (a.name, path)
 
@@ -678,6 +685,11 @@ def main(argv=None) -> int:
             if run:
                 print("沙箱外执行的申请已登记（%s）。现在结束本轮：用户批准后 ticketd 会执行它，"
                       "退出码和输出会作为下一轮的输入交给你。" % run["path"])
+            return 0
+        if args.cmd == "project" and args.action == "set" and spool:
+            # worker 沙箱内：只登记申请，不开库；ticketd 收件时执行
+            core.write_spool_project(spool, args.name)
+            print("已登记改归属，ticketd 收件后生效")
             return 0
         if args.cmd == "migrate":
             # 在打开数据库之前：--dry-run 不能改库，旧守护进程可能还在跑

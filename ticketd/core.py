@@ -254,6 +254,21 @@ def write_spool(spool_dir: str, status: str, summary: str, artifacts: Iterable[s
     return final
 
 
+def write_spool_project(spool_dir: str, name: str) -> Path:
+    """worker 沙箱里申请改归属：只写一个 kind=project_set 的待收件文件，由 ticketd 收件时执行。"""
+    if name != "none":
+        from . import projects
+        projects._check_name(name)
+    d = Path(spool_dir)
+    d.mkdir(parents=True, exist_ok=True)
+    fname = "%020d-%d.json" % (time.time_ns(), os.getpid())
+    tmp = d / (".tmp-" + fname)
+    tmp.write_text(json.dumps({"kind": "project_set", "project": name}, ensure_ascii=False), encoding="utf-8")
+    final = d / fname
+    os.replace(str(tmp), str(final))
+    return final
+
+
 SPOOL_MAX_BYTES = 64 * 1024
 SPOOL_MAX_FILES = 10
 _STR_MAX = 2000
@@ -262,6 +277,13 @@ _STR_MAX = 2000
 def _check_spool_schema(d) -> None:
     if not isinstance(d, dict):
         raise TypeError("not a dict")
+    if d.get("kind") == "project_set":
+        from . import projects
+        name = d.get("project")
+        if (not isinstance(name, str) or len(name) > 40
+                or not (name == "none" or projects.NAME_RE.fullmatch(name))):
+            raise TypeError("bad project")
+        return
     status, summary, ask, arts = d.get("status"), d.get("summary"), d.get("ask"), d.get("artifacts")
     if not isinstance(status, str) or not isinstance(summary, str) or len(summary) > _STR_MAX:
         raise TypeError("bad status/summary")
@@ -319,6 +341,16 @@ def ingest_spool(con: sqlite3.Connection, ticket_id: str, spool_dir: str, limit:
             try:
                 data = _read_spool_file(dfd, claimed)
                 _check_spool_schema(data)
+                if data.get("kind") == "project_set":
+                    from . import metrics, projects
+                    try:
+                        projects.reassign(con, ticket_id, None if data["project"] == "none" else data["project"])
+                    except TicketError as e:
+                        metrics.record(con, ticket_id, "project_set_failed", str(e))
+                        raise
+                    os.unlink(claimed, dir_fd=dfd)
+                    n += 1
+                    continue
                 add_report(con, ticket_id, data["status"], data["summary"],
                            data.get("artifacts") or [], data.get("ask"), run=data.get("run"))
             except (OSError, ValueError, KeyError, TypeError, TicketError):
