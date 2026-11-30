@@ -80,12 +80,15 @@ import { validateAppCredentials } from '../utils/feishu-auth';
 import type { WorkspaceStore } from '../workspace/store';
 import { createBoundChat, defaultChatName } from '../bot/group';
 import { fetchKnownChats, type KnownChat } from '../bot/lark-info';
-import { describeMeetingError, type MeetingManager } from '../meeting/manager';
+import { describeMeetingError, type MeetingManager, type PushDiagnosis } from '../meeting/manager';
 import { extractMeetingNo } from '../meeting/api';
-import { answerInMeeting, meetingScopeId } from '../meeting/orchestrator';
+import { answerInMeeting, interruptMeetingRuns, summarizeMeetingRecord } from '../meeting/orchestrator';
 import { meetingAuthzSummary } from '../meeting/authz';
 import type { MeetingSession } from '../meeting/session';
 import { handleMeetingTodo } from '../meeting/minutes';
+import { handleMeetingTask } from '../meeting/tasks';
+import { answerMeetingHistory, historyHasMatch, looksLikeHistoryQuestion } from '../meeting/history';
+import { meetingDataDir } from '../meeting/store';
 import { handleMeetingDoc, parseDocLinks, replyMeetingDocs } from '../meeting/docs';
 import { hasStructuredLarkCliUserAuth } from '../lark-cli/identity-policy';
 
@@ -275,10 +278,40 @@ async function tryBindMeetingDoc(ctx: CommandContext, trimmed: string): Promise<
   return true;
 }
 
+/**
+ * "上周那个会定了什么" in a DM from an admin is answered from the minutes
+ * archive (`/meeting history`), not by the agent from memory. Needs a meeting
+ * word and a recall phrase (see looksLikeHistoryQuestion); `meeting.historyInDm:
+ * false` turns the shortcut off, `/meeting history` always works.
+ */
+async function tryAnswerMeetingHistory(ctx: CommandContext, trimmed: string): Promise<boolean> {
+  if (ctx.msg.chatType !== 'p2p') return false;
+  const m = ctx.controls.profileConfig.meeting;
+  if (!m.enabled || !m.historyInDm || !ctx.runExecutor || !ctx.controls.meeting) return false;
+  // A message with files is a task for the agent, whatever it says.
+  if (ctx.msg.resources.length > 0) return false;
+  if (!looksLikeHistoryQuestion(trimmed)) return false;
+  if (!canRunAdminCommand(ctx.controls.profileConfig, ctx.controls, ctx.msg.senderId).ok) return false;
+  // Nothing in the archive for it: let the agent have the message as usual.
+  try {
+    if (!historyHasMatch(meetingDataDir(ctx.controls), trimmed)) return false;
+  } catch {
+    return false;
+  }
+  log.info('meeting', 'history-intercept', { sender: ctx.msg.senderId.slice(-6) });
+  try {
+    await handleMeeting(`history ${trimmed}`, ctx);
+  } catch (err) {
+    log.fail('command', err, { cmd: '/meeting', via: 'history-intercept' });
+  }
+  return true;
+}
+
 export async function tryHandleCommand(ctx: CommandContext): Promise<boolean> {
   const trimmed = ctx.msg.content.trim();
   if (await tryJoinFromMeetingCard(ctx, trimmed)) return true;
   if (await tryBindMeetingDoc(ctx, trimmed)) return true;
+  if (await tryAnswerMeetingHistory(ctx, trimmed)) return true;
   if (!trimmed.startsWith('/')) return false;
   const parts = trimmed.split(/\s+/);
   const cmd = parts[0] ?? '';
@@ -2177,6 +2210,41 @@ async function handleMeeting(args: string, ctx: CommandContext): Promise<void> {
     case 'status':
       await replyMeetingStatus(ctx, manager);
       return;
+    case 'history': {
+      // Past meetings, from the minutes archive; no live meeting needed.
+      // Minutes of every archived meeting are behind this: never into a group.
+      if (ctx.msg.chatType !== 'p2p') {
+        await reply(ctx, '查过去的会议纪要只能私聊我用，群里不行（纪要里可能有群成员没参加的会）。');
+        return;
+      }
+      if (!rest) {
+        await reply(ctx, '用法：`/meeting history <问题>`，比如 `/meeting history 上周和设计组的会定了什么`。也可以直接私聊问。');
+        return;
+      }
+      if (!ctx.runExecutor) {
+        await reply(ctx, '当前上下文无法执行 agent（缺少 run executor）。');
+        return;
+      }
+      await reply(ctx, '正在查会议纪要存档…');
+      try {
+        const text = await answerMeetingHistory(
+          {
+            controls: ctx.controls,
+            channel: ctx.channel,
+            executor: ctx.runExecutor,
+            sessions: ctx.sessions,
+            ...(ctx.sessionCatalog ? { sessionCatalog: ctx.sessionCatalog } : {}),
+            workspaces: ctx.workspaces,
+            chatId: ctx.msg.chatId,
+          },
+          rest,
+        );
+        await reply(ctx, text);
+      } catch (err) {
+        await reply(ctx, `查纪要失败：${describeMeetingError(err)}`);
+      }
+      return;
+    }
     case 'join': {
       // A link, a whole sentence or a spaced-out number all work.
       const ex = extractMeetingNo(rest);
@@ -2209,6 +2277,8 @@ async function handleMeeting(args: string, ctx: CommandContext): Promise<void> {
         await reply(ctx, picked.message);
         return;
       }
+      // The last re-read before leaving can take a few seconds.
+      await reply(ctx, '正在补齐整场记录，然后离会…');
       await manager.leave(picked.session.meetingId);
       await reply(ctx, `✅ 已离会（会议号 ${picked.session.meetingNo}）`);
       return;
@@ -2231,14 +2301,22 @@ async function handleMeeting(args: string, ctx: CommandContext): Promise<void> {
         );
         return;
       }
-      const tail = lines.slice(-30);
+      // Time-labelled, like the minutes see it; in-meeting answers get the
+      // last `transcript.keep` lines of the same record.
+      const full = picked.session.fullContext();
+      const tail = full.slice(-30);
+      const st = picked.session.status();
+      const keep = ctx.controls.profileConfig.meeting.transcript.keep;
       await reply(
         ctx,
         [
-          `会议记录（字幕 + 弹幕）共 ${lines.length} 条${tail.length < lines.length ? `，以下是最近 ${tail.length} 条` : ''}：`,
+          `会议记录（字幕 + 弹幕）共 ${full.length} 条，纪要用全部；会中回答用最近 ${Math.min(keep, full.length)} 条${tail.length < full.length ? `。以下是最近 ${tail.length} 条` : ''}：`,
           '```',
           ...tail,
           '```',
+          st.transcriptFile
+            ? `全量逐字稿在本机：${st.transcriptFile}（散会后同目录生成可读的 .txt）`
+            : '全量逐字稿没有落盘（`meeting.transcript.save` 已关闭）。',
         ].join('\n'),
       );
       return;
@@ -2249,14 +2327,24 @@ async function handleMeeting(args: string, ctx: CommandContext): Promise<void> {
         await reply(ctx, picked.message);
         return;
       }
-      const stopped = ctx.activeRuns.interrupt(meetingScopeId(picked.session.meetingId));
-      await reply(ctx, stopped ? '✅ 已中断该会议的当前任务。' : '该会议当前没有正在执行的任务。');
+      // Every question still running in that meeting, whoever asked.
+      const stopped = interruptMeetingRuns(ctx.activeRuns, picked.session.meetingId);
+      await reply(ctx, stopped ? `✅ 已中断该会议正在回答的 ${stopped} 个问题。` : '该会议当前没有正在执行的任务。');
       return;
     }
     case 'todo': {
       // The "派成工单" button on the minutes card lands here (admin-gated as /meeting).
       await handleMeetingTodo(
         { controls: ctx.controls, channel: ctx.channel, chatId: ctx.msg.chatId, senderId: ctx.msg.senderId },
+        rest,
+        (md) => reply(ctx, md),
+      );
+      return;
+    }
+    case 'task': {
+      // The "建成飞书任务" button on the minutes card lands here (admin-gated as /meeting).
+      await handleMeetingTask(
+        { controls: ctx.controls, channel: ctx.channel, senderId: ctx.msg.senderId },
         rest,
         (md) => reply(ctx, md),
       );
@@ -2289,10 +2377,7 @@ async function handleMeeting(args: string, ctx: CommandContext): Promise<void> {
         return;
       }
       const session = picked.session;
-      const question =
-        sub === 'notes'
-          ? '请基于以上会议字幕做一份简洁纪要：讨论了什么、结论、待办（如有）。'
-          : rest;
+      const question = sub === 'notes' ? 'notes' : rest;
       if (!question) {
         await reply(ctx, '用法：`/meeting ask <问题>`');
         return;
@@ -2303,22 +2388,23 @@ async function handleMeeting(args: string, ctx: CommandContext): Promise<void> {
       }
       await reply(ctx, sub === 'notes' ? '正在总结会议…' : '正在思考…');
       try {
-        const answer = await answerInMeeting(
-          {
-            session,
-            channel: ctx.channel,
-            controls: ctx.controls,
-            executor: ctx.runExecutor,
-            activeRuns: ctx.activeRuns,
-            sessions: ctx.sessions,
-            ...(ctx.sessionCatalog ? { sessionCatalog: ctx.sessionCatalog } : {}),
-            workspaces: ctx.workspaces,
-          },
-          question,
-          // Typed privately -> answer only to the caller. Broadcasting a
-          // summary somebody asked for in a DM would surprise the meeting.
-          { deliver: 'caller' },
-        );
+        const deps = {
+          session,
+          channel: ctx.channel,
+          controls: ctx.controls,
+          executor: ctx.runExecutor,
+          activeRuns: ctx.activeRuns,
+          sessions: ctx.sessions,
+          ...(ctx.sessionCatalog ? { sessionCatalog: ctx.sessionCatalog } : {}),
+          workspaces: ctx.workspaces,
+        };
+        // Typed privately -> answer only to the caller. Broadcasting a
+        // summary somebody asked for in a DM would surprise the meeting.
+        // Notes cover the whole meeting so far, like the minutes do.
+        const answer =
+          sub === 'notes'
+            ? await summarizeMeetingRecord(deps, 'notes')
+            : await answerInMeeting(deps, question, { deliver: 'caller', askerId: ctx.msg.senderId });
         await reply(ctx, answer || '（没有产生回答）');
       } catch (err) {
         await reply(ctx, `执行失败：${describeMeetingError(err)}`);
@@ -2333,13 +2419,15 @@ async function handleMeeting(args: string, ctx: CommandContext): Promise<void> {
           '`/meeting` — 状态',
           '`/meeting join <9位会议号>` — 让 bot 入会',
           '`/meeting leave [会议号]` — 离会',
-          '`/meeting notes [会议号]` — 基于字幕做纪要（只发给你）',
+          '`/meeting notes [会议号]` — 基于整场字幕和弹幕做纪要（只发给你）',
           '`/meeting stop [会议号]` — 中断该会议卡住的任务',
-          '`/meeting transcript [会议号]` — 看 agent 实际拿到的字幕和弹幕上下文',
+          '`/meeting transcript [会议号]` — 看记下的字幕和弹幕（全量逐字稿存在本机）',
           '`/meeting ask <问题>` — 带会议上下文提问',
           '`/meeting doc <飞书文档链接> [会议号]` — 绑定会前资料（也可以直接发「会前资料 <链接>」）',
           '`/meeting docs` — 看各场会绑定了哪些资料、哪个版本',
           '`/meeting doc clear [会议号]` — 清空资料绑定',
+          '`/meeting history <问题>` — 从过去的会议纪要里查（也可以直接私聊问「上周那个会定了什么」）',
+          '`/meeting task <存档号>#<第几条>` — 把纪要里的待办建成飞书任务（纪要卡片上有按钮）',
         ].join('\n'),
       );
   }
@@ -2389,12 +2477,41 @@ function pickMeetingSession(
   };
 }
 
+/**
+ * One line on whether meeting events are pushed. The point is to tell "the
+ * app is not subscribed" (fix it in the developer console) from "subscribed,
+ * there just hasn't been a meeting" (nothing to fix).
+ */
+export function pushStatusLine(d: PushDiagnosis): string {
+  switch (d.state) {
+    case 'unhooked':
+      return `推送：未挂载（${d.reason}），只靠轮询`;
+    case 'ok':
+      return `推送：正常，本次启动后收到 ${d.received} 条${d.lastAt ? `（最近 ${shortClock(d.lastAt)}）` : ''}`;
+    case 'not-subscribed':
+      return d.evidence === 'console'
+        ? `推送：**没订阅事件**——开放平台显示本应用没订阅 ${d.missing.join('、')}。到开发者后台「事件与回调」用长连接订阅后发布新版本；在那之前只靠轮询（能用，慢几秒）。`
+        : `推送：**多半没订阅事件**——本次启动后轮询已从会里拉到 ${d.polled} 条事件，推送一条都没收到。到开发者后台「事件与回调」检查 vc.bot.* 三个事件（长连接方式）并发布；在那之前只靠轮询。`;
+    case 'subscribed-no-push':
+      return `推送：开放平台显示已订阅，但这次启动后还没收到推送（轮询拉到 ${d.polled} 条）。刚入会时正常；一直这样就检查订阅方式是不是「长连接」、改完有没有发布新版本。现在靠轮询，能用，慢几秒`;
+    case 'subscribed-idle':
+      return '推送：已订阅，本次启动后还没开过会（没会就不会有推送，正常）';
+    case 'waiting':
+      return '推送：已挂载，会里还没有任何事件（推送和轮询都没收到）——确认有人说话或发消息、会议开了字幕';
+    case 'unknown':
+      return `推送：本次启动后还没开过会，判断不了有没有订阅（读不到应用的事件订阅：${d.reason}）。入会后再看这里`;
+  }
+}
+
+function shortClock(iso: string): string {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '?';
+  return d.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false });
+}
+
 async function replyMeetingStatus(ctx: CommandContext, manager: MeetingManager): Promise<void> {
   const sessions = manager.list();
-  const push = manager.pushHealth();
-  const pushLine = push.hooked
-    ? `推送：已挂载，累计收到 ${push.received} 条${push.received === 0 ? '（尚未收到，可能还没在后台订阅 vc.bot.* 事件）' : ''}`
-    : `推送：未挂载（${push.reason ?? '未知原因'}），仅靠轮询`;
+  const pushLine = pushStatusLine(await manager.diagnosePush());
   // Lets an admin confirm the in-meeting gate without opening the config file.
   const authzLine = meetingAuthzSummary(ctx.controls.profileConfig);
   const alerts = ctx.controls.profileConfig.meeting.alerts;
@@ -2402,20 +2519,28 @@ async function replyMeetingStatus(ctx: CommandContext, manager: MeetingManager):
     alerts.keywords.length + alerts.speakers.length === 0
       ? '提醒：未配置'
       : `提醒：关键词 ${alerts.keywords.length} 个 · 发言人 ${alerts.speakers.length} 人 · 仅私聊可见`;
+  const mc = ctx.controls.profileConfig.meeting;
+  const featureLine = [
+    `长回答分流：${mc.longAnswerChars > 0 ? `超过 ${mc.longAnswerChars} 字只发要点、全文私聊` : '关'}`,
+    `日程资料：${mc.calendarDocs ? '开' : '关'}`,
+    `主动插话：${mc.proactive.enabled ? `开（等 ${Math.round(mc.proactive.waitMs / 1000)} 秒，每场最多 ${mc.proactive.maxPerMeeting} 次）` : '关'}`,
+    `语音点名：${mc.voiceWake.enabled ? `开（${mc.voiceWake.names.length ? mc.voiceWake.names.join('、') : 'bot 名字'}，仅白名单）` : '关'}`,
+  ].join(' · ');
 
   if (sessions.length === 0) {
     await reply(
       ctx,
-      [`当前没有在跟的会议。`, authzLine, alertsLine, pushLine, '', '`/meeting join <会议链接 或 9 位会议号>` 开始。'].join('\n'),
+      [`当前没有在跟的会议。`, authzLine, alertsLine, featureLine, pushLine, '', '`/meeting join <会议链接 或 9 位会议号>` 开始。'].join('\n'),
     );
     return;
   }
   const lines = sessions.map(
     (s) =>
       `- **${s.topic ?? s.meetingNo}**（${s.meetingNo}）· 来源 ${s.source === 'push' ? '推送' : '轮询'}` +
-      ` · 字幕 ${s.transcriptLines} 条 · 参会 ${s.participants} 人` +
+      ` · 字幕 ${s.transcriptLines} 条 · 弹幕 ${s.chatLines} 条 · 参会 ${s.participants} 人` +
+      (s.backfilled ? ` · 补回 ${s.backfilled} 条` : '') +
       (s.deniedCount ? ` · 拒绝 ${s.deniedCount} 次` : '') +
       (s.alertHits ? ` · 提醒 ${s.alertHits} 次` : ''),
   );
-  await reply(ctx, [`正在跟 ${sessions.length} 场会议：`, ...lines, '', authzLine, alertsLine, pushLine].join('\n'));
+  await reply(ctx, [`正在跟 ${sessions.length} 场会议：`, ...lines, '', authzLine, alertsLine, featureLine, pushLine].join('\n'));
 }
