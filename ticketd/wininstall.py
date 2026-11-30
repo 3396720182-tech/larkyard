@@ -8,6 +8,9 @@
 - ~/.ticketd/service.env：守护进程的环境（PATH、bridge profile 的变量，和 plist 里的一致）。
 - 把仓库的 bin 加进用户 PATH，设 TICKETD_PYTHON：bridge 里的主会话、worker 都要能直接执行 ticket。
 可重复执行：先停掉在跑的，再装、再启动。只用标准库。
+
+受管安装（openspec windows-self-update）：计划任务改跑版本目录外的 ~/.ticketd/app/launcher.py supervise（工作目录
+~/.ticketd/app），PATH 用 ~/.ticketd/app/current\bin；克隆装法照旧跑克隆里的 winsvc。两种布局见 Layout。
 """
 from __future__ import annotations
 
@@ -28,6 +31,40 @@ TOOLS = ("node", "lark-cli", "claude")
 
 class InstallError(Exception):
     pass
+
+
+class Layout:
+    """服务跑哪份代码。managed=False：克隆装法（repo 里的 winsvc）；True：受管安装（app\launcher.py + current）。"""
+
+    def __init__(self, managed: bool = False, repo: Optional[Path] = None):
+        from . import update
+        self.managed = managed
+        self.repo = Path(repo or REPO)
+        self.app = update.app_dir()
+        self.current = update.current_link()
+
+    @property
+    def bin(self) -> Path:
+        return (self.current if self.managed else self.repo) / "bin"
+
+    @property
+    def other_bin(self) -> Path:
+        """切换布局时要从 PATH 里拿掉的另一个 bin。"""
+        return (self.repo if self.managed else self.current) / "bin"
+
+    @property
+    def cwd(self) -> Path:
+        # 受管安装不用克隆目录当工作目录：克隆被删了任务也要起得来
+        return self.app if self.managed else self.repo
+
+    def args(self) -> List[str]:
+        if self.managed:
+            return [str(self.app / "launcher.py"), "supervise", "--home", str(config.home())]
+        return ["-m", "ticketd.winsvc", "run", "--home", str(config.home())]
+
+    def args_text(self) -> str:
+        return " ".join('"%s"' % a if (" " in a or a == str(config.home()) or a.endswith(".py")) else a
+                        for a in self.args())
 
 
 def label() -> str:
@@ -63,18 +100,20 @@ def find_tools(which=shutil.which) -> Tuple[Dict[str, str], List[str]]:
     return found, missing
 
 
-def service_env(found: Dict[str, str], env: Optional[dict] = None) -> Dict[str, str]:
+def service_env(found: Dict[str, str], env: Optional[dict] = None, lay: Optional[Layout] = None) -> Dict[str, str]:
     """守护进程的环境（写进 service.env），和 plist 的 EnvironmentVariables 一一对应。"""
+    lay = lay or Layout()
     env = dict(os.environ if env is None else env)
     lc_home = env.get("LARK_CHANNEL_HOME") or str(Path.home() / ".lark-channel")
     lc_profile = env.get("LARK_CHANNEL_PROFILE") or "claude"
-    dirs = [str(REPO / "bin")]
+    dirs = [str(lay.bin)]
     for t in ("lark-cli", "node", "claude", "codex"):
         if t in found:
             d = str(Path(found[t]).parent)
             if d not in dirs:
                 dirs.append(d)
-    have = [p for p in env.get("PATH", "").split(os.pathsep) if p]
+    drop = os.path.normcase(str(lay.other_bin).rstrip("\\/"))
+    have = [p for p in env.get("PATH", "").split(os.pathsep) if p and os.path.normcase(p.rstrip("\\/")) != drop]
     path = os.pathsep.join(dirs + [p for p in have if p not in dirs])
     out = {
         "PATH": path,
@@ -99,9 +138,10 @@ def render_env(env: Dict[str, str]) -> str:
         "".join("%s=%s\n" % (k, v) for k, v in env.items())
 
 
-def task_xml(user: str) -> str:
+def task_xml(user: str, lay: Optional[Layout] = None) -> str:
     """计划任务定义（schtasks /XML）。登录时触发；不限运行时长；用电池也跑；失败每分钟重试。"""
-    args = '-m ticketd.winsvc run --home "%s"' % config.home()
+    lay = lay or Layout()
+    args = lay.args_text()
     return """<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
   <RegistrationInfo><Description>Larkyard ticketd (%(label)s)</Description></RegistrationInfo>
@@ -127,7 +167,7 @@ def task_xml(user: str) -> str:
   <Actions Context="Author"><Exec><Command>%(cmd)s</Command><Arguments>%(args)s</Arguments><WorkingDirectory>%(cwd)s</WorkingDirectory></Exec></Actions>
 </Task>
 """ % {"label": escape(label()), "user": escape(user), "cmd": escape(pythonw()), "args": escape(args),
-       "cwd": escape(str(REPO))}
+       "cwd": escape(str(lay.cwd))}
 
 
 def current_user() -> str:
@@ -151,10 +191,11 @@ def _run(argv, run=subprocess.run):
         return subprocess.CompletedProcess(argv, 127, "", str(e))
 
 
-def register(run=subprocess.run) -> str:
+def register(run=subprocess.run, lay: Optional[Layout] = None) -> str:
     """注册开机（登录）自启；返回用的方式："task" 或 "startup"。"""
+    lay = lay or Layout()
     xml = config.home() / ("%s.task.xml" % label())
-    xml.write_text(task_xml(current_user()), encoding="utf-16")
+    xml.write_text(task_xml(current_user(), lay), encoding="utf-16")
     p = _run(["schtasks", "/Create", "/TN", label(), "/XML", str(xml), "/F"], run)
     if p.returncode == 0:
         _remove_shortcut()
@@ -165,8 +206,7 @@ def register(run=subprocess.run) -> str:
     lnk.parent.mkdir(parents=True, exist_ok=True)
     script = ("$s=(New-Object -ComObject WScript.Shell).CreateShortcut(%s);$s.TargetPath=%s;$s.Arguments=%s;"
               "$s.WorkingDirectory=%s;$s.WindowStyle=7;$s.Save()" % (
-                  _ps_quote(str(lnk)), _ps_quote(pythonw()),
-                  _ps_quote('-m ticketd.winsvc run --home "%s"' % config.home()), _ps_quote(str(REPO))))
+                  _ps_quote(str(lnk)), _ps_quote(pythonw()), _ps_quote(lay.args_text()), _ps_quote(str(lay.cwd))))
     p = _run(["powershell", "-NoProfile", "-NonInteractive", "-Command", script], run)
     if p.returncode != 0 or not lnk.exists():
         raise InstallError("计划任务和「启动」文件夹快捷方式都没建成：%s" % (p.stderr or p.stdout).strip()[:300])
@@ -180,7 +220,8 @@ def _remove_shortcut() -> None:
         pass
 
 
-def start(how: str, run=subprocess.run, popen=subprocess.Popen, wait: float = 15.0) -> None:
+def start(how: str, run=subprocess.run, popen=subprocess.Popen, wait: float = 15.0,
+          lay: Optional[Layout] = None) -> None:
     """现在就启动。计划任务 /Run 成功不等于真的跑起来了（比如任务只在交互登录时能跑）：看托管进程的锁，
     等不到就直接拉起一个（下次登录时照常由计划任务启动）。"""
     if how == "task":
@@ -192,8 +233,9 @@ def start(how: str, run=subprocess.run, popen=subprocess.Popen, wait: float = 15
                     return
                 time.sleep(0.5)
             print("install: ⚠️ 计划任务启动后 %d 秒还没看到托管进程，直接启动一个" % wait, file=sys.stderr)
+    lay = lay or Layout()
     from .winapi import CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, DETACHED_PROCESS
-    popen([pythonw(), "-m", "ticketd.winsvc", "run", "--home", str(config.home())], cwd=str(REPO),
+    popen([pythonw()] + lay.args(), cwd=str(lay.cwd),
           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
           creationflags=DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW, close_fds=True)
 
@@ -256,8 +298,11 @@ def preflight(found, missing) -> List[str]:
     return warns
 
 
-def install(run=subprocess.run, popen=subprocess.Popen, wait: float = 20.0, guided: bool = False) -> int:
-    """guided=True：由一键安装向导（winsetup）调用，认主人和重启 bridge 它接着就做，这里不再提示。"""
+def install(run=subprocess.run, popen=subprocess.Popen, wait: float = 20.0, guided: bool = False,
+            lay: Optional[Layout] = None) -> int:
+    """guided=True：由一键安装向导（winsetup）调用，认主人和重启 bridge 它接着就做，这里不再提示。
+    lay：服务跑哪份代码（默认克隆装法）；受管安装由 winadopt 传 Layout(managed=True)。"""
+    lay = lay or Layout()
     if not host.is_windows():
         raise InstallError("这是 Windows 的安装程序；macOS / Linux 用 scripts/install.sh")
     found, missing = find_tools()
@@ -266,17 +311,17 @@ def install(run=subprocess.run, popen=subprocess.Popen, wait: float = 20.0, guid
     home = config.home()
     (home / "logs").mkdir(parents=True, exist_ok=True)
     if not config.config_file().exists():
-        shutil.copyfile(str(REPO / "config.example.env"), str(config.config_file()))
+        shutil.copyfile(str(lay.bin.parent / "config.example.env"), str(config.config_file()))
         print("created: %s（先填好 TICKETD_OWNER）" % config.config_file())
     if not guided and not config.owner():
         print("install: ⚠️ %s 里还没有 TICKETD_OWNER，派单会被拒绝" % config.config_file(), file=sys.stderr)
     config.workroot().mkdir(parents=True, exist_ok=True)
-    env = service_env(found)
+    env = service_env(found, lay=lay)
     winsvc.service_env_path().write_text(render_env(env), encoding="utf-8")
     winsvc.stop()
-    how = register(run)
-    start(how, run, popen)
-    _user_env_set("PATH", path_with(_user_env_get("PATH"), str(REPO / "bin"), True))
+    how = register(run, lay)
+    start(how, run, popen, lay=lay)
+    _user_env_set("PATH", path_with(path_with(_user_env_get("PATH"), str(lay.other_bin), False), str(lay.bin), True))
     _user_env_set("TICKETD_PYTHON", python())
     end = time.monotonic() + wait
     hb = config.heartbeat_path()
@@ -288,12 +333,13 @@ def install(run=subprocess.run, popen=subprocess.Popen, wait: float = 20.0, guid
     else:
         print("install: ⚠️ %d 秒内没看到守护进程心跳，看看 %s" % (wait, home / "logs" / "daemon.err.log"),
               file=sys.stderr)
-    print("installed: %s（%s）" % (label(), "计划任务" if how == "task" else "「启动」文件夹"))
+    print("installed: %s（%s%s）" % (label(), "计划任务" if how == "task" else "「启动」文件夹",
+                                     "，受管安装、自动更新" if lay.managed else ""))
     print("workroot: %s" % config.workroot())
     if guided:
         return 0
     print("PATH: 已把 %s 加进用户 PATH；重开终端，并重新执行 lark-channel-bridge start 让主会话用上 ticket"
-          "（bridge 的启动脚本在 start 时记下 PATH，restart 不会更新它）" % (REPO / "bin"))
+          "（bridge 的启动脚本在 start 时记下 PATH，restart 不会更新它）" % lay.bin)
     return 0
 
 
@@ -304,7 +350,8 @@ def uninstall(run=subprocess.run) -> int:
     _run(["schtasks", "/Delete", "/TN", label(), "/F"], run)
     _remove_shortcut()
     if host.is_windows():
-        _user_env_set("PATH", path_with(_user_env_get("PATH"), str(REPO / "bin"), False))
+        lay = Layout()
+        _user_env_set("PATH", path_with(path_with(_user_env_get("PATH"), str(lay.bin), False), str(lay.other_bin), False))
     print("uninstalled %s（数据保留在 %s 和工单目录）" % (label(), config.home()))
     return 0
 

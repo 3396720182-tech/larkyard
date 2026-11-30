@@ -247,7 +247,7 @@ class WindowsBranchTest(TicketdTestCase):
     def test_unsupported_commands(self):
         from ticketd import cli
         with on_windows():
-            for argv in (["update", "status"], ["bridge", "status"], ["setup"], ["migrate", "--dry-run"]):
+            for argv in (["bridge", "status"], ["setup"], ["migrate", "--dry-run"]):
                 with mock.patch("sys.stderr") as err:
                     self.assertEqual(cli.main(argv), 2, argv)
                 self.assertIn("Windows", "".join(c.args[0] for c in err.write.call_args_list))

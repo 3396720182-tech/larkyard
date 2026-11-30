@@ -17,7 +17,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from . import bridge, config, db, launcher, updsig, update
+from . import bridge, config, db, host, launcher, updsig, update
 
 
 class BootstrapError(Exception):
@@ -106,7 +106,7 @@ def install(package: Path, manifest: bytes, sig: bytes, main_key: str, main_fp: 
     version = m["version"]
     out = []
     app = update.app_dir()
-    cur = update.current_version() if update.current_link().is_symlink() else ""
+    cur = update.current_version() if host.is_link(update.current_link()) else ""
     if cur and not updsig.VERSION_RE.fullmatch(cur):
         raise BootstrapError("%s 指向的不是版本目录（%s），先手工检查" % (update.current_link(), cur))
     switched = False
@@ -126,8 +126,9 @@ def install(package: Path, manifest: bytes, sig: bytes, main_key: str, main_fp: 
         vd = update.versions_dir() / version
         if not (vd.exists() and update.package_version(vd) == version and (vd / "bin" / "ticketd").is_file()):
             vd = update.unpack(package, version)
-        # 先装运行时再切 current：下载或核对失败时还不是「装了一半」的受管安装
-        if (vd / "vendor" / "runtime.json").is_file():
+        # 先装运行时再切 current：下载或核对失败时还不是「装了一半」的受管安装。
+        # 原生 Windows 第一批不装 Node 运行时、不建 bridge/current（继续用 npm 装的 bridge；解包时也跳过了 vendor/）
+        if (vd / "vendor" / "runtime.json").is_file() and not host.is_windows():
             out += bridge.ensure_runtime(vd, fetch=fetch)
         with update.state_lock():
             update._atomic_copy((vd / "ticketd" / "launcher.py").read_bytes(), app / "launcher.py")
@@ -151,6 +152,8 @@ def install(package: Path, manifest: bytes, sig: bytes, main_key: str, main_fp: 
             out.append("config.env：写入 %s" % "、".join(added))
         out += _db_steps(m, manifest, main_key, main_fp, backup_key, backup_fp, channel, switched)
 
+    if host.is_windows():
+        return out
     if (vd / "vendor" / "runtime.json").is_file() and not switched:
         out += bridge.ensure_runtime(vd, fetch=fetch)
     if (vd / "vendor" / "bridge" / bridge.BRIDGE_ENTRY).is_file() and not bridge.bridge_link().exists():

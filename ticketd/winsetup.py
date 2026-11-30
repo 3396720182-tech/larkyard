@@ -3,17 +3,21 @@ lark-cli / lark-channel-bridge / sandbox-runtime、Claude Code，拉好仓库之
 `py -3 -m ticketd.winsetup` 重跑。
 
 ① Claude 登录 → ② worker 沙箱（sandbox-runtime，一次 UAC）→ ③ 飞书应用（bridge 扫码建 profile）→ ④ 工作区约定 →
-⑤ ticketd 服务（wininstall）→ ⑥ bridge 后台服务 → ⑦ 认主人 → ⑧ 自检。
+⑤ ticketd 服务（wininstall）→ ⑥ bridge 后台服务 → ⑦ 认主人 → ⑧ 入网控制台（给了 LARKYARD_ENROLL 时）→
+⑨ 切到自动更新（入网了的电脑：服务改跑控制台发的签名包，openspec windows-self-update）→ ⑩ 自检。
+切过之后再重跑：⑤ 不再把服务改回克隆，⑥ 和自检用受管安装的路径。
 
 每一步先看做没做过，做过就跳过：重跑同一行命令就是「继续」和「更新」。⑥ 每次都执行 `lark-channel-bridge start`：
 bridge 的 Windows 启动脚本（.cmd）只在 start 时记下当时的 PATH（restart 不重写），主会话要靠它找到 ticket。
-可选环境变量：LARKYARD_OWNER（直接给出主人 open_id）、LARKYARD_ALLOW_LOOPBACK=1（装沙箱时放开本机端口，全机生效）、
+可选环境变量：LARKYARD_ENROLL（控制台给的入网参数：<地址> <入网码> --release-key … --backup-key …）、
+LARKYARD_OWNER（直接给出主人 open_id）、LARKYARD_ALLOW_LOOPBACK=1（装沙箱时放开本机端口，全机生效）、
 LARK_CHANNEL_PROFILE（bridge profile，默认 claude）、LARKYARD_WORKSPACE（新建 profile 时的工作区）。只用标准库。
 """
 from __future__ import annotations
 
 import json
 import os
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -101,13 +105,28 @@ def sandbox_ready(srt: str, runner=subprocess.run) -> Optional[bool]:
 
 
 # ---------- ⑥ bridge ----------
-def service_path(found: dict, path: Optional[str] = None) -> str:
-    """bridge 启动脚本记下的 PATH：仓库 bin（ticket）在最前，再是 node / lark-cli / claude / codex 所在目录，然后原 PATH。"""
-    dirs = [str(REPO / "bin")]
+def code_root() -> Path:
+    """ticket 从哪里跑：切到受管安装之后是 ~/.ticketd/app/current，之前是这份克隆。"""
+    from . import winadopt
+    return update_current() if winadopt.adopted() else REPO
+
+
+def update_current() -> Path:
+    from . import update
+    return update.current_link()
+
+
+def service_path(found: dict, path: Optional[str] = None, root: Optional[Path] = None) -> str:
+    """bridge 启动脚本记下的 PATH：ticket 所在的 bin 在最前，再是 node / lark-cli / claude / codex 所在目录，然后原 PATH
+    （另一种安装方式的 bin 拿掉，免得主会话用到旧的 ticket）。"""
+    root = root or code_root()
+    other = os.path.normcase(str((REPO if root != REPO else update_current()) / "bin").rstrip("\\/"))
+    dirs = [str(root / "bin")]
     for t in ("node", "lark-cli", "claude", "codex"):
         if found.get(t):
             dirs.append(str(Path(found[t]).parent))
-    have = [p for p in (os.environ.get("PATH", "") if path is None else path).split(os.pathsep) if p]
+    have = [p for p in (os.environ.get("PATH", "") if path is None else path).split(os.pathsep)
+            if p and os.path.normcase(p.rstrip("\\/")) != other]
     out = []
     for d in dirs + have:
         if os.path.normcase(d.rstrip("\\/")) not in [os.path.normcase(x.rstrip("\\/")) for x in out]:
@@ -243,6 +262,11 @@ class WinSetup:
         self.t.say("④ 工作区 %s：已写入 CLAUDE.md 和 CLAUDE.local.md" % workspace)
 
     def step_service(self) -> None:
+        from . import winadopt
+        if winadopt.adopted():
+            from . import update
+            self.t.say("⑤ ticketd 服务：已是受管安装（自动更新，当前 %s），跳过" % update.current_version())
+            return
         self.t.say("⑤ ticketd 服务：")
         try:
             rc = self.install(guided=True)
@@ -281,11 +305,61 @@ class WinSetup:
                       % config.config_file())
         return owner
 
+    def _ticket(self, args: list, interactive: bool = False, **kw):
+        """用当前该用的那份代码（受管安装的真实版本目录，或这份克隆）执行 ticket <args>。"""
+        root = os.path.realpath(str(code_root()))
+        env = dict(kw.pop("env", None) or os.environ, PYTHONIOENCODING="utf-8", PYTHONUTF8="1")
+        return self._run([wininstall.python(), "-c",
+                          "import sys; sys.path.insert(0, sys.argv.pop(1)); from ticketd.cli import main; sys.exit(main())",
+                          root] + args, interactive=interactive, env=env, **kw)
+
+    def step_enroll(self) -> None:
+        """⑧ 入网：给了 LARKYARD_ENROLL（控制台「开通同事」给的一串参数）且还没入网时，在这个窗口里交互执行 ticket enroll。"""
+        from . import console
+        given = (os.environ.get("LARKYARD_ENROLL") or "").strip()
+        if console.enrolled():
+            self.t.say("⑧ 控制台：已入网，跳过")
+            return
+        if not given:
+            self.t.say("⑧ 控制台：没给入网参数（LARKYARD_ENROLL），跳过；之后可以执行控制台给的 ticket enroll 那一行")
+            return
+        if not self.t.interactive:
+            self.warn("入网要在终端里输入 yes 和私信里的确认码：请在 PowerShell 窗口里重跑安装命令")
+            return
+        try:
+            args = shlex.split(given)
+        except ValueError as e:
+            raise WinSetupError("LARKYARD_ENROLL 格式不对：%s" % e)
+        self.t.say("⑧ 入网控制台：按提示输入 yes，再输入飞书私信里的 6 位确认码")
+        # 切换由下一步做（输出集中在一处）：入网命令自己不切
+        p = self._ticket(["enroll"] + args, interactive=True, env=dict(os.environ, LARKYARD_NO_ADOPT="1"))
+        if p.returncode != 0 or not console.enrolled():
+            self.warn("入网没有完成：重跑安装命令，或执行控制台给的 ticket enroll 那一行")
+
+    def step_adopt(self) -> None:
+        """⑨ 切到自动更新（受管安装）：入网了（或配了更新源）就切；切不了保持克隆装法、说明原因。"""
+        from . import db, update, winadopt
+        if winadopt.adopted():
+            self.t.say("⑨ 自动更新：已开启（当前 %s），跳过" % update.current_version())
+            return
+        if not update.source()[0]:
+            self.t.say("⑨ 自动更新：没入网控制台，保持从克隆运行（以后更新：重跑同一行安装命令）")
+            return
+        self.t.say("⑨ 切到自动更新：从控制台下载签名的版本包，服务改跑它（之后有新版本会在空闲时自动换上）")
+        con = db.connect()
+        try:
+            for line in winadopt.adopt(con):
+                if line.startswith("⚠️"):
+                    self.warnings.append(line[2:].strip())
+                self.t.say("   " + line)
+        except winadopt.AdoptError as e:
+            self.warn("还没切到自动更新：%s" % e)
+        finally:
+            con.close()
+
     def step_check(self) -> None:
-        self.t.say("⑧ 自检（ticket doctor）：")
-        p = self._run([wininstall.python(), "-c",
-                       "import sys; sys.path.insert(0, sys.argv.pop(1)); from ticketd.cli import main; sys.exit(main())",
-                       str(REPO), "doctor"], env=dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUTF8="1"))
+        self.t.say("⑩ 自检（ticket doctor）：")
+        p = self._ticket(["doctor"])
         self.t.say((p.stdout or p.stderr or "").rstrip())
 
 
@@ -310,13 +384,17 @@ def run(profile: str = "", workspace: str = "", ws: Optional[WinSetup] = None) -
     ws.step_service()
     ws.step_bridge(profile)
     ws.step_owner(profile)
+    ws.step_enroll()
+    ws.step_adopt()
     ws.step_check()
     ws.t.say("")
     if ws.warnings:
         ws.t.say("装好了，但还有 %d 件事没完成（见上面的 ⚠️）。处理完重跑同一行安装命令即可，做过的步骤会跳过。" % len(ws.warnings))
         return 1
+    from . import winadopt
     ws.t.say("装好了。在飞书里给 bot 发一句「开一张单：在工单目录里建一个 hello.txt」试试。\n"
-             "以后更新：重跑同一行安装命令。新开的终端里可以直接用 ticket 命令。")
+             + ("以后有新版本会在空闲时自动换上。" if winadopt.adopted() else "以后更新：重跑同一行安装命令。")
+             + "新开的终端里可以直接用 ticket 命令。")
     return 0
 
 

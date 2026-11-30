@@ -178,8 +178,10 @@ class LauncherTest(ManagedBase):
         src = (REPO / "ticketd" / "launcher.py").read_text(encoding="utf-8")
         imports = {l.split()[1].split(".")[0] for l in (x.strip() for x in src.splitlines())
                    if l.startswith(("import ", "from "))}
-        # fcntl 在 macOS / Linux 上用，msvcrt 在 Windows 上用（只为模块能被导入，spec §3.2）
-        self.assertEqual(imports, {"fcntl", "json", "msvcrt", "os", "signal", "sys", "time"})
+        # fcntl 在 macOS / Linux 上用；msvcrt、_winapi（联接点）、ctypes（开机时刻、不计睡眠的时钟）、subprocess /
+        # threading（常驻外层和每一轮）只在 Windows 上用（openspec windows-self-update）。都是标准库
+        self.assertEqual(imports, {"_winapi", "ctypes", "fcntl", "json", "msvcrt", "os", "re", "signal", "subprocess",
+                                   "sys", "threading", "time"})
         self.assertNotIn("ticketd", imports)
 
     def test_crash_three_starts_rolls_back(self):

@@ -1,5 +1,5 @@
 # Larkyard one-command install for native Windows 10 / 11 (docs/spec.md section 3.2). In a normal PowerShell window:
-#   irm https://raw.githubusercontent.com/3396720182-tech/larkyard/sanr/T0094-windows-native/scripts/windows/bootstrap.ps1 | iex
+#   irm https://raw.githubusercontent.com/3396720182-tech/larkyard/main/scripts/windows/bootstrap.ps1 | iex
 # Run the same line again to continue after fixing something, or to update: finished steps are skipped.
 #
 # This file only gets the prerequisites onto the machine, then hands over to ticketd\winsetup.py:
@@ -7,15 +7,18 @@
 #   npm -g: @larksuite/cli, lark-channel-bridge, @anthropic-ai/sandbox-runtime (only the missing ones)
 #   Claude Code (official native installer), then git clone / fast-forward the repo
 #   -> py -m ticketd.winsetup: Claude login, worker sandbox (one UAC), Feishu app (QR scan), workspace, ticketd service,
-#      bridge service, owner, ticket doctor.
-# Optional env: LARKYARD_BRANCH, LARKYARD_DIR (default ~\larkyard), LARKYARD_REPO, LARKYARD_OWNER (ou_...),
+#      bridge service, owner, console enrollment (LARKYARD_ENROLL), switch to auto-update, ticket doctor.
+# Enrolled PCs then run the signed release from the console (~\.ticketd\app\current) and update themselves; the clone is
+# only the installer. Older one-liners pointing at sanr/T0094-windows-native still work (that branch follows main).
+# Optional env: LARKYARD_BRANCH (default main), LARKYARD_DIR (default ~\larkyard), LARKYARD_REPO, LARKYARD_OWNER (ou_...),
+#   LARKYARD_ENROLL (the console's enrollment arguments: <url> <code> --release-key SHA256:... --backup-key SHA256:...),
 #   LARKYARD_ALLOW_LOOPBACK=1, LARK_CHANNEL_PROFILE, LARKYARD_WORKSPACE.
 # Rules for this file: ASCII only (Windows PowerShell 5.1 reads BOM-less files in the ANSI code page); everything lives
 # in a function and never calls exit, because `irm | iex` runs it inside the user's own session.
 
 function Install-Larkyard {
   $ErrorActionPreference = 'Continue'  # native tools write progress to stderr; check $LASTEXITCODE instead
-  $branch = if ($env:LARKYARD_BRANCH) { $env:LARKYARD_BRANCH } else { 'sanr/T0094-windows-native' }
+  $branch = if ($env:LARKYARD_BRANCH) { $env:LARKYARD_BRANCH } else { 'main' }
   $repoUrl = if ($env:LARKYARD_REPO) { $env:LARKYARD_REPO } else { 'https://github.com/3396720182-tech/larkyard.git' }
   $dir = if ($env:LARKYARD_DIR) { $env:LARKYARD_DIR } else { Join-Path $HOME 'larkyard' }
 

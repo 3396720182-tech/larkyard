@@ -73,6 +73,22 @@ def os_info() -> dict:
     return {"name": system(), "version": platform.release(), "arch": platform.machine()}
 
 
+def is_link(path) -> bool:
+    """是不是链接：符号链接，或 Windows 上的目录联接点（受管安装的 current，openspec windows-self-update D1）。
+    Python 3.12 之前 Path.is_symlink() 不认联接点。"""
+    p = str(path)
+    if os.path.islink(p):
+        return True
+    if not is_windows():
+        return False
+    try:
+        st = os.lstat(p)
+    except OSError:
+        return False
+    import stat
+    return getattr(st, "st_reparse_tag", 0) == getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003)
+
+
 # ---------- Windows ----------
 def argv(cmd, path: str = None) -> list:
     """要交给 subprocess 的命令行：Windows 上把 cmd[0]（claude / codex / lark-cli 这类裸命令名）解析成可以直接
