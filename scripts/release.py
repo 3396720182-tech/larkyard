@@ -49,7 +49,7 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO))
 from ticketd import bridge as _bridge  # noqa: E402
-from ticketd import updsig  # noqa: E402
+from ticketd import pkgfmt, updsig  # noqa: E402
 
 DEFAULT_HOURS = 72
 MAX_HOURS = 7 * 24
@@ -172,6 +172,13 @@ def build_package(repo: Path, commit: str, version: str, mtime: int, extra=()) -
         if path in tracked:
             raise ReleaseError("仓库里已有 %s，和打包的 bridge 冲突" % path)
         entries.append((path, mode, src))
+    # 一个包给所有平台（openspec windows-self-update D7）：仓库自己的文件出现 Windows 上建不出来的路径就不发；
+    # vendor/（第三方依赖，Windows 第一批解包时跳过）只告警，免得一个依赖的文件名挡住全平台发版
+    for path, why in pkgfmt.windows_problems(sorted(e[0] for e in entries)):
+        if path.startswith("vendor/"):
+            print("release: ⚠️ %s：%s（Windows 上解包会跳过 vendor/）" % (path, why), file=sys.stderr)
+        else:
+            raise ReleaseError("%s：%s，Windows 上建不出来。改名后再发版" % (path, why))
     raw = io.BytesIO()
     with tarfile.open(fileobj=raw, mode="w", format=tarfile.PAX_FORMAT) as tf:
         dirs = set()
@@ -184,7 +191,8 @@ def build_package(repo: Path, commit: str, version: str, mtime: int, extra=()) -
                     ti = tarfile.TarInfo("%s/%s" % (prefix, d))
                     ti.type, ti.mode, ti.mtime = tarfile.DIRTYPE, 0o755, mtime
                     tf.addfile(ti)
-            data = obj.read_bytes() if isinstance(obj, Path) else _git(repo, "cat-file", "blob", obj, binary=True)
+            data = obj.read_bytes() if isinstance(obj, Path) else \
+                pkgfmt.for_package(path, _git(repo, "cat-file", "blob", obj, binary=True))
             ti = tarfile.TarInfo("%s/%s" % (prefix, path))
             ti.size, ti.mtime = len(data), mtime
             ti.mode = 0o755 if mode == "100755" else 0o644

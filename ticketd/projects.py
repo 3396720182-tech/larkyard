@@ -14,7 +14,7 @@ from collections import OrderedDict
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
-from . import config, paradigms
+from . import config, host, paradigms
 from .core import TicketError
 
 BRIEF_MAX = 2048          # 任务卡里档案摘要的上限（字节）
@@ -569,6 +569,9 @@ ARCHIVE_FILE = "档案.md"
 def archive_path(name: str) -> Path:
     if not isinstance(name, str) or not NAME_RE.fullmatch(name):
         raise TicketError("项目名不合法：%r" % (name,))
+    bad = host.filename_problem(name)
+    if bad:
+        raise TicketError("项目名不合法：%r（%s）" % (name, bad))
     return config.projects_dir() / name / ARCHIVE_FILE
 
 
@@ -602,7 +605,7 @@ def _write_atomic(path: Path, text: str) -> None:
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(text)
-        os.replace(tmp, str(path))
+        host.replace(tmp, str(path))  # Windows 上目标正被打开时稍等重试
     except BaseException:
         try:
             os.unlink(tmp)
@@ -614,6 +617,9 @@ def _write_atomic(path: Path, text: str) -> None:
 def _check_name(name: str) -> None:
     if not isinstance(name, str) or not NAME_RE.fullmatch(name) or name == "none":
         raise TicketError("项目名不合法：%r（不能为空、不能以 . 或空白开头、不能含 / \\、最多 40 个字符）" % name)
+    bad = host.filename_problem(name)
+    if bad:
+        raise TicketError("项目名不合法：%r（%s）" % (name, bad))
 
 
 def create(name: str, keywords: List[str], dirs: List[str]) -> Path:

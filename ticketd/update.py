@@ -30,7 +30,7 @@ import urllib.request
 from pathlib import Path
 from typing import Optional
 
-from . import __version__, config, db, launcher, metrics, updsig
+from . import __version__, config, db, host, launcher, metrics, pkgfmt, updsig
 
 KIND = "update"  # events.kind；code 是下面 CODES 里的枚举
 CODES = {
@@ -146,7 +146,7 @@ def is_managed(repo: Optional[Path] = None) -> bool:
     repo = Path(repo or config.REPO).resolve()
     cur = current_link()
     try:
-        return cur.is_symlink() and cur.resolve() == repo and repo.parent == versions_dir().resolve()
+        return host.is_link(cur) and cur.resolve() == repo and repo.parent == versions_dir().resolve()
     except OSError:
         return False
 
@@ -158,7 +158,7 @@ def stale_code(repo: Optional[Path] = None) -> Optional[str]:
     cur = current_link()
     try:
         vd = versions_dir().resolve()
-        if repo.parent != vd or not cur.is_symlink():
+        if repo.parent != vd or not host.is_link(cur):
             return None
         target = cur.resolve()
         if target == repo or target.parent != vd or not (target / "bin" / "ticketd").is_file():
@@ -257,7 +257,9 @@ def disabled_reasons(repo: Optional[Path] = None, probe: bool = True) -> list:
     if not main_signers().is_file() or not backup_signers().is_file():
         why.append("没有信任的公钥（ticket update trust --main … --backup … --fingerprint … --backup-fingerprint …）")
     if not is_managed(repo):
-        why.append("不是受管安装（先执行 ticket update adopt）")
+        # 原生 Windows：重跑一行安装就会切到受管安装（openspec windows-self-update D9），不用记 adopt 这个命令
+        why.append("不是受管安装（重跑一次安装那一行，会切到自动更新）" if host.is_windows()
+                   else "不是受管安装（先执行 ticket update adopt）")
     if probe and not updsig.verify_available():
         why.append("系统的 ssh-keygen 不支持 -Y verify（需要 OpenSSH ≥ 8.1）")
     return why
@@ -682,8 +684,9 @@ def next_delay(every: Optional[int] = None, rand=random.uniform) -> float:
 
 
 # ---------- 解包和切换 ----------
-def extract(tgz: Path, dest: Path, prefix: str) -> None:
-    """只解普通文件和目录；拒绝绝对路径、..、链接和设备文件，所有成员都必须在 prefix/ 下。"""
+def extract(tgz: Path, dest: Path, prefix: str, skip: tuple = ()) -> None:
+    """只解普通文件和目录；拒绝绝对路径、..、链接和设备文件，所有成员都必须在 prefix/ 下。
+    skip：不解出的顶层目录（相对 prefix，如 "vendor/"）；这些成员照样做安全检查。"""
     if dest.exists():
         shutil.rmtree(str(dest))
     dest.mkdir(parents=True)
@@ -702,6 +705,9 @@ def extract(tgz: Path, dest: Path, prefix: str) -> None:
                     raise UpdateError("包里有不在 %s/ 下的文件：%r" % (prefix, name))
                 name = name[len(prefix) + 1:]
             if not name:
+                continue
+            if skip and (name + "/").startswith(skip) and not m.issym() and not m.islnk() and \
+                    (m.isdir() or m.isreg()):
                 continue
             target = (root / name).resolve()
             if root != target and root not in target.parents:
@@ -738,9 +744,12 @@ def unpack(tgz: Path, version: str) -> Path:
         raise UpdateError("%s 就是当前版本" % version)
     tmp = vd / (".%s.tmp-%d" % (version, os.getpid()))
     try:
-        extract(tgz, tmp, "larkyard-%s" % version)
+        # Windows 第一批不用打包的 bridge 和 Node 运行时（vendor/）；它们的文件名也可能是 Windows 建不出来的（设计 D7）
+        extract(tgz, tmp, "larkyard-%s" % version, skip=("vendor/",) if host.is_windows() else ())
         if not (tmp / "bin" / "ticketd").is_file() or not (tmp / "ticketd" / "launcher.py").is_file():
             raise UpdateError("包里缺 bin/ticketd 或 ticketd/launcher.py")
+        if host.is_windows() and not launcher.windows_capable(str(tmp)):
+            raise UpdateError("%s 不支持 Windows 上的受管安装（早于 Windows 自动更新的版本）" % version)
         if package_version(tmp) != version:
             raise UpdateError("包里的版本号 %r 和清单的 %s 不一致" % (package_version(tmp), version))
         if final.exists():
@@ -776,10 +785,32 @@ def prune(keep: int = KEEP_VERSIONS) -> list:
                   key=lambda p: p.stat().st_mtime, reverse=True)
     keepset = {p.name for p in dirs[:keep]} | {v for v in protect if v}
     removed = []
+    if host.is_windows():
+        return _prune_windows(vd, dirs, keepset)
     for p in dirs:
         if p.name not in keepset:
             shutil.rmtree(str(p), ignore_errors=True)
             removed.append(p.name)
+    return removed
+
+
+def _prune_windows(vd: Path, dirs: list, keepset: set) -> list:
+    """Windows 上版本目录里的文件可能正被占用（日志、__pycache__、杀毒扫描）：先改名成 .<版本>.trash-<pid>
+    （改不了就整个跳过、下次再删，绝不留下删了一半、还会被当成可切回版本的目录），再删；上次没删干净的残留这次接着删。"""
+    removed = []
+    for p in dirs:
+        if p.name in keepset:
+            continue
+        trash = vd / (".%s.trash-%d" % (p.name, os.getpid()))
+        try:
+            os.replace(str(p), str(trash))
+        except OSError:
+            continue
+        shutil.rmtree(str(trash), ignore_errors=True)
+        removed.append(p.name)
+    for p in vd.iterdir():
+        if p.name.startswith(".") and ".trash-" in p.name:
+            shutil.rmtree(str(p), ignore_errors=True)
     return removed
 
 
@@ -792,6 +823,9 @@ def install_launcher(src_root: Path) -> bool:
         compile(new, str(src), "exec")  # 新启动器本身有语法错误就不换
         if dst.is_file() and dst.read_bytes() == new:
             return False
+        if host.is_windows() and dst.is_file():
+            # Windows 的常驻外层每一轮跑这个文件：新的出错时它退回上一份（launcher.supervise 的 QUICK_LIMIT）
+            _atomic_copy(dst.read_bytes(), app_dir() / "launcher.prev.py")
         _atomic_copy(new, dst)
         return True
     except (OSError, SyntaxError, ValueError):
@@ -904,8 +938,9 @@ def confirm(con, version: Optional[str] = None, now: Optional[float] = None) -> 
     prune()
     pending_bridge = None
     try:  # 新版本带的 bridge 和在用的不同：只记下待生效，等每天的重启窗口换上（Larkyard 更新不重启 bridge）
-        from . import bridge
-        pending_bridge = bridge.note_pending(con)
+        if not host.is_windows():  # Windows 第一批仍用 npm 装的 bridge，不随版本换
+            from . import bridge
+            pending_bridge = bridge.note_pending(con)
     except Exception:
         pass
     event(con, "confirmed", "%s 自检通过%s%s" % (version, "，启动器已更新" if replaced else "",
@@ -1102,21 +1137,28 @@ class Updater:
         cur = current_version()
         if sched is not None:
             sched.update_hold = True
+        st = {"status": "confirmed", "version": version, "previous": cur, "switched_at": self.clock(),
+              "manual": True}
+        switched = False
         try:
-            launcher.switch(str(app_dir()), version)
+            # 切换和记状态在同一把锁里：Windows 上联接点分三步切，中途被打断由持锁的一方按状态补救（设计 D1）
+            with state_lock():
+                launcher.switch(str(app_dir()), version)
+                # current 已经切走：后面哪一步出错都要按新的 current 重启（不然守护进程挂着 update_hold 继续跑旧代码）
+                switched = self.restart = True
+                try:
+                    st.update(carried(read_state()))
+                    write_state(st)
+                except Exception as e:
+                    print("update: 手工切回后记录状态失败：%r" % (e,), flush=True)
         except (OSError, ValueError) as e:
+            if switched:
+                return True
             if sched is not None:
                 sched.update_hold = False
             event(self.con, "install_failed", "切回 %s 失败：%r" % (version, e), dedupe=False)
             return False
-        # current 已经切走：后面哪一步出错都要按新的 current 重启（不然守护进程挂着 update_hold 继续跑旧代码）
-        self.restart = True
         try:
-            st = {"status": "confirmed", "version": version, "previous": cur, "switched_at": self.clock(),
-                  "manual": True}
-            with state_lock():
-                st.update(carried(read_state()))
-                write_state(st)
             block_version(self.con, cur)  # 不再自动装回它，直到出现更高的版本
             event(self.con, "manual_rollback", "%s → %s" % (cur, version), dedupe=False)
         except Exception as e:
@@ -1196,7 +1238,7 @@ def _git(repo: Path, *args, binary: bool = False):
 
 def copy_tracked(repo: Path, dest: Path) -> None:
     """把克隆 HEAD 里的文件拷进版本目录：内容从 git 对象库取，不读工作树（标了 skip-worktree / assume-unchanged
-    的改动也收不进来）。工作树仍须干净，免得用户以为自己的本地改动被带上了。"""
+    的改动也收不进来）。工作树仍须干净，免得用户以为自己的本地改动被带上了。.cmd / .ps1 和发版包一样换成 CRLF。"""
     if _git(repo, "status", "--porcelain", "--untracked-files=no").strip():
         raise UpdateError("%s 有未提交的改动：先提交或还原，受管安装只收被跟踪、已提交的文件" % repo)
     entries = []
@@ -1216,7 +1258,7 @@ def copy_tracked(repo: Path, dest: Path) -> None:
     for path, mode, oid in entries:
         out = dest / path
         out.parent.mkdir(parents=True, exist_ok=True)
-        out.write_bytes(_git(repo, "cat-file", "blob", oid, binary=True))
+        out.write_bytes(pkgfmt.for_package(path, _git(repo, "cat-file", "blob", oid, binary=True)))
         os.chmod(str(out), 0o755 if mode == "100755" else 0o644)
 
 
@@ -1332,7 +1374,8 @@ def adopt(workspace: str = "", repo: Optional[Path] = None, run_install=_install
         if tmp.exists():
             shutil.rmtree(str(tmp), ignore_errors=True)
     _atomic_copy((vd / "ticketd" / "launcher.py").read_bytes(), app / "launcher.py")
-    launcher.switch(str(app), version)
+    with state_lock():  # 所有切换都在状态锁里（openspec windows-self-update D1）
+        launcher.switch(str(app), version)
     st = {"status": "confirmed", "version": version, "adopted_from": str(repo), "adopted_at": time.time(),
           "label": label, "service_env": svc_env}
     out = ["版本目录：%s" % vd, "启动器：%s" % (app / "launcher.py")]
@@ -1404,7 +1447,7 @@ def _undo_files(st: dict, repo: Path) -> Optional[str]:
 def undo_adopt(run_install=_install_sh) -> list:
     st = read_state()
     src = st.get("adopted_from")
-    if not src or not current_link().is_symlink():
+    if not src or not host.is_link(current_link()):
         raise UpdateError("不是由 ticket update adopt 转成的受管安装，没有可退回的克隆")
     repo = Path(src)
     if not (repo / "scripts" / "install.sh").is_file():
@@ -1442,22 +1485,24 @@ def _ts(t) -> str:
 
 
 def rollback_target() -> Optional[str]:
+    """手工切回的目标：上一个已确认版本，否则比当前低的最高版本目录。Windows 上只选支持 Windows 受管安装的版本（设计 D0）。"""
+    vd = versions_dir()
+    ok = (lambda v: launcher.windows_capable(str(vd / v))) if host.is_windows() else (lambda v: True)
     st = read_state()
     cur = current_version()
     prev = st.get("previous")
     try:
-        if prev and (versions_dir() / prev).is_dir() and updsig.cmp_version(prev, cur) < 0:
+        if prev and (vd / prev).is_dir() and updsig.cmp_version(prev, cur) < 0 and ok(prev):
             return prev  # 上一个已确认版本（只往低处切：手工切回之后 previous 是刚切走的高版本）
     except ValueError:
         pass
-    vd = versions_dir()
     if not vd.is_dir():
         return None
     others = [p.name for p in vd.iterdir() if p.is_dir() and not p.name.startswith(".") and p.name != cur]
     lower = []
     for v in others:
         try:
-            if updsig.cmp_version(v, cur) < 0:
+            if updsig.cmp_version(v, cur) < 0 and ok(v):
                 lower.append(v)
         except ValueError:
             continue  # 名字不是版本号的目录（手工备份之类）跳过，不连累其他候选
@@ -1579,6 +1624,12 @@ def command(con, a, workspace: str = "") -> str:
         busy = busy_reasons(con)
         if busy:
             raise UpdateError("现在不空闲（%s）：重装服务会打断它们，等结束后再执行" % "；".join(busy))
+        if host.is_windows():  # 原生 Windows：从更新源装签名包、改计划任务（openspec windows-self-update D9）
+            from . import winadopt
+            try:
+                return "\n".join(winadopt.undo(con) if a.undo else winadopt.adopt(con))
+            except winadopt.AdoptError as e:
+                raise UpdateError(str(e))
         if a.undo:
             return "\n".join(undo_adopt())
         return "\n".join(adopt(workspace))
