@@ -345,7 +345,7 @@ def adopt(con, repo: Optional[Path] = None, profile: str = "", ops: Optional[Ops
     if not host.is_windows():
         raise AdoptError("这是原生 Windows 的切换；macOS / Linux 用 ticket update adopt")
     repo = Path(repo or config.REPO).resolve()
-    if adopted() and repo.parent == update.versions_dir().resolve():
+    if adopted():  # 从受管安装或原来的克隆里再跑（重跑安装命令、克隆里的 ticket enroll）：都不再切
         return ["已经是受管安装（自动更新）：%s" % update.current_version()]
     why = blockers()
     if why:

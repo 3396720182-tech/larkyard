@@ -98,7 +98,8 @@ def _windows_ssh_keygen() -> str:
 def ssh_keygen() -> str:
     from . import host
     if host.is_windows():
-        return _windows_ssh_keygen() or "ssh-keygen.exe"
+        # 一个都没有：返回系统 OpenSSH 的固定路径（不存在，验签如实失败），绝不交给 PATH 去找同名程序
+        return _windows_ssh_keygen() or _windows_ssh_keygen_candidates()[-1]
     # 系统自带的优先：不按 PATH 找，免得 PATH 前面的目录里放一个假的 ssh-keygen 就能「验过」
     for p in ("/usr/bin/ssh-keygen", "/bin/ssh-keygen"):
         if os.path.isfile(p) and os.access(p, os.X_OK):
@@ -157,8 +158,11 @@ def fingerprint(pubkey: str) -> str:
     with tempfile.TemporaryDirectory(prefix="larkyard-fp-") as d:
         p = Path(d) / "key.pub"
         p.write_text(parse_pubkey(pubkey) + "\n", encoding="utf-8")
-        out = subprocess.run([ssh_keygen(), "-l", "-E", "sha256", "-f", str(p)], capture_output=True, text=True,
-                             timeout=30)
+        try:
+            out = subprocess.run([ssh_keygen(), "-l", "-E", "sha256", "-f", str(p)], capture_output=True, text=True,
+                                 timeout=30)
+        except (OSError, subprocess.SubprocessError) as e:
+            raise ValueError("算不出公钥指纹：运行 ssh-keygen 失败（%s）" % e)
     fields = out.stdout.split()
     if out.returncode != 0 or len(fields) < 2 or not fields[1].startswith("SHA256:"):
         raise ValueError("算不出公钥指纹：%s" % (out.stderr.strip() or out.stdout.strip()))

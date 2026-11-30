@@ -134,3 +134,7 @@
 - **D10 没有在 CI 上试**（CI 的 Windows 任务按 `TICKETD_WIN_SANDBOX=off` 跑，不装 srt 的系统账户）：留给真机验收 8.2。如果 srt 授予的读权限不覆盖新解出的版本目录，现象是 worker 里执行 `ticket report` 报找不到文件或没有权限；退路按 D10。
 - **`ticket doctor` 的「主会话约定不一致」提示**在 Windows 上给出能在 PowerShell 里直接粘贴的命令（经 Git Bash 跑 `setup-workspace.sh`）。
 
+- **代码审查补的三处**（独立审查代理，2026-11-30）：
+  - `launcher.switch` 第 3 步改名失败时把旧链接改回 `current`。否则守护进程里的安装或手工切回失败后，`current` 要等到下一轮启动器补救才回来。
+  - Windows 上一个固定位置都找不到 `ssh-keygen` 时，返回系统 OpenSSH 的固定路径，验签如实失败，不再用裸名交给 PATH 去找。
+  - 已经是受管安装时，`adopt` 从哪里跑都直接返回。以前从原来的克隆里跑会重新走一遍切换，失败时会把服务退回克隆装法。

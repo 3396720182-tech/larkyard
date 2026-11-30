@@ -190,9 +190,20 @@ def switch(app, version):
             if os.path.lexists(p):
                 _rmlink(p)
         _mklink(app, version, new)
-        if os.path.lexists(cur):
+        moved = os.path.lexists(cur)
+        if moved:
             os.rename(cur, old)
-        os.rename(new, cur)
+        try:
+            os.rename(new, cur)
+        except OSError:
+            # 第 3 步失败（被占用等）：把旧的改回 current，不让 current 在下一轮启动器补救之前一直不在
+            try:
+                if moved and not os.path.lexists(cur):
+                    os.rename(old, cur)
+                _rmlink(new)
+            except OSError:
+                pass  # 还是不行：留给 heal_current
+            raise
         try:
             _rmlink(old)
         except OSError:

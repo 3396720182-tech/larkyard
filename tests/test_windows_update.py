@@ -106,6 +106,21 @@ class JunctionSwitchTest(WinBase):
             launcher.switch(str(self.app), "0.3.1")
         self.assertEqual(self.target(), "0.3.0")
 
+    def test_failed_last_rename_puts_current_back(self):
+        """第 3 步（new 改名为 current）失败（比如杀毒软件占着）：把旧的改回 current，不留 current 不在的空窗。"""
+        make_version(self.app, "0.3.1")
+        real, calls = os.rename, []
+
+        def flaky(src, dst):
+            calls.append((src, dst))
+            if os.path.basename(str(src)).startswith("current.new-"):
+                raise PermissionError(13, "in use")
+            return real(src, dst)
+        with win_launcher(), mock.patch.object(os, "rename", flaky), self.assertRaises(PermissionError):
+            launcher.switch(str(self.app), "0.3.1")
+        self.assertEqual(self.target(), "0.3.0")
+        self.assertEqual(self.leftovers(), [])
+
     def test_rejects_backslash_version(self):
         with win_launcher(), self.assertRaises(ValueError):
             launcher.switch(str(self.app), "..\\x")
@@ -620,8 +635,11 @@ class SshKeygenWindowsTest(unittest.TestCase):
         os.environ["SystemRoot"] = str(self.tmp / "win")
         with on_windows(), mock.patch.object(updsig, "_windows_ssh_keygen_candidates",
                                              lambda: [str(self.tmp / "none.exe")]):
-            self.assertEqual(updsig.ssh_keygen(), "ssh-keygen.exe")
+            exe = updsig.ssh_keygen()
+            self.assertEqual(exe, str(self.tmp / "none.exe"))  # 最后一个固定候选（系统 OpenSSH），不按 PATH 找
             self.assertFalse(updsig.verify_available())
+            with self.assertRaises(ValueError):
+                updsig.fingerprint(updsig.PROBE_KEY)  # 找不到 ssh-keygen：如实报错，不是崩
 
 
 # ---------- 服务布局 ----------
@@ -762,6 +780,13 @@ class AdoptTest(TicketdTestCase):
             # 再跑一次（重跑安装命令）：不再切
             again = winadopt.adopt(self.con, repo=update.current_link().resolve(), ops=FakeOps())
         self.assertTrue(again[0].startswith("已经是受管安装"))
+        # 从原来的克隆里再跑（克隆里的 ticket update adopt / ticket enroll）：也不再切，不动受管安装
+        ops2 = FakeOps(fail="heartbeat")
+        with on_windows(ssh=True):
+            again = winadopt.adopt(self.con, repo=self.repo, ops=ops2)
+        self.assertTrue(again[0].startswith("已经是受管安装"), again)
+        self.assertEqual(ops2.calls, [])
+        self.assertEqual(update.read_state().get("adopted_from"), str(self.repo))
 
     def test_failure_rolls_back_everything(self):
         from ticketd import winadopt
