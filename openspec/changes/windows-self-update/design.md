@@ -83,8 +83,8 @@
 4. 停旧托管进程（`winsvc.stop`），拿得到 `daemon.lock` 才算旧守护进程退出（最多 90 秒）。
 5. `service.env` 的 PATH 和用户 PATH：去掉克隆的 `bin`，`current\bin` 放最前（`wininstall.service_path` 加受管模式）；计划任务改跑外层启动器，工作目录 `~/.ticketd/app`；主会话约定里的 `<克隆>/bin/ticket`（`C:/…`、`C:\…` 两种写法）改成 `current` 的路径（`update._rewrite`）。
 6. 启动，90 秒内要有新心跳，且跑的是 `current` 指向的版本。
-7. 重启 bridge：bridge 只在 `start` 时把**当前进程的** PATH 写进它的启动脚本，而 `ticket enroll` / `adopt` 是在旧 PATH 的窗口里跑的，改注册表、广播都改不到这个进程。所以显式构造新 PATH（同第 5 步）传给 `lark-channel-bridge start`，不用继承来的。
-- 任何一步失败（含 Ctrl-C）按 `done` 倒序退回：计划任务、PATH、`service.env`、主会话约定放回，重新起克隆的托管进程；这次建的 `current` 和 `launcher.py` 撤掉（版本目录留着）。
+7. 重启 bridge：bridge 只在 `start` 时把**当前进程的** PATH 写进它的启动脚本，而 `ticket enroll` / `adopt` 是在旧 PATH 的窗口里跑的，改注册表、广播都改不到这个进程。所以显式构造新 PATH（同第 5 步）传给 `lark-channel-bridge start`，不用继承来的。**这一步失败只告警、不退回**：真机上 npm 装的 bridge 会因为和本变更无关的原因起不来（2026-11-30 一台公司电脑重跑安装时 `start` 退出码 1）；主会话约定里写的是 `current` 的绝对路径，bridge 沿用旧 PATH 时 `ticket` 照样指向受管安装，为它退回整个切换反而让电脑卡在克隆装法上。告警里给出 bridge 日志位置，`doctor` 单列。
+- 第 1～6 步任何一步失败（含 Ctrl-C）按 `done` 倒序退回：计划任务、PATH、`service.env`、主会话约定放回，重新起克隆的托管进程；这次建的 `current` 和 `launcher.py` 撤掉（版本目录留着）。
 - `ticket update adopt --undo`（Windows）：有 `running` 的工单或克隆目录不在了就不动；否则按备份改回克隆装法（含第 7 步的 bridge），删 `current` 和启动器，记 `unadopted`。
 
 ### D10 worker 沙箱里执行 `ticket`
@@ -94,7 +94,7 @@
 
 ### D11 `ticket update` 在 Windows 上放开
 
-- `status / check / trust / hold / resume / rollback / adopt [--undo]` 可用（worker 里照旧只能 `status`、`check`）；`ticket doctor` 的自动更新一项在 Windows 上照常显示。
+- `status / check / trust / hold / resume / rollback / adopt [--undo]` 可用（worker 里照旧只能 `status`、`check`）；`ticket doctor` 的自动更新一项在 Windows 上照常显示；克隆装法上「不是受管安装」的提示在 Windows 上改成「重跑一次安装那一行」（现在提示的 `ticket update adopt` 在 Windows 上还不能用）。`doctor` 在 Windows 上给的修复命令要能在 PowerShell 里直接跑（现在「主会话约定不一致」提示的是 `scripts/setup-workspace.sh`，PowerShell 里跑不了）。
 - bridge 相关仍报「暂不支持」：`update.confirm` 在 Windows 上不调 `bridge.note_pending`，`bootstrap` 不装 Node 运行时、不建 `bridge/current`，`update.prune` 不看 bridge。
 
 ## Risks / Trade-offs

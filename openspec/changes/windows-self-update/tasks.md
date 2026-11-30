@@ -31,12 +31,12 @@
 
 - [ ] 5.1 `bootstrap` 的 Windows 分支：不装 Node 运行时、不建 `bridge/current`；`update.confirm` 在 Windows 上不调 `bridge.note_pending`
 - [ ] 5.2 从更新源装受管安装（入网电脑）：单独的取包函数（复用换钥 / 暂停 / 验签 / 格式检查，序号允许相等，不低于 `WINDOWS_MIN`，不写 `update.pending`）→ `bootstrap.install(update_url=False)`
-- [ ] 5.3 切换函数（D9，复用 `migrate.py` 骨架，记录在 `migrate/windows-adopt.json`）：前提检查、备份、停旧托管进程、计划任务和启动文件夹快捷方式改指外层启动器（工作目录 `~/.ticketd/app`）、用户 PATH 和 `service.env` 去掉克隆 `bin`、主会话约定、启动并确认心跳、用显式构造的 PATH 执行 bridge start；每步记 `done`，失败倒序退回
+- [ ] 5.3 切换函数（D9，复用 `migrate.py` 骨架，记录在 `migrate/windows-adopt.json`）：前提检查、备份、停旧托管进程、计划任务和启动文件夹快捷方式改指外层启动器（工作目录 `~/.ticketd/app`）、用户 PATH 和 `service.env` 去掉克隆 `bin`、主会话约定、启动并确认心跳、用显式构造的 PATH 执行 bridge start（失败只告警，不退回）；第 1～6 步每步记 `done`，失败倒序退回
 - [ ] 5.4 三个入口：`winsetup` 服务那一步、`ticket enroll` 成功之后、`ticket update adopt`；`adopt --undo`
 - [ ] 5.5 `bootstrap.ps1`：默认分支 `main`，旧分支干净时切过去；`LARKYARD_ENROLL`（完整入网参数）传给 `winsetup`；`winsetup` 顺序改为认主人 → 入网 → 切受管
 - [ ] 5.6 先在 windows-latest 上用真实 srt 试：`srt windows-install` 授予的读权限是否覆盖新解出的版本目录；不覆盖就按 D10 的退路补；`console` / `diag` 禁读不变
-- [ ] 5.7 `cli.py`：Windows 上放开 `update`，bridge 相关仍报暂不支持；`doctor` 的自动更新一项
-- [ ] 5.8 单测：切换每一步失败都退回到逐字节相同的服务定义、PATH、主会话约定；有工单在跑不切；通道版本低于门槛不切；`--undo` 后再切不拉黑；worker / `LARK_CHANNEL=1` 拒绝；macOS / Linux 的 golden 不变
+- [ ] 5.7 `cli.py`：Windows 上放开 `update`，bridge 相关仍报暂不支持；`doctor` 的自动更新一项（克隆装法提示「重跑安装那一行」）；`doctor` 在 Windows 上给的修复命令能在 PowerShell 里直接跑
+- [ ] 5.8 单测：bridge start 失败时切换保留、只告警；切换第 1～6 步每一步失败都退回到逐字节相同的服务定义、PATH、主会话约定；有工单在跑不切；通道版本低于门槛不切；`--undo` 后再切不拉黑；worker / `LARK_CHANNEL=1` 拒绝；macOS / Linux 的 golden 不变
 
 ## 6. CI（windows-latest）
 
