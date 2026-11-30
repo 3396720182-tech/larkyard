@@ -56,7 +56,7 @@ class FakeRunner:
 class WinSetupTest(TicketdTestCase):
     def setUp(self):
         super().setUp()
-        for k in ("LARK_CHANNEL", "LARK_CHANNEL_PROFILE", "LARKYARD_OWNER", "LARKYARD_ALLOW_LOOPBACK",
+        for k in ("LARK_CHANNEL", "LARK_CHANNEL_PROFILE", "LARKYARD_OWNER", "LARKYARD_ALLOW_LOOPBACK", "LARKYARD_ENROLL",
                   "LARKYARD_WORKSPACE", "TICKETD_WIN_SANDBOX") + ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN",
                                                                   "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX"):
             os.environ.pop(k, None)
@@ -266,6 +266,76 @@ class WinSetupTest(TicketdTestCase):
             self.assertIsNone(winsetup.claude_logged_in(lambda a, **k: subprocess.CompletedProcess(a, 1, "nope", "")))
             self.assertTrue(winsetup.claude_logged_in(
                 lambda a, **k: subprocess.CompletedProcess(a, 0, '{"loggedIn": true}', "")))
+
+    def test_enroll_then_adopt_in_order(self):
+        """给了入网参数：认主人之后在同一个窗口里入网（不让入网命令自己切），接着切到自动更新，最后自检。"""
+        from ticketd import console, update, winadopt
+        os.environ["LARKYARD_OWNER"] = "ou_owner"
+        os.environ["LARKYARD_ENROLL"] = "https://console.example LY-AAAA-BBBB-CCCC --release-key SHA256:a --backup-key SHA256:b"
+        state = {"enrolled": False}
+        steps = []
+
+        class R(FakeRunner):
+            def __call__(s, argv, **kw):
+                if "enroll" in [str(a) for a in argv]:
+                    state["enrolled"] = True
+                    steps.append(("enroll", [str(a) for a in argv], kw.get("env", {}).get("LARKYARD_NO_ADOPT")))
+                if str(argv[:1][0]) == "lark-channel-bridge" and "start" in argv:
+                    steps.append(("bridge",))
+                if [str(a) for a in argv][-1:] == ["doctor"]:
+                    steps.append(("doctor",))
+                return FakeRunner.__call__(s, argv, **kw)
+
+        def adopt(con):
+            steps.append(("adopt",))
+            return ["✅ 已切到自动更新", "⚠️ bridge 没重启成（退出码 1）"]
+        with mock.patch.object(console, "enrolled", lambda: state["enrolled"]), \
+                mock.patch.object(update, "source", lambda: ("https://console.example/api/v1/updates", True)), \
+                mock.patch.object(winadopt, "adopt", adopt), mock.patch.object(winadopt, "adopted", lambda: False):
+            rc, out, ws = self.run_setup(R(self))
+        self.assertEqual([s[0] for s in steps], ["bridge", "enroll", "adopt", "doctor"], out)
+        self.assertEqual(steps[1][1][-7:], ["enroll", "https://console.example", "LY-AAAA-BBBB-CCCC", "--release-key",
+                                            "SHA256:a", "--backup-key", "SHA256:b"])
+        self.assertEqual(steps[1][2], "1")
+        self.assertEqual(rc, 1)  # bridge 没重启成算一件没完成的事（只告警，切换本身成功了）
+        self.assertIn("切到自动更新", out)
+
+    def test_adopt_failure_keeps_clone_and_warns(self):
+        from ticketd import update, winadopt
+        os.environ["LARKYARD_OWNER"] = "ou_owner"
+
+        def adopt(con):
+            raise winadopt.AdoptError("通道上的 0.3.15 还不支持 Windows 自动更新")
+        with mock.patch.object(update, "source", lambda: ("https://c/api/v1/updates", True)), \
+                mock.patch.object(winadopt, "adopt", adopt), mock.patch.object(winadopt, "adopted", lambda: False):
+            rc, out, ws = self.run_setup(FakeRunner(self))
+        self.assertEqual(rc, 1)
+        self.assertIn("还没切到自动更新：通道上的 0.3.15 还不支持", out)
+        self.assertEqual(self.installed, [True])
+
+    def test_not_enrolled_stays_on_clone_quietly(self):
+        os.environ["LARKYARD_OWNER"] = "ou_owner"
+        rc, out, ws = self.run_setup(FakeRunner(self))
+        self.assertEqual(rc, 0, out)
+        self.assertIn("没入网控制台，保持从克隆运行", out)
+        self.assertIn("以后更新：重跑同一行安装命令", out)
+
+    def test_rerun_after_adopt_keeps_managed_service(self):
+        """已经切到自动更新：重跑一行安装不能把服务改回克隆；bridge 的 PATH 和自检用受管安装的路径。"""
+        from ticketd import update, winadopt
+        os.environ["LARKYARD_OWNER"] = "ou_owner"
+        r = FakeRunner(self)
+        with mock.patch.object(winadopt, "adopted", lambda: True), \
+                mock.patch.object(update, "current_version", lambda: "0.3.16"):
+            rc, out, ws = self.run_setup(r)
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self.installed, [])
+        self.assertIn("已是受管安装（自动更新，当前 0.3.16），跳过", out)
+        start = next(c for c in r.calls if c[0][:2] == ["lark-channel-bridge", "start"])
+        path = start[1]["env"]["PATH"].split(os.pathsep)
+        self.assertEqual(path[0], str(update.current_link() / "bin"))
+        self.assertNotIn(str(REPO / "bin"), path)
+        self.assertIn("以后有新版本会在空闲时自动换上", out)
 
     def test_service_path_dedups_case_insensitively(self):
         from ticketd import winsetup

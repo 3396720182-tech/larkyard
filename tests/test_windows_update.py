@@ -35,6 +35,10 @@ LAUNCHER = (REPO / "ticketd" / "launcher.py").read_text(encoding="utf-8")
 OLD_LAUNCHER = LAUNCHER.replace("WINDOWS_MANAGED = 1", "")
 
 
+MOCKED = unittest.skipIf(WIN, "mock 出来的 Windows 分支（联接点用符号链接代替、POSIX 路径）；真 Windows 上跑 "
+                                "Win32SelfUpdateTest 和 CI 的自动更新演练")
+
+
 def on_windows(ssh=False):
     """ssh=True：验签照样用本机的 ssh-keygen（Windows 的固定候选在这里不存在）。"""
     p = mock.patch.object(host, "system", lambda: "windows")
@@ -86,6 +90,7 @@ class WinBase(TicketdTestCase):
 
 
 # ---------- 启动器：切换和补救 ----------
+@MOCKED
 class JunctionSwitchTest(WinBase):
     def test_three_step_switch_leaves_nothing_behind(self):
         make_version(self.app, "0.3.1")
@@ -157,6 +162,7 @@ class JunctionSwitchTest(WinBase):
         self.assertFalse(os.path.lexists(str(self.app / "current")))
 
 
+@MOCKED
 class DecideWindowsTest(WinBase):
     def probation(self, **kw):
         make_version(self.app, "0.3.1")
@@ -218,6 +224,7 @@ class DecideWindowsTest(WinBase):
 
 
 # ---------- 启动器：看门狗、一轮、常驻外层 ----------
+@MOCKED
 class WatchdogWindowsTest(WinBase):
     def setUp(self):
         super().setUp()
@@ -286,6 +293,7 @@ class WatchdogWindowsTest(WinBase):
             self.assertEqual(launcher.once(str(self.app), str(self.home), popen=lambda *a, **k: self.fail()), 1)
 
 
+@MOCKED
 class SuperviseTest(WinBase):
     def setUp(self):
         super().setUp()
@@ -372,6 +380,7 @@ class SuperviseTest(WinBase):
 
 
 # ---------- update / bootstrap 的 Windows 分支 ----------
+@MOCKED
 class UpdateWindowsTest(WinBase):
     def tgz(self, version, launcher_text=LAUNCHER, extra=None):
         files = {"ticketd/launcher.py": launcher_text, "ticketd/daemon.py": ""}
@@ -512,6 +521,68 @@ class PkgFmtTest(unittest.TestCase):
         self.assertEqual(pkgfmt.windows_problems(paths), [])
 
 
+def _git(repo, *args):
+    env = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.com", GIT_COMMITTER_NAME="t",
+               GIT_COMMITTER_EMAIL="t@example.com")
+    return subprocess.run(["git", "-C", str(repo)] + list(args), check=True, capture_output=True, env=env).stdout
+
+
+class OnePackageTest(unittest.TestCase):
+    """同一个包给所有平台：.cmd / .ps1 在包里是 CRLF；仓库文件名 Windows 建不出来就不发，vendor/ 只告警。"""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp()).resolve()
+        self.addCleanup(shutil.rmtree, str(self.tmp), True)
+        self.repo = self.tmp / "repo"
+        (self.repo / "bin").mkdir(parents=True)
+        _git(self.repo, "init", "-q")
+        _git(self.repo, "config", "core.autocrlf", "false")
+        (self.repo / "bin" / "ticket.cmd").write_bytes(b"@echo off\nrem x\n")
+        (self.repo / "bin" / "ticket").write_bytes(b"#!/bin/sh\necho\n")
+        _git(self.repo, "add", "-A")
+        _git(self.repo, "commit", "-qm", "x")
+        sys.path.insert(0, str(REPO / "scripts"))
+        import release
+        self.release = release
+
+    def members(self, data: bytes) -> dict:
+        with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tf:
+            return {m.name: tf.extractfile(m).read() for m in tf.getmembers() if m.isreg()}
+
+    def test_cmd_files_are_crlf_and_deterministic(self):
+        a = self.release.build_package(self.repo, "HEAD", "0.3.16", 0)
+        b = self.release.build_package(self.repo, "HEAD", "0.3.16", 0)
+        self.assertEqual(a, b)
+        m = self.members(a)
+        self.assertEqual(m["larkyard-0.3.16/bin/ticket.cmd"], b"@echo off\r\nrem x\r\n")
+        self.assertEqual(m["larkyard-0.3.16/bin/ticket"], b"#!/bin/sh\necho\n")
+
+    def test_windows_illegal_repo_path_blocks_release(self):
+        (self.repo / "aux.txt").write_text("x")
+        _git(self.repo, "add", "-A")
+        _git(self.repo, "commit", "-qm", "y")
+        with self.assertRaises(self.release.ReleaseError) as e:
+            self.release.build_package(self.repo, "HEAD", "0.3.16", 0)
+        self.assertIn("aux.txt", str(e.exception))
+
+    def test_vendor_problem_only_warns(self):
+        f = self.tmp / "x.js"
+        f.write_text("1")
+        err = io.StringIO()
+        with mock.patch.object(sys, "stderr", err):
+            data = self.release.build_package(self.repo, "HEAD", "0.3.16", 0,
+                                              extra=[("vendor/bridge/node_modules/a:b.js", "100644", f)])
+        self.assertIn("larkyard-0.3.16/vendor/bridge/node_modules/a:b.js", self.members(data))
+        self.assertIn("vendor/bridge/node_modules/a:b.js", err.getvalue())
+
+    def test_copy_tracked_matches_package(self):
+        dest = self.tmp / "vd"
+        update.copy_tracked(self.repo, dest)
+        self.assertEqual((dest / "bin" / "ticket.cmd").read_bytes(), b"@echo off\r\nrem x\r\n")
+        self.assertEqual((dest / "bin" / "ticket").read_bytes(), b"#!/bin/sh\necho\n")
+
+
+@MOCKED
 class SshKeygenWindowsTest(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
@@ -554,6 +625,7 @@ class SshKeygenWindowsTest(unittest.TestCase):
 
 
 # ---------- 服务布局 ----------
+@MOCKED
 class LayoutTest(TicketdTestCase):
     def test_managed_task_runs_launcher_from_app_dir(self):
         from ticketd import wininstall
@@ -618,6 +690,7 @@ class FakeOps:
         return self.bridge
 
 
+@MOCKED
 class AdoptTest(TicketdTestCase):
     def setUp(self):
         super().setUp()
@@ -755,6 +828,54 @@ class AdoptTest(TicketdTestCase):
         self.assertTrue(any(l.startswith("✅") for l in out), out)
 
 
+@unittest.skipUnless(WIN, "真调 Windows 接口：只在原生 Windows（CI 的 windows-latest）上跑")
+class Win32SelfUpdateTest(TicketdTestCase):
+    def setUp(self):
+        super().setUp()
+        self.app = update.app_dir()
+        self.app.mkdir(parents=True)
+        for v in ("0.3.0", "0.3.1"):
+            make_version(self.app, v)
+
+    def test_junction_switch_heal_and_remove(self):
+        launcher.switch(str(self.app), "0.3.0")
+        cur = self.app / "current"
+        self.assertTrue(host.is_link(cur))
+        self.assertFalse(os.path.islink(str(cur)))  # 联接点，不是符号链接（普通用户建不了符号链接）
+        self.assertTrue((cur / "bin" / "ticketd").is_file())
+        launcher.switch(str(self.app), "0.3.1")
+        self.assertEqual(os.path.basename(os.path.realpath(str(cur))), "0.3.1")
+        self.assertEqual([n for n in os.listdir(str(self.app)) if n.startswith("current.")], [])
+        update.write_state({"status": "confirmed", "version": "0.3.1"})
+        self.assertTrue(update.is_managed(self.app / "versions" / "0.3.1"))
+        os.rename(str(cur), str(self.app / "current.old-1"))
+        self.assertTrue(launcher.heal_current(str(self.app)))
+        self.assertEqual(os.path.basename(os.path.realpath(str(cur))), "0.3.1")
+        launcher._rmlink(str(cur))
+        self.assertFalse(os.path.lexists(str(cur)))
+        self.assertTrue((self.app / "versions" / "0.3.1" / "bin" / "ticketd").is_file())  # 目标没被删
+
+    def test_clocks(self):
+        bt = launcher.boot_time()
+        self.assertIsNotNone(bt)
+        self.assertLess(bt, time.time())
+        a = launcher.unbiased_clock()
+        time.sleep(0.05)
+        self.assertGreater(launcher.unbiased_clock(), a)
+
+    def test_ticket_cmd_pins_real_version_dir(self):
+        """bin\\ticket.cmd 经过联接点运行时，sys.path 里放的是真实的版本目录。"""
+        launcher.switch(str(self.app), "0.3.0")
+        cmd = (REPO / "bin" / "ticket.cmd").read_text(encoding="ascii")
+        code = cmd.split('-c "', 1)[1].split('"', 1)[0].replace("from ticketd.cli import main; sys.exit(main())",
+                                                                  "print(sys.path[0])")
+        out = subprocess.run([sys.executable, "-c", code, str(self.app / "current" / "bin" / "..")],
+                             capture_output=True, text=True)
+        self.assertEqual(os.path.normcase(out.stdout.strip()),
+                         os.path.normcase(os.path.realpath(str(self.app / "versions" / "0.3.0"))))
+
+
+@MOCKED
 class CliWindowsTest(TicketdTestCase):
     def test_update_status_allowed_on_windows(self):
         from ticketd import cli
