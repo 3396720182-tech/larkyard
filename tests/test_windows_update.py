@@ -572,6 +572,7 @@ class OnePackageTest(unittest.TestCase):
         self.assertEqual(m["larkyard-0.3.16/bin/ticket.cmd"], b"@echo off\r\nrem x\r\n")
         self.assertEqual(m["larkyard-0.3.16/bin/ticket"], b"#!/bin/sh\necho\n")
 
+    @unittest.skipIf(WIN, "Windows 上本来就建不出 aux.txt（git add 失败），这条只在别的系统上验发版会挡住")
     def test_windows_illegal_repo_path_blocks_release(self):
         (self.repo / "aux.txt").write_text("x")
         _git(self.repo, "add", "-A")
@@ -899,9 +900,37 @@ class Win32SelfUpdateTest(TicketdTestCase):
         self.assertEqual(os.path.normcase(out.stdout.strip()),
                          os.path.normcase(os.path.realpath(str(self.app / "versions" / "0.3.0"))))
 
+    def test_ticket_cmd_survives_its_own_removal(self):
+        """`ticket update adopt --undo` 会撤掉 current，正在跑的 bin\\ticket.cmd 随之消失：退出码照样是 Python 的，
+        不能变成 cmd 再读下一行时的「The system cannot find the path specified」和 1。"""
+        root = self.tmp / "gone"
+        (root / "bin").mkdir(parents=True)
+        (root / "ticketd").mkdir()
+        shutil.copy2(str(REPO / "bin" / "ticket.cmd"), str(root / "bin" / "ticket.cmd"))
+        (root / "ticketd" / "__init__.py").write_text("")
+        (root / "ticketd" / "cli.py").write_text(
+            "import os, sys\n"
+            "def main():\n"
+            "    os.remove(os.path.join(os.path.dirname(__file__), '..', 'bin', 'ticket.cmd'))\n"
+            "    return 3\n", encoding="utf-8")
+        env = dict(os.environ, TICKETD_PYTHON=sys.executable)
+        p = subprocess.run([str(root / "bin" / "ticket.cmd"), "x"], capture_output=True, text=True, env=env)
+        self.assertFalse((root / "bin" / "ticket.cmd").exists())
+        self.assertEqual(p.returncode, 3, p.stderr)
+        self.assertNotIn("cannot find", p.stderr + p.stdout)
+
 
 @MOCKED
 class CliWindowsTest(TicketdTestCase):
+    def test_cmd_entries_run_and_exit_on_one_line(self):
+        """bin\\*.cmd 起 Python 和退出写在同一行（真机上的行为见 Win32SelfUpdateTest）。"""
+        for name in ("ticket.cmd", "ticketd.cmd"):
+            lines = (REPO / "bin" / name).read_bytes().decode("ascii").split("\r\n")
+            runs = [l for l in lines if " -c " in l]
+            self.assertEqual(len(runs), 2, name)
+            self.assertTrue(all(l.endswith(" %* & exit /b") for l in runs), runs)
+            self.assertFalse(any(l.startswith("exit /b") for l in lines), name)
+
     def test_update_status_allowed_on_windows(self):
         from ticketd import cli
         os.environ["TICKETD_UPDATE_URL"] = "file:///nowhere"

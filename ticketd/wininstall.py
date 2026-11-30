@@ -34,7 +34,7 @@ class InstallError(Exception):
 
 
 class Layout:
-    """服务跑哪份代码。managed=False：克隆装法（repo 里的 winsvc）；True：受管安装（app\launcher.py + current）。"""
+    """服务跑哪份代码。managed=False：克隆装法（repo 里的 winsvc）；True：受管安装（app\\launcher.py + current）。"""
 
     def __init__(self, managed: bool = False, repo: Optional[Path] = None):
         from . import update
