@@ -138,3 +138,6 @@
   - `launcher.switch` 第 3 步改名失败时把旧链接改回 `current`。否则守护进程里的安装或手工切回失败后，`current` 要等到下一轮启动器补救才回来。
   - Windows 上一个固定位置都找不到 `ssh-keygen` 时，返回系统 OpenSSH 的固定路径，验签如实失败，不再用裸名交给 PATH 去找。
   - 已经是受管安装时，`adopt` 从哪里跑都直接返回。以前从原来的克隆里跑会重新走一遍切换，失败时会把服务退回克隆装法。
+- **退回时 `current` 晚十几秒再撤**（CI 真机演练发现）：`ticket update adopt --undo` 一般是经 `current\bin\ticket.cmd` 跑的。cmd 在 Python 退出后还要再读一次这个批处理文件，当场撤掉 `current` 会让它报「The batch file cannot be found.」，退出码变成 1（退回本身是成功的）。同一行里写 `& exit /b` 也没用，`exit /b` 同样要读文件。
+  - 现在退回时先把状态写成 `unadopted`，另起一个脱离窗口的进程，等 15 秒后在状态锁里撤 `current`；状态已经不是 `unadopted` 就不动。
+  - 这期间 `adopted()` 已经返回假；这期间再切换，会先撤掉残留的 `current`，再按全新切换来。

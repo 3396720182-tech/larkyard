@@ -184,8 +184,8 @@ def main() -> int:
 
     say("5. 退回克隆装法")
     out = ticket("update", "adopt", "--undo")
-    if os.path.lexists(str(cur)):
-        fail("--undo 后 current 还在")
+    # current 由退回时另起的进程十几秒后撤（这条命令就是经 current\bin\ticket.cmd 跑的）
+    wait("--undo 后撤掉 current", lambda: not os.path.lexists(str(cur)), 90)
     if "ticketd.winsvc" not in task_args():
         fail("计划任务没改回克隆：%s" % task_args())
     hb0 = config.heartbeat_path().stat().st_mtime

@@ -57,8 +57,9 @@ def write_record(rec: dict) -> None:
 
 
 def adopted() -> bool:
-    """这台电脑已经是 adopt 过来的受管安装（current 在、状态里记着从哪个克隆来的）。"""
-    return host.is_link(update.current_link()) and bool(update.read_state().get("adopted_from"))
+    """这台电脑已经是 adopt 过来的受管安装（current 在、状态里记着从哪个克隆来的，而且不是刚退回：退回后 current 会再留十几秒）。"""
+    st = update.read_state()
+    return host.is_link(update.current_link()) and bool(st.get("adopted_from")) and st.get("status") != "unadopted"
 
 
 # ---------- 前提 ----------
@@ -267,6 +268,19 @@ def _daemon_lock_free() -> bool:
     return not winsvc._daemon_running()
 
 
+REMOVE_CURRENT_DELAY = 15
+
+
+def remove_current_if_unadopted() -> bool:
+    """退回克隆装法之后撤掉 current（状态还是 unadopted 才撤：这期间又切回受管安装就不动）。返回是否撤了。"""
+    with update.state_lock():
+        cur = update.current_link()
+        if update.read_state().get("status") != "unadopted" or not os.path.lexists(str(cur)):
+            return False
+        launcher._rmlink(str(cur))
+        return True
+
+
 class Ops:
     """和系统打交道的几步，测试里换成假的。"""
 
@@ -302,6 +316,17 @@ class Ops:
         self.wininstall.start(how, lay=lay)
         if b.get("user_path") is not None:
             self.wininstall._user_env_set("PATH", b["user_path"])
+
+    def remove_current_later(self, delay: float = REMOVE_CURRENT_DELAY) -> None:
+        """另起一个脱离本窗口的进程，等 delay 秒（调用这条命令的 cmd 早已退出）再撤 current。代码用正在跑的这个版本目录
+        （真实路径，不经 current；版本目录退回后保留）。"""
+        from .winapi import CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, DETACHED_PROCESS
+        code = ("import sys, time; time.sleep(float(sys.argv[2])); sys.path.insert(0, sys.argv[1]); "
+                "from ticketd import winadopt; winadopt.remove_current_if_unadopted()")
+        root = str(Path(__file__).resolve().parent.parent)
+        subprocess.Popen([self.wininstall.pythonw(), "-c", code, root, str(delay)], cwd=str(config.home()),
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         creationflags=DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW, close_fds=True)
 
     def user_path(self) -> str:
         return self.wininstall._user_env_get("PATH")
@@ -361,6 +386,7 @@ def adopt(con, repo: Optional[Path] = None, profile: str = "", ops: Optional[Ops
         write_record(rec)
 
     try:
+        remove_current_if_unadopted()  # 刚退回、current 还没撤（见 undo）：先撤掉，按全新切换来（启动器、状态都要重装）
         had_current = host.is_link(update.current_link())
         out += install_managed(con)
         if not had_current:
@@ -462,6 +488,8 @@ def undo(con, ops: Optional[Ops] = None) -> List[str]:
         raise AdoptError("这是原生 Windows 的退回；macOS / Linux 用 ticket update adopt --undo")
     st = update.read_state()
     src = st.get("adopted_from")
+    if st.get("status") == "unadopted":
+        raise AdoptError("已经退回克隆装法了（%s）" % (src or "?"))
     if not src or not host.is_link(update.current_link()):
         raise AdoptError("不是从克隆切过来的受管安装，没有可退回的克隆")
     repo = Path(src)
@@ -489,10 +517,13 @@ def undo(con, ops: Optional[Ops] = None) -> List[str]:
         if bak:
             out.append("主会话约定里的 ticket 路径已改回 %s/bin/ticket（改前备份 %s）" % (root, bak))
     with update.state_lock():
-        for p in (update.current_link(), update.app_dir() / "launcher.py"):
-            if os.path.lexists(str(p)):
-                launcher._rmlink(str(p)) if p.name == "current" else p.unlink()
+        lp = update.app_dir() / "launcher.py"
+        if lp.exists():
+            lp.unlink()
         update.write_state({"status": "unadopted", "adopted_from": str(repo), "at": time.time()})
+    # current 稍后再撤：这条命令多半就是经 current\bin\ticket.cmd 跑的，cmd 在 Python 退出后还要再读一次这个文件，
+    # 现在撤掉会让它报「The batch file cannot be found.」、退出码变成 1（CI 真机演练里见过）
+    ops.remove_current_later()
     rec = read_record()
     rec.update(status="unadopted", unadopted_at=time.time())
     write_record(rec)
