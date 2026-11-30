@@ -147,7 +147,7 @@ Codex worker 的几点细节：
 - 系统：
   - **macOS**：launchd 托管服务、Seatbelt 沙箱限制 worker。
   - **Linux（含 Windows 上的 WSL2）**：systemd 用户服务托管、bubblewrap 沙箱限制 worker，额外要求见下面的「Linux / WSL2」。
-  - **Windows 10 / 11（原生，不用 WSL2）**：第一版，见下面的「Windows」。计划任务托管服务，worker 的 Bash 命令用 Anthropic 的 sandbox-runtime 隔离；一行安装自己补齐下面这些依赖（要能用 winget，或者事先装好 Python、Git、Node），装 worker 沙箱要一次管理员权限。还没在真机上跑过 worker。下面几条（Python 路径、`curl` / `tar`、不用装 Node）说的是 macOS / Linux。
+  - **Windows 10 / 11（原生，不用 WSL2）**：见下面的「Windows」。计划任务托管服务，worker 的 Bash 命令用 Anthropic 的 sandbox-runtime 隔离，入网控制台后和 macOS 一样自动更新；一行安装自己补齐下面这些依赖（要能用 winget，或者事先装好 Python、Git、Node），装 worker 沙箱要一次管理员权限。下面几条（Python 路径、`curl` / `tar`、不用装 Node）说的是 macOS / Linux。
 - [Claude Code](https://docs.anthropic.com/en/docs/claude-code/quickstart)（`claude` 已登录；在 2.1.300 上验证）：必需，主会话和默认 worker 都用它
 - Python 3.9+（只用标准库）：默认用 `/usr/bin/python3`（macOS 没有就 `xcode-select --install`），别的解释器用 `TICKETD_PYTHON` 指定
 - `curl`、`tar`、`ssh-keygen`（系统自带；验签用）
@@ -165,7 +165,7 @@ Codex worker 的几点细节：
 | 电脑 | 在哪儿执行 | 命令 |
 |---|---|---|
 | **macOS**（以及 Linux / WSL2） | 「终端」 | `curl -fsSL <发布地址>/install.sh \| sh` |
-| **Windows 10 / 11**（原生，第一版） | 普通 PowerShell 窗口（不用管理员） | `irm https://raw.githubusercontent.com/3396720182-tech/larkyard/sanr/T0094-windows-native/scripts/windows/bootstrap.ps1 \| iex` |
+| **Windows 10 / 11**（原生） | 普通 PowerShell 窗口（不用管理员） | `irm https://raw.githubusercontent.com/3396720182-tech/larkyard/main/scripts/windows/bootstrap.ps1 \| iex` |
 
 ### macOS / Linux
 
@@ -187,26 +187,26 @@ curl -fsSL <发布地址>/install.sh | sh
 
 ### Windows
 
-原生 Windows 10 / 11，第一版；公司禁用 WSL2 时用这个。和 macOS / Linux 的区别：从仓库目录运行（还不支持签名发版的受管安装、自动更新和打包的 bridge），服务由计划任务托管，worker 沙箱换成 Anthropic 的 sandbox-runtime。设计和取舍见 `docs/spec.md` §3.2。
+原生 Windows 10 / 11；公司禁用 WSL2 时用这个。和 macOS / Linux 用同一个签名发版、同一个版本号，入网控制台的电脑自动更新。区别：服务由计划任务托管，worker 沙箱换成 Anthropic 的 sandbox-runtime，bridge 用 npm 上的版本（还没有打包的 bridge）。设计和取舍见 `docs/spec.md` §3.2、§11「调整（Windows）」。
 
 **一行安装**：在开始菜单打开 PowerShell（普通窗口，不用管理员），粘贴这一行回车
 
 ```powershell
-irm https://raw.githubusercontent.com/3396720182-tech/larkyard/sanr/T0094-windows-native/scripts/windows/bootstrap.ps1 | iex
+irm https://raw.githubusercontent.com/3396720182-tech/larkyard/main/scripts/windows/bootstrap.ps1 | iex
 ```
 
-它先补齐缺的 Python 3.9+、Git for Windows、Node 20.12+（用 winget；Git、Node 可能各弹一次管理员确认）、npm 上的 `@larksuite/cli`、`lark-channel-bridge`、`@anthropic-ai/sandbox-runtime` 和 Claude Code（官方原生安装版），把仓库 clone 到 `~\larkyard`，然后交给 `ticketd/winsetup.py` 依次：① 没登录就 `claude auth login`（用 API 密钥 / 网关的跳过）→ ② `srt windows-install`（弹一次 UAC；第一次给沙箱账户开放读用户目录，要几分钟）→ ③ 没有 bridge profile 就扫码建飞书应用（建议这台电脑单独建一个，一个应用连两台电脑消息会随机落到其中一台）→ ④ 写工作区约定 → ⑤ 装 ticketd 服务 → ⑥ `lark-channel-bridge start`（bridge 的启动脚本在 start 时记下 PATH，主会话靠它找到 `ticket`；restart 不会更新）→ ⑦ 认主人（查应用所有者问「是你吗」，查不到就请你私聊 bot 发验证码）→ ⑧ `ticket doctor`。
+它先补齐缺的 Python 3.9+、Git for Windows、Node 20.12+（用 winget；Git、Node 可能各弹一次管理员确认）、npm 上的 `@larksuite/cli`、`lark-channel-bridge`、`@anthropic-ai/sandbox-runtime` 和 Claude Code（官方原生安装版），把仓库 clone 到 `~\larkyard`，然后交给 `ticketd/winsetup.py` 依次：① 没登录就 `claude auth login`（用 API 密钥 / 网关的跳过）→ ② `srt windows-install`（弹一次 UAC；第一次给沙箱账户开放读用户目录，要几分钟）→ ③ 没有 bridge profile 就扫码建飞书应用（建议这台电脑单独建一个，一个应用连两台电脑消息会随机落到其中一台）→ ④ 写工作区约定 → ⑤ 装 ticketd 服务 → ⑥ `lark-channel-bridge start`（bridge 的启动脚本在 start 时记下 PATH，主会话靠它找到 `ticket`；restart 不会更新）→ ⑦ 认主人（查应用所有者问「是你吗」，查不到就请你私聊 bot 发验证码）→ ⑧ 入网控制台（给了 `LARKYARD_ENROLL` 时，按提示输入 yes 和私信里的确认码）→ ⑨ 切到自动更新（入网了的电脑：从控制台下载签名的版本包，服务改跑它；以后新版本在空闲时自动换上，起不来自动退回上一版并私信你）→ ⑩ `ticket doctor`。
 
-**中途停了或要更新：重跑同一行**，做过的步骤会跳过，仓库只快进。可选环境变量（在同一行前面写 `$env:名字='值';`）：`LARKYARD_OWNER`（直接给主人 open_id）、`LARKYARD_ALLOW_LOOPBACK=1`（装沙箱时放开本机端口，全机生效）、`LARKYARD_DIR`（仓库位置）、`LARKYARD_BRANCH`、`LARK_CHANNEL_PROFILE`、`LARKYARD_WORKSPACE`。没有管理员权限时，请 IT 用管理员身份执行一次 `srt windows-install`，你自己再重跑这一行（补上读用户目录的授权）。
+**中途停了：重跑同一行**，做过的步骤会跳过，仓库只快进。可选环境变量（在同一行前面写 `$env:名字='值';`）：`LARKYARD_ENROLL`（控制台「开通同事」给的入网参数：`<地址> <入网码> --release-key SHA256:… --backup-key SHA256:…`，装和入网一行完成）、`LARKYARD_OWNER`（直接给主人 open_id）、`LARKYARD_ALLOW_LOOPBACK=1`（装沙箱时放开本机端口，全机生效）、`LARKYARD_DIR`（仓库位置）、`LARKYARD_BRANCH`、`LARK_CHANNEL_PROFILE`、`LARKYARD_WORKSPACE`。没有管理员权限时，请 IT 用管理员身份执行一次 `srt windows-install`，你自己再重跑这一行（补上读用户目录的授权）。
 
 手动安装（不用一行命令时）：装好上面那些工具后，在仓库目录里 `py -3 -m ticketd.winsetup`；只装 ticketd 服务用 `powershell -ExecutionPolicy Bypass -File scripts\windows\install.ps1`。
 
-- 安装做了什么：注册计划任务 `dev.larkyard.ticketd`（登录时启动、不限运行时长、用电池也跑），公司策略不让建计划任务时改用「启动」文件夹；把仓库的 `bin` 加进用户 PATH、设 `TICKETD_PYTHON`；守护进程的环境写在 `~/.ticketd/service.env`。可重复执行。
+- 安装做了什么：注册计划任务 `dev.larkyard.ticketd`（登录时启动、不限运行时长、用电池也跑），公司策略不让建计划任务时改用「启动」文件夹；设 `TICKETD_PYTHON`，守护进程的环境写在 `~/.ticketd/service.env`。入网了的电脑上计划任务跑 `~/.ticketd/app/launcher.py`（常驻，每一轮做试用期判断再起守护进程），代码在 `~/.ticketd/app/versions/<版本>`，`~/.ticketd/app/current` 是指向当前版本的目录联接点，用户 PATH 里放 `current\bin`；没入网的电脑跑仓库里的代码，PATH 里放仓库的 `bin`。可重复执行。
 - 管理服务：`py -3 -m ticketd.winsvc status|stop`（在仓库目录里）；启动 `schtasks /Run /TN dev.larkyard.ticketd`；日志在 `~/.ticketd/logs/`。卸载：`scripts\windows\uninstall.ps1`（数据目录和工单目录保留）。
-- 更新：重跑一行安装命令（或 `git pull` 后重新执行 `install.ps1`）。`ticket update / setup / bridge / migrate` 在 Windows 上会提示暂不支持。
+- 更新：入网了的电脑自动更新（`ticket update status` 看状态，`ticket update rollback` 手工切回上一版，`ticket update hold` 暂停）。已经装好、还在从仓库运行的电脑**重跑一次一行安装命令**就切到自动更新，之后不用再重跑；`ticket update adopt --undo` 退回从仓库运行（仓库目录要留着）。没入网的电脑：重跑一行安装命令更新。`ticket setup / bridge / migrate` 在 Windows 上会提示暂不支持。
 - worker 沙箱：Claude Code 自带的沙箱不支持原生 Windows，Larkyard 把 worker 的每条 Bash 命令经 sandbox-runtime 运行（专用账户 + 写受限令牌 + ACL + 出网围栏），Claude 自己的读写工具照旧按权限规则拦，PowerShell 工具禁用。没装 sandbox-runtime 或 Git Bash 时 worker 不会启动，状态卡上会说明怎么装；确实不要沙箱时在 `config.env` 写 `TICKETD_WIN_SANDBOX=off`（只剩权限规则，管不住 Bash 命令）。Codex 单用 Codex 自带的 Windows 沙箱（`TICKETD_CODEX_WIN_SANDBOX`）。
 - 验证：在飞书里给 bot 发一件要做几分钟的事，先收到开单回执、接着出现状态卡就通了；同一个 PowerShell 窗口（或新开的）里 `ticket ls` 能看到这张单。
-- 入网公司控制台（内部员工）：装好后在同一个窗口执行控制台给的 `ticket enroll …`（Windows 还不能像 macOS 那样一行装 + 入网）。
+- 入网公司控制台（内部员工）：用带 `LARKYARD_ENROLL` 的那一行一次装好并入网；也可以装好后在同一个窗口执行控制台给的 `ticket enroll …`，入网成功后接着切到自动更新。
 - 已知差别：worker 沙箱里调不了 lark-cli（Windows 版 lark-cli 的凭据在当前用户的注册表里，沙箱账户读不到）；「放开本机网络」要在装 sandbox-runtime 时加 `--allow-loopback`（全机生效），不能按单放开；停止 worker 是直接结束进程（Windows 没有温和的终止信号），会话照常可续；用的是 npm 装的 bridge，没有打包的 bridge 带的工单快速通道、会议纪要修复和空闲换新。
 
 ### 已经在跑的旧安装（升级，macOS / Linux）
@@ -372,7 +372,7 @@ TICKETD_UPDATE_URL=https://updates.example.com/larkyard
 
 给团队管理员看设备状态用的可选功能。**只有本人在终端执行过 `ticket enroll` 才启用**：仓库里没有任何控制台地址，也没有配置项或环境变量能设置它；没入网的安装不发出任何到控制台的请求，卡片上也没有内部版标识。规格见 `docs/spec.md` §12。
 
-新机器用控制台给的一行安装命令（macOS：`curl … | sh -s -- --console <地址> --enroll <入网码>`），装完自动进入入网，指纹取 `install.sh` 里写死的。Windows 先用上面「Windows」的一行安装装好，再在同一个 PowerShell 窗口执行控制台给的 `ticket enroll …`（带两把指纹的那一行；Windows 上入网还没在真机上验证过）。已经装好的机器：
+新机器用控制台给的一行安装命令（macOS：`curl … | sh -s -- --console <地址> --enroll <入网码>`），装完自动进入入网，指纹取 `install.sh` 里写死的。Windows 用上面「Windows」的一行安装，前面带上 `$env:LARKYARD_ENROLL='<地址> <入网码> --release-key SHA256:… --backup-key SHA256:…';`，装好、入网、切到自动更新一次完成；也可以先装好，再在同一个 PowerShell 窗口执行控制台给的 `ticket enroll …`。已经装好的机器：
 
 ```bash
 # 管理员给你：控制台地址、入网码；两把发版公钥指纹和本仓库 install.sh 里的一致（在控制台以外的渠道核对）
@@ -413,8 +413,8 @@ bin/ticket doctor [--dm]                            # 配置自检：和守护�
 
 ## 已知限制
 
-- 支持 macOS、Linux（含 WSL2）和原生 Windows（第一版）；只服务一个主用户。
-- 原生 Windows 目前只有单测和 CI（windows-latest 上真调作业对象、文件接口，真装一次服务），还没在真机上跑过 worker：sandbox-runtime 包装下 Claude Code 的 Bash 工具、Codex 的 Windows 沙箱、bridge 主会话在 Git Bash 里调 `ticket` 都待实测（`docs/spec.md` §3.2）。
+- 支持 macOS、Linux（含 WSL2）和原生 Windows；只服务一个主用户。
+- 原生 Windows 的自动更新有单测和 CI 演练（windows-latest 上真注册计划任务、真切换联接点、坏版本真切回），还要在真实的公司电脑上确认：杀毒软件 / 终端管控不拦、worker 沙箱能读到新解出的版本目录（`docs/spec.md` §3.2）。
 - Linux / WSL2 上的验证目前只有单测（mock 平台分支）和 CI（ubuntu-latest 上跑全部单测、真装一次 systemd 用户服务），还没有像 macOS 那样端到端实测过（`docs/spec.md` §6 的沙箱结论来自 macOS）。尤其没实测：Claude Code / Codex 的 bubblewrap 沙箱下 worker 的读写边界、Codex 授权仓库里 `.git` 是否只读（`TICKETD_CODEX_GIT_WRITABLE` 在 Linux 上的效果）、worker 沙箱里 lark-cli 的只读操作。
 - Linux 上 Claude Code 沙箱里的命令在独立的网络命名空间里，连不到宿主机 `localhost` 上的服务；WSL2 里 worker 默认也调不了 Windows 程序（`cmd.exe`、`/mnt/c/...` 下的 exe）。
 - WSL2 可能在所有 WSL 终端都关掉一段时间后停掉整个发行版，ticketd 和 bridge 也随之停止；要常驻就保持一个 WSL 终端开着，或用 Windows 任务计划在登录时启动一个常驻的 `wsl.exe` 进程。这一条随 WSL 版本变化，本仓库没有验证。

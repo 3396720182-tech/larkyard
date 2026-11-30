@@ -124,3 +124,13 @@
 ## 审查记录
 
 规格草案经一路独立审查（只读、对照代码），提出 12 条，全部采纳并改进本文：发版前就切换会切到不支持 Windows 的旧包（→ D0）；切换和补救不在同一把锁里（→ D1）；常驻进程热加载启动器出错会停服务（→ D2 改成每轮子进程）；入网排在认主人之前（→ D8 顺序）；复用 `update.check` 会被「same / 降级」挡住并留下导致拉黑的待安装记录（→ D8 单独取包）；快速启动认不出关机（→ D4）；bridge 拿不到新 PATH（→ D9 第 7 步）；状态文件改名和读取冲突（→ D5）；漏了托管进程的几项职责和任务的工作目录（→ D2）；和 `migrate` 的状态文件冲突（→ D9）；ssh-keygen 仍间接依赖 PATH（→ D6）；`ticket.cmd` 不解析联接点、srt 没有「可读范围」设置、`copy_tracked` 的换行、`vendor/` 文件名挡发版（→ D1、D10、D7）。
+
+## 实现记录（2026-11-30）
+
+- **D0 的门槛改成内容标记，不用版本号常量**：`ticketd/launcher.py` 里有 `WINDOWS_MANAGED = 1` 的版本才支持 Windows 受管安装。`launcher.windows_capable(版本目录)` 读文件判断（不导入）；`winadopt` 在解包前读包里的这一个文件判断。好处：不用在代码里预先写死「下一个版本号」，发版时版本号怎么定都不影响门槛。挡住的地方和设计一致：切到受管安装（通道上的包没有标记就保持克隆装法）、`update.unpack`（Windows 上拒绝，拉黑这个版本）、`launcher.switch`（Windows 上抛错：启动器切回按 `rollback_failed` 处理，手工切回记 `install_failed`）、`update.rollback_target`（只选带标记的）。
+- **D2 外层退回上一份启动器**：连续 3 轮不到 30 秒就非正常结束时改用 `launcher.prev.py`（`update.install_launcher` 在 Windows 上替换前留下的）。守护进程本身反复崩溃也会触发，这时两份启动器做的是同样的判断，无害。
+- **D9 第 6 步**只核对「90 秒内有新心跳」，没有另外核对「跑的是 current 指向的版本」：外层每一轮都按 `realpath(current)` 起守护进程，新心跳只能来自它；版本不对时守护进程自己的 `self_check` 也会报。
+- **D9 的服务环境**用 `wininstall.Layout(managed=…)` 区分两种布局（PATH 里的 bin、计划任务的命令和工作目录），切换和退回都是「按另一种布局重装服务」；退回时 `service.env` 和用户 PATH 用备份的原值。
+- **D10 没有在 CI 上试**（CI 的 Windows 任务按 `TICKETD_WIN_SANDBOX=off` 跑，不装 srt 的系统账户）：留给真机验收 8.2。如果 srt 授予的读权限不覆盖新解出的版本目录，现象是 worker 里执行 `ticket report` 报找不到文件或没有权限；退路按 D10。
+- **`ticket doctor` 的「主会话约定不一致」提示**在 Windows 上给出能在 PowerShell 里直接粘贴的命令（经 Git Bash 跑 `setup-workspace.sh`）。
+
