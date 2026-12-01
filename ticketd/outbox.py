@@ -324,8 +324,9 @@ def _resolve_videos(card, workdir, ticket_id, drive_uploader=None, uploader=None
                         _clock() - start, _file_size(video, workdir))
             if ok:
                 if con is not None:
-                    from . import userauth
+                    from . import share, userauth
                     userauth.mark_ok(con)
+                    share.ensure(con, ticket_id, info)  # 群聊的单：视频也共享给本群（T0081）
                 url = info
                 # 上传前后各算一次哈希，一致才缓存：上传途中文件被改写时不把旧哈希记到新内容的链接上
                 if con is not None and digest and _video_digest(video, workdir) == digest:
@@ -664,6 +665,11 @@ def _send_row(r, sender, card_sender, con, video_sender=None, card_patcher=None,
         src = _doc_sources(con, r)
         card = templates.with_doc_failures(card, fails, src[0] if src else None)
         text += "".join("\n📄 %s 没能导入云文档：%s" % (name, reason) for name, _, reason in fails)
+    from . import share
+    unshared = share.failures(con, r["ticket_id"], links)
+    if unshared:  # 群聊的单没能共享给群的稿子：群友点按钮会打不开，写一行原因和怎么手动共享（T0081）
+        card = templates.with_share_failures(card, unshared)
+        text += "".join("\n👥 %s 没能自动共享给本群：%s" % (name, reason) for name, reason in unshared)
     if r["report_id"] is not None:
         from . import card as status_card  # card 依赖本模块的发送函数
         res = status_card.deliver(con, r["ticket_id"], card, patch=card_patcher)
