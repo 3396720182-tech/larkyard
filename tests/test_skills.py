@@ -306,6 +306,27 @@ class WorkerTest(ConsoleBase):
         skills.install(DE, [])
         self.assertNotIn("--plugin-dir", executors.get("claude").build_command(t, [], "prompt"))
 
+    def test_worker_env_points_at_plugin_dir(self):
+        # T0123：worker 只在 ~/.claude 里找生图工具、没找到就报「没装上」；环境里直接给出插件目录
+        from ticketd import worker
+        t = self.ticket()
+        os.environ["LARKYARD_SKILLS_DIR"] = "/stale"
+        try:
+            self.assertNotIn("LARKYARD_SKILLS_DIR", worker.worker_env(t), "守护进程环境里的同名变量不继承")
+            skills.install(*skills.parse(bundle()))
+            env = worker.worker_env(t)
+            self.assertEqual(env["LARKYARD_SKILLS_DIR"], str(skills.current()))
+            self.assertTrue((Path(env["LARKYARD_SKILLS_DIR"]) / "skills" / "demo" / "SKILL.md").is_file())
+            cmd = executors.get("claude").build_command(t, [], "prompt")
+            self.assertEqual(cmd[cmd.index("--plugin-dir") + 1], env["LARKYARD_SKILLS_DIR"], "和 --plugin-dir 是同一个目录")
+            codex = dict(t)
+            codex["executor"] = "codex"
+            self.assertNotIn("LARKYARD_SKILLS_DIR", worker.worker_env(codex), "Codex 不加载插件，不给")
+            skills.install(DE, [])
+            self.assertNotIn("LARKYARD_SKILLS_DIR", worker.worker_env(t))
+        finally:
+            os.environ.pop("LARKYARD_SKILLS_DIR", None)
+
     def test_sandbox_can_read_not_write(self):
         s = perms.build_settings(str(self.tmp / "work" / "T1"), [str(self.tmp)])  # 授权整个上级目录也不能写
         root = str(skills.root().absolute())

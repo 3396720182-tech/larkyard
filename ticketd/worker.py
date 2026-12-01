@@ -6,7 +6,7 @@ import re
 from pathlib import Path
 from typing import List, Optional
 
-from . import config, gateway, paradigms, safefs, templates
+from . import config, gateway, paradigms, safefs, skills, templates
 
 ASSIGNMENT = """# 工单 {id}：{title}
 
@@ -238,6 +238,9 @@ def context_tokens(d: dict) -> int:
     return total
 
 
+ENV_SKILLS = "LARKYARD_SKILLS_DIR"
+
+
 def worker_env(ticket) -> dict:
     env = user_env(dict(os.environ))
     env["TICKETD_TICKET"] = ticket["id"]
@@ -246,6 +249,10 @@ def worker_env(ticket) -> dict:
     for name in (gateway.ENV_TOKEN, gateway.ENV_URL, gateway.ENV_STATE):
         env.pop(name, None)  # 只认这一轮签的，不继承守护进程环境里的
     env.update(gateway.worker_env(ticket["id"]))  # 生图网关的子令牌（spec §12），没入网 / 没领到时为空
+    env.pop(ENV_SKILLS, None)
+    plugin = skills.plugin_dir() if executor_of(ticket) == "claude" else None
+    if plugin:  # 控制台下发技能的插件目录（和 --plugin-dir 同一个）：worker 凭它判断生图工具在不在（T0123）
+        env[ENV_SKILLS] = plugin
     env["TICKETD_PROJECTS"] = str(config.projects_dir())  # 沙箱里 ticket project set 要查项目在不在；config.env 沙箱里未必读得到
     name = _ticket_project(ticket)
     if name:
