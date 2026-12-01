@@ -1,6 +1,6 @@
 # Changelog
 
-## 未发布
+## 0.3.17 — 2026-12-01
 
 - 生图工具误报「还没装上」（T0123）：worker 环境多一个 `LARKYARD_SKILLS_DIR`（下发技能的插件目录，和 `--plugin-dir` 同一个）；worker 约定改成先看技能列表、再看这个目录里的 `gen-image/SKILL.md`，两处都没有才报没装；网关令牌已领到（`LARKYARD_GATEWAY_STATE` 为空）时不再说「还没装上」。以前 worker 只在 `~/.claude` 里找，没找到就让同事发诊断包。
 
