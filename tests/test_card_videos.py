@@ -125,7 +125,7 @@ class CardVideosTest(TicketdTestCase):
         self.core.add_report(self.con, tid, "blocked", "预览好了",
                              ["生成/v/视频-720p.mp4", "生成/v/视频-720p.jpg"], ask="要 1080p 吗？")
         self.flush_all()
-        sent = self.sent()
+        sent = [a for a in self.sent() if a[:3] != ["im", "chats", "get"]]  # 查群类型（T0081）：私聊不共享
         up, meta, card_args = sent
         self.assertEqual(up[:4], ["drive", "+upload", "--as", "user"])  # 用户身份：文件归用户，自己能打开
         self.assertEqual(up[up.index("--file") + 1], "./video.mp4")

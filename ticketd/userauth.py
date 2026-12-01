@@ -27,9 +27,10 @@ SCOPES = (
     "docs:document.media:upload", "docs:document:import",          # drive +import
     "docx:document:write_only", "docx:document:readonly",          # docs +update（改过的稿子覆盖原文档）
     "drive:file:upload", "drive:drive.metadata:readonly",          # drive +upload、drive metas batch_query
+    "docs:permission.member:create",                               # drive +member-add（群聊的单共享给本群，T0081）
 )
 # 自检只认缺了就一定失败的这几项：覆盖原文档失败时会改为另导入一份，查链接是上传没回链接时的兜底，
-# 缺它们不该把自检判成不通过、给已经能正常出稿的同事发链接
+# 缺它们不该把自检判成不通过、给已经能正常出稿的同事发链接。共享给群缺权限时稿子照常导入，卡上写一行原因并发链接（share）
 CHECK_SCOPES = ("docs:document.media:upload", "docs:document:import", "drive:file:upload")
 
 STATE_KEY = "userauth.state"          # {"state", "at", "src", "missing"}
@@ -415,7 +416,7 @@ def forget(con, ticket_id: str, path: str) -> None:
 def backfill(con, importer: Optional[Callable] = None, overwriter: Optional[Callable] = None) -> int:
     """授权好了：把 7 天内因为没授权没导入的稿子导入，每张单一条消息回复在原结果下面。返回补发了几份。
     和发结果时一样：这张单这个路径已经有云文档的 Markdown / 文本稿先覆盖原文档（issue #13），不另导入一份。"""
-    from . import outbox, publish
+    from . import outbox, publish, share
     importer = importer or publish._import
     overwriter = overwriter or publish._overwrite
     con.executescript(publish.SCHEMA)
@@ -468,6 +469,7 @@ def backfill(con, importer: Optional[Callable] = None, overwriter: Optional[Call
                         (str(p), st.st_mtime, st.st_size, url, db.now()))
             forget(con, r["ticket_id"], r["path"])
         outbox._metric(con, r["ticket_id"], "media", "doc:ok", time.monotonic() - start, st.st_size)
+        share.ensure(con, r["ticket_id"], url)  # 群聊的单：补发的文档同样共享给本群（T0081）
         done.setdefault((r["ticket_id"], r["reply_to"]), []).append((p.name, url))
         sent += 1
     for (tid, reply_to), links in done.items():
