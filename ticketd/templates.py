@@ -442,6 +442,18 @@ def with_doc_failures(card: dict, fails: List[tuple], workdir: Optional[str] = N
     return card
 
 
+def with_share_failures(card: dict, fails: List[tuple]) -> dict:
+    """群聊的单：稿子没能自动共享给本群时，在稿子按钮下面写一行灰字说明原因和怎么手动共享（T0081）。"""
+    if not fails:
+        return card
+    lines = ["👥 %s 没能自动共享给本群：%s。可以打开文档，在右上角「分享」里加上本群" % (short(name, 30), short(reason, 80))
+             for name, reason in fails]
+    els = card["body"]["elements"]
+    at = _tail_at(els)
+    els[at:at] = [note("\n".join(lines))]
+    return card
+
+
 def cost_hint(ticket_id: str, session_cost: float, threshold: float) -> Optional[str]:
     """会话很长时的成本提示（T0005：一张单 $88，后期每次追问 $5～8，因为每轮都按整段上下文计费）。"""
     if not threshold or session_cost < threshold:

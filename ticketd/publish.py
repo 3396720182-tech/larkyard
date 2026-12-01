@@ -6,6 +6,7 @@
 - 同一文件（路径 + 修改时间 + 大小）只导入一次，重试和追问轮次复用同一个链接。
 - 同一工单同一路径的稿子改过之后：Markdown / 文本稿覆盖原来那份云文档（链接不变，旧版本在文档历史里），
   其他格式或覆盖失败时才另导入一份，名字带上时间以便区分（issue #13：原来每轮追问都多出一份同名文档）。
+- 群聊里的工单：导入后把云文档共享给本群（默认可编辑，share.py，T0081）。
 """
 from __future__ import annotations
 
@@ -17,7 +18,7 @@ import time
 from pathlib import Path
 from typing import List, Tuple
 
-from . import config, db, outbox, userauth
+from . import config, db, outbox, share, userauth
 
 DOC_TYPES = {".md": "docx", ".markdown": "docx", ".txt": "docx", ".docx": "docx",
              ".xlsx": "sheet", ".csv": "sheet", ".pptx": "slides"}
@@ -158,7 +159,8 @@ def has_pending(con, ticket_id: str, workdir: str, artifacts: List[str]) -> bool
     """还有没导入过的稿子吗（发件箱据此把这一行交给媒体通道，导入不在守护进程主循环里做）。"""
     for p in candidates(con, ticket_id, workdir, artifacts):
         try:
-            if _cached(con, p)[1] is None:
+            url = _cached(con, p)[1]
+            if url is None or share.pending(con, ticket_id, url):  # 还没导入，或群聊的单还没共享给群
                 return True
         except OSError:
             continue
@@ -177,6 +179,8 @@ def doc_links(con, ticket_id: str, workdir: str, artifacts: List[str],
     for p in candidates(con, ticket_id, workdir, artifacts):
         st, url = _cached(con, p)
         if url:
+            if allow_import:  # 升级前导入的、上次共享失败的：在媒体通道里补共享（主循环不调 lark-cli）
+                share.ensure(con, ticket_id, url)
             links.append((p.name, url))
             continue
         if not allow_import:
@@ -214,5 +218,6 @@ def doc_links(con, ticket_id: str, workdir: str, artifacts: List[str],
         userauth.forget(con, ticket_id, str(p))
         userauth.mark_ok(con)
         outbox._metric(con, ticket_id, "media", "doc:ok", time.monotonic() - start, st.st_size)
+        share.ensure(con, ticket_id, url)
         links.append((p.name, url))
     return links

@@ -286,6 +286,7 @@ sudo loginctl enable-linger "$USER"
 | `TICKETD_CODEX_HOME` | 空 | ticketd 专用的 `CODEX_HOME`（放防误发的 execpolicy 规则）；空则沿用 `~/.codex` 且不写规则 |
 | `TICKETD_CODEX_GIT_WRITABLE` | `1` | Codex worker 能否在授权仓库里 `git commit`；`0` = 保留 Codex 自带的 `.git` 只读保护 |
 | `TICKETD_VIDEO_FOLDER` | 空 | 结果里的视频传到你云空间的哪个文件夹（文件夹 token）；空为云空间根目录 |
+| `TICKETD_GROUP_DOC_PERM` | `edit` | 群聊里派的单，导入的云文档、传到云空间的视频默认共享给这个群：`edit` 群成员可编辑，`view` 只读，`off` 不共享。私聊的单不受影响 |
 | `TICKETD_MEDIA_WORKERS` | `2` | 媒体通道最多同时准备几张结果卡（图片/视频上传、稿子导入、视频消息）；不同工单并行，同一工单仍按顺序 |
 | `TICKETD_MEDIA_VIDEO_WORKERS` | `1` | 其中最多几个在传视频（限制带宽、内存和飞书限流），不超过上一项 |
 | `TICKETD_UPDATE_URL` | 空（关闭） | 自动更新的更新源（`file://` 目录或 `https://` 静态地址）。仓库里没有默认地址；还要信任公钥、转成受管安装才启用，见下面「自动更新」 |

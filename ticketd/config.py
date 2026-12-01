@@ -130,6 +130,13 @@ def video_folder() -> str:
     return _env("TICKETD_VIDEO_FOLDER", "")
 
 
+def group_doc_perm() -> str:
+    """群聊里的工单：导入的云文档、传到云空间的视频默认给本群加什么权限（T0081）。
+    edit = 群成员可编辑（默认），view = 只读，off = 不共享（只有你自己能打开）。认不出的值按 edit。"""
+    v = _env("TICKETD_GROUP_DOC_PERM", "edit").strip().lower()
+    return v if v in ("edit", "view", "off") else "edit"
+
+
 def model() -> str:
     return _env("TICKETD_MODEL", "")
 

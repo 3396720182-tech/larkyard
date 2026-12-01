@@ -71,6 +71,9 @@ def samples():
     out.append(("结果卡 稿子导入失败", templates.with_doc_failures(
         templates.result_card(tid, t()["title"], wd, "ready", "一句话结果", [wd + "/稿子.md"], None, ["读代码"], 600),
         [("稿子.md", wd + "/稿子.md", "strict mode: user identity disabled")], wd)))
+    out.append(("结果卡 没能共享给群", templates.with_share_failures(templates.with_doc_links(
+        templates.result_card(tid, t()["title"], wd, "ready", "一句话结果", [wd + "/稿子.md"], None, ["读代码"], 600),
+        [("稿子.md", "https://example.feishu.cn/docx/x")]), [("稿子.md", "飞书拒绝了（Permission denied）")])))
     # 缺飞书用户身份授权（T0107）：私信主人的授权卡片、授权后补发文档的卡片
     from ticketd import userauth
     out.append(("授权链接私信", userauth.link_card("https://accounts.feishu.cn/oauth/v1/device/verify?user_code=X", 4)))
