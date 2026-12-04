@@ -139,6 +139,38 @@ elif mode in ("bg_wait", "bg_api_error"):
     emit({"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "Bash", "input": {
         "command": "genshot sheet", "description": "出联系表"}}]}})
     report("--status", "ready", "--summary", "后台任务跑完了")
+elif mode == "fg_task_noreport":
+    # 只有前台命令的任务事件、没交汇报：照常记失败，不补一轮
+    emit({"type": "system", "subtype": "task_started", "task_id": "bfg", "description": "跑全部单测",
+          "task_type": "local_bash", "is_backgrounded": False})
+    emit({"type": "system", "subtype": "task_notification", "task_id": "bfg", "status": "completed", "output_file": ""})
+    emit({"type": "assistant", "message": {"content": [{"type": "text", "text": "我忘了汇报"}]}})
+    emit({"type": "result", "subtype": "success", "is_error": False, "duration_ms": 10, "permission_denials": []})
+elif mode in ("bg_agent_missed", "bg_agent_missed_always"):
+    # T0140：后台子代理在本轮还在干活时就结束了（通知夹在轮中），模型没注意到，结束本轮、没交汇报，进程退出
+    if mode == "bg_agent_missed" and "后台任务已经结束" in card:
+        report("--status", "ready", "--summary", "读了审查结果接着做完了")
+        sys.exit(0)
+    emit({"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "Agent", "input": {
+        "description": "对抗审查", "run_in_background": True}}]}})
+    # 真实 claude 对较长的前台命令、子代理自己的命令也发任务事件（is_backgrounded=False / 带 parent_task_id）
+    emit({"type": "system", "subtype": "task_started", "task_id": "bfg", "description": "跑全部单测",
+          "task_type": "local_bash", "is_backgrounded": False})
+    emit({"type": "system", "subtype": "task_notification", "task_id": "bfg", "status": "completed",
+          "output_file": "", "summary": "前台命令跑完了"})
+    emit({"type": "system", "subtype": "task_started", "task_id": "a1", "description": "对抗审查",
+          "task_type": "local_agent", "is_backgrounded": True})
+    emit({"type": "system", "subtype": "task_started", "task_id": "bsub", "description": "子代理里的命令",
+          "task_type": "local_bash", "is_backgrounded": False, "parent_task_id": "a1", "owned_by_subagent": True})
+    emit({"type": "system", "subtype": "task_notification", "task_id": "bsub", "status": "completed", "summary": "子代理命令"})
+    emit({"type": "system", "subtype": "task_started", "task_id": "b2", "description": "后台端到端",
+          "task_type": "local_bash", "is_backgrounded": False})
+    emit({"type": "system", "subtype": "task_updated", "task_id": "b2", "patch": {"is_backgrounded": True}})
+    emit({"type": "user", "message": {"content": [{"type": "tool_result", "content": "started"}]}})
+    emit({"type": "system", "subtype": "task_notification", "task_id": "a1", "status": "completed",
+          "output_file": "/tmp/fake-tasks/a1.output", "summary": "审查发现 3 个问题。" + "细节" * 400 + "【结论末尾】"})
+    emit({"type": "assistant", "message": {"content": [{"type": "text", "text": "等审查子代理的结果"}]}})
+    emit({"type": "result", "subtype": "success", "is_error": False, "duration_ms": 10, "permission_denials": []})
 elif mode == "poison":
     msg = "API Error: 400 tool_result content[1] is a document, which the tool-result protocol cannot represent"
     emit({"type": "result", "subtype": "success", "is_error": True, "duration_ms": 10, "result": msg})

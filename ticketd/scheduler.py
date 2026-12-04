@@ -12,6 +12,9 @@ from . import card as status_card, config, core, db, executors, metrics, procs, 
 RECOVERY_TEXT = ("服务重启打断了上一轮。先检查工单目录和已发出的消息，确认哪些外部动作已经完成，"
                  "再决定是否重做；不要重复发送或重复创建。")
 RETRY_TEXT = "上一轮因网络或模型接口临时故障中断，请从中断处继续。"
+BG_MISSED_TEXT = ("上一轮没交汇报就结束了，但你起的这些后台任务已经结束（完成通知可能夹在你干活的中途、被漏看了）。"
+                  "它们不会再通知你，不要再等：用下面交回的结果接着把工单做完并汇报。\n\n")
+BG_STATUS = {"completed": "已完成", "failed": "失败", "stopped": "被停止，没有完整结果", "killed": "被停止，没有完整结果"}
 STDERR_TAIL = 64 * 1024
 ROUND_MAX_REPORTS = 20  # 一轮最多收这么多份汇报（含 progress），防止 worker 刷屏
 STALL_SAMPLE = 30.0     # 疑似卡住之后，每隔多少秒看一次这次工具调用起的进程有没有在消耗 CPU
@@ -142,6 +145,8 @@ class Running:
         self.reported = False
         self.idle_since: Optional[float] = None  # 最近一个事件是 result（本轮已结束、进程还挂着）的起始时刻
         self.bg: Dict[str, str] = {}             # 还没结束的后台任务：task_id → 描述
+        self.bg_done: Dict[str, dict] = {}       # 本轮里已结束的后台任务：task_id → 描述 / 状态 / 结果文件 / 摘要（T0140）
+        self.bg_back: Dict[str, str] = {}        # 真放到后台的任务（不含前台命令和子代理自己的命令）：task_id → 描述
         self.bg_shown: Optional[str] = None      # 已写进 tickets.bg_wait 的内容
         self.api_alerted = False                 # 本轮的模型接口报错已推过提醒
         # 卡住分级处置（issue #16）
@@ -474,8 +479,18 @@ class Scheduler:
         if bg is not None:
             if bg[0] == "start":
                 r.bg[bg[1]] = bg[2]
+                r.bg_done.pop(bg[1], None)  # 结束过又被 SendMessage 续跑：旧结果作废
+                if worker.bg_task_is_background(ev):
+                    r.bg_back[bg[1]] = bg[2]
             else:
-                r.bg.pop(bg[1], None)
+                desc = r.bg.pop(bg[1], None)
+                if bg[1] in r.bg_back:
+                    done = worker.bg_task_done(ev) or {}
+                    done["desc"] = r.bg_back[bg[1]] or desc or "后台任务"
+                    r.bg_done[bg[1]] = done
+        elif worker.bg_task_moved_to_background(ev):  # 前台命令中途转到后台（task_updated）
+            tid_ = ev.get("task_id")
+            r.bg_back[tid_] = r.bg.get(tid_) or "后台任务"
         kind, sub = ev.get("type"), ev.get("subtype")
         if kind == "result":
             r.idle_since = time.monotonic()
@@ -913,6 +928,41 @@ class Scheduler:
             and self.con.execute("SELECT 1 FROM inputs WHERE ticket_id=? AND status='pending' AND kind IN (%s) LIMIT 1"
                                  % q, (tid,) + core.PROJECT_INPUT_KINDS).fetchone())
 
+    def _missed_bg(self, r: Running, t) -> bool:
+        """正常退出（有 result、退出码 0、不是模型接口报错）却没交汇报，而本轮里 worker 放到后台的任务已经结束：多半是完成
+        通知夹在模型干活的中途、被漏看了，模型以为任务还在跑就结束了本轮（T0140：审查子代理 00:13 就交了结果，worker 定时
+        醒来空等了 40 多分钟）。把这些任务的结果交给下一轮接着做，不直接记失败。用户上次说话以来只补一次：补的那一轮
+        还不汇报就照常记失败（重试轮、停了再继续也算在这一次里）。"""
+        if not r.bg_done or r.result is None or r.proc.returncode != 0 or worker.result_error_text(r.result):
+            return False
+        user_kinds = ("assignment", "followup", "release", "fresh", "run_result", "grant")
+        last_user = self.con.execute("SELECT MAX(id) FROM inputs WHERE ticket_id=? AND kind IN (%s)"
+                                     % ",".join("?" * len(user_kinds)), (r.ticket_id,) + user_kinds).fetchone()[0] or 0
+        if self.con.execute("SELECT 1 FROM inputs WHERE ticket_id=? AND kind='bg_missed' AND id>? LIMIT 1",
+                            (r.ticket_id, last_user)).fetchone():
+            return False
+        # 子代理（有摘要的）优先，其次按完成先后；最多 6 条，免得把要救的那条结果挤掉
+        done = sorted(r.bg_done.values(), key=lambda d: not d.get("summary"))[:6]
+        lines = []
+        for d in done:
+            st = d.get("status") or ""
+            label = BG_STATUS.get(st, st or "已结束")
+            line = "### %s（%s）" % (d.get("desc") or "后台任务", label)
+            if d.get("summary"):
+                line += "\n交回的结果：\n%s" % d["summary"]
+            if d.get("output_file"):
+                line += "\n完整输出 / 对话记录：%s" % d["output_file"]
+            lines.append(line)
+        left = [desc for tid_, desc in r.bg_back.items() if tid_ not in r.bg_done]
+        if left:
+            lines.append("### 进程退出时还没结束、已被清理的后台任务（需要的话重跑）\n" + "\n".join("- " + x for x in left))
+        with db.tx(self.con):
+            core.add_input(self.con, r.ticket_id, "bg_missed", BG_MISSED_TEXT + "\n\n".join(lines))
+            core.touch_if(self.con, r.ticket_id, ("running",), state="idle", pid=None)
+        metrics.record(self.con, r.ticket_id, "bg_missed", "、".join(d.get("desc") or "" for d in done))
+        self.log(r.workdir, "未交汇报就结束了本轮，但本轮的 %d 个后台任务已经结束：交给下一轮接着做" % len(r.bg_done))
+        return True
+
     def _settle(self, r: Running) -> None:
         tid = r.ticket_id
         if r.compact:
@@ -975,6 +1025,8 @@ class Scheduler:
             # 另一台机器上隔了 3 小时和 6.5 小时才被发现，issue #10）
             self._outage(r, t, "模型接口%s" % acct if acct else "网络或模型接口故障",
                          worker._short(err or r.last_text or stderr_text, 200), bool(acct))
+            return
+        if self._missed_bg(r, t):
             return
         summary = "worker 未交汇报就退出（code=%s）" % code
         if r.last_text:
