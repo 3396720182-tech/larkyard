@@ -123,6 +123,10 @@ class WorkerTest(TicketdTestCase):
         self.assertIn("dontAsk", cmd)
         self.assertEqual(cmd[cmd.index("--append-system-prompt") + 1], "PROMPT")
         self.assertEqual(cmd[cmd.index("--setting-sources") + 1], "user")
+        # T0140：worker 自己定时唤醒会让进程空挂着，追问投不进来；等后台任务靠 claude 自己的完成通知
+        banned = cmd[cmd.index("--disallowedTools") + 1].split(",")
+        for name in ("ScheduleWakeup", "CronCreate"):
+            self.assertIn(name, banned)
         t["session_started"] = 1
         cmd = self.w.build_command(t, "/s.json", "PROMPT")
         self.assertEqual(cmd[cmd.index("--resume") + 1], t["session_id"])

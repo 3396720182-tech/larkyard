@@ -182,6 +182,50 @@ class SchedulerTest(TicketdTestCase):
         self.assertEqual(rep["status"], "failed")
         self.assertIn("我忘了汇报", rep["summary"])
 
+    def test_missed_bg_result_gets_one_followup_round(self):
+        # T0140：后台子代理的完成通知夹在轮中，模型没看到，以为还在跑；本轮结束、没交汇报就退出。
+        # ticketd 把已结束的后台任务和结果位置交给下一轮，而不是直接记失败（也不是空等）
+        tid = self.new_ticket(request="[[fake:bg_agent_missed]]")
+        self.wait(lambda: self.core.last_report(self.con, tid) is not None, self.sched)
+        rep = self.core.last_report(self.con, tid)
+        self.assertEqual(rep["status"], "ready")
+        self.assertEqual(rep["summary"], "读了审查结果接着做完了")
+        cards = [x["card"] for x in self.argv_log(tid)]
+        self.assertEqual(len(cards), 2)
+        self.assertIn("/tmp/fake-tasks/a1.output", cards[1])
+        self.assertIn("对抗审查", cards[1])
+        self.assertIn("审查发现 3 个问题", cards[1])
+        self.assertIn("【结论末尾】", cards[1])  # 子代理交回的全文不截成几百字
+        # 前台命令、子代理自己的命令不算 worker 放到后台的任务
+        self.assertNotIn("跑全部单测", cards[1])
+        self.assertNotIn("子代理里的命令", cards[1])
+        # 进程退出时还在跑的后台任务（中途转到后台的）也告诉下一轮
+        self.assertIn("还没结束、已被清理", cards[1])
+        self.assertIn("后台端到端", cards[1])
+
+    def test_foreground_task_events_do_not_delay_noreport_failure(self):
+        # 审查发现：2.1.316 对较长的前台命令也发 task_started / task_notification，不能因此补一轮
+        tid = self.new_ticket(request="[[fake:fg_task_noreport]]")
+        self.wait(lambda: self.state(tid) == "failed", self.sched)
+        self.assertEqual(len(self.argv_log(tid)), 1)
+        self.assertIn("我忘了汇报", self.core.last_report(self.con, tid)["summary"])
+
+    def test_missed_bg_followup_once_even_across_retry(self):
+        # 补的那一轮遇到临时故障重试、重试轮又不汇报：用户没再说话，不再补第二次
+        tid = self.new_ticket(request="[[fake:bg_agent_missed_always]]")
+        self.wait(lambda: self.state(tid) == "failed", self.sched)
+        self.core.add_input(self.con, tid, "retry", "上一轮因网络或模型接口临时故障中断，请从中断处继续。")
+        self.con.execute("UPDATE tickets SET state='idle' WHERE id=?", (tid,))
+        self.wait(lambda: len(self.argv_log(tid)) == 3 and self.state(tid) == "failed", self.sched)
+        kinds = [r["kind"] for r in self.con.execute("SELECT kind FROM inputs WHERE ticket_id=?", (tid,))]
+        self.assertEqual(kinds.count("bg_missed"), 1)
+
+    def test_missed_bg_result_followup_only_once(self):
+        tid = self.new_ticket(request="[[fake:bg_agent_missed_always]]")
+        self.wait(lambda: self.state(tid) == "failed", self.sched)
+        self.assertEqual(len(self.argv_log(tid)), 2)  # 只补一轮，补的那轮还不汇报就照常记失败
+        self.assertEqual(self.core.last_report(self.con, tid)["status"], "failed")
+
     def test_balance_error_fails_with_reason_and_no_retry(self):
         tid = self.new_ticket(request="[[fake:balance]]")
         self.wait(lambda: self.state(tid) == "failed", self.sched)

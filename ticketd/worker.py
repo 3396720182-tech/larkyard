@@ -185,6 +185,12 @@ def _sandbox_line(ticket) -> str:
             % (config.settings_dir() / ("%s.json" % ticket["id"])))
 
 
+# worker 里禁用的 Claude Code 工具（T0140）：自己定时唤醒。ticketd 的 worker 一轮一个进程，定时唤醒让进程在本轮结束后
+# 空挂着（期间用户追问投不进来，「等后台任务」也看不出来）；醒来时模型又常常已经错过了后台任务的完成通知，接着空等。
+# 等后台任务靠 claude 自己的完成通知；通知被错过时由调度器补一轮（scheduler._missed_bg）。
+DISALLOWED_TOOLS = ("ScheduleWakeup", "CronCreate")
+
+
 def build_command(ticket, settings_path, prompt_text: str) -> List[str]:
     """旧接口（只给 Claude 用，保留给现有测试）；调度器走 executors.get(...).build_command。"""
     cmd = [config.claude_bin(), "-p", "--setting-sources", "user"]
@@ -193,7 +199,8 @@ def build_command(ticket, settings_path, prompt_text: str) -> List[str]:
     else:
         cmd += ["--session-id", ticket["session_id"]]
     cmd += ["--output-format", "stream-json", "--verbose", "--permission-mode", "dontAsk",
-            "--settings", str(settings_path), "--append-system-prompt", prompt_text]
+            "--settings", str(settings_path), "--append-system-prompt", prompt_text,
+            "--disallowedTools", ",".join(DISALLOWED_TOOLS)]
     if config.model():
         cmd += ["--model", config.model()]
     return cmd
@@ -440,6 +447,30 @@ def bg_task_event(d: dict):
     if sub == "task_notification":
         return ("end", tid, "")
     return None
+
+
+BG_SUMMARY_CHARS = 6000  # 子代理的完成通知里 summary 就是它交回的全文（T0140 约 4000 字），output_file 是原始对话记录
+
+
+def bg_task_is_background(d: dict) -> bool:
+    """task_started 是不是 worker 自己放到后台的任务。Claude Code 2.1.316 对较长的前台 Bash 也发 task_started /
+    task_notification（is_backgrounded=False）；子代理自己跑的命令带 parent_task_id / owned_by_subagent。"""
+    return bool(d.get("is_backgrounded")) and not d.get("parent_task_id") and not d.get("owned_by_subagent")
+
+
+def bg_task_moved_to_background(d: dict) -> bool:
+    """前台命令中途被转到后台：system/task_updated，patch.is_backgrounded=True。"""
+    patch = d.get("patch")
+    return (d.get("type") == "system" and d.get("subtype") == "task_updated" and isinstance(d.get("task_id"), str)
+            and isinstance(patch, dict) and patch.get("is_backgrounded") is True)
+
+
+def bg_task_done(d: dict) -> Optional[dict]:
+    """后台任务的完成通知（system/task_notification）里给下一轮看的东西：状态 / 结果文件 / 摘要。"""
+    if d.get("type") != "system" or d.get("subtype") != "task_notification":
+        return None
+    return {"status": _short(str(d.get("status") or ""), 40), "output_file": _short(str(d.get("output_file") or ""), 300),
+            "summary": _short(str(d.get("summary") or ""), BG_SUMMARY_CHARS)}
 
 
 def is_transient(exit_code: Optional[int], result_event: Optional[dict], stderr_text: str) -> bool:

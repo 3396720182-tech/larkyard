@@ -28,6 +28,7 @@ EVENT_LABELS = {
     "card_giveup": "状态卡放弃", "compact": "压缩会话", "compact_failed": "压缩会话失败",
     "project_merge_failed": "档案合并失败", "project_set": "改工单归属", "project_set_failed": "改工单归属失败",
     "project_status_skipped": "档案现状未替换", "project_brief_failed": "任务卡读不了档案",
+    "bg_missed": "漏看后台任务结果、补一轮",
 }
 PROJECT_LINE_KINDS = ("project_merge", "project_sections_missing")  # 已在「项目档案」一行里统计，事件行不再列
 
