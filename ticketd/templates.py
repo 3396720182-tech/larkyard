@@ -557,7 +557,7 @@ def ping_message(ticket_id: str, status: str, summary: str, ask: Optional[str],
         text = prose(summary)
         head = short(split_summary(text)[0].replace("`", ""), DONE_PING_MAX - 1).strip() if text else ""
         line = DONE_PING[status] % (ticket_id, head) if head else DONE_PING[status].split("：")[0] % ticket_id
-        return line + "\n结果在上方卡片，引用这条可追问"
+        return line + "\n点上面的卡片看结果，引用这条可追问"  # 这行回复在状态卡下面，引用就是那张卡
     emoji, word = LABELS[status].split(" ", 1)
     if status == "blocked":
         q = brief(ask or split_summary(prose(summary) or summary)[0], ASK_MAX, paths=False)[0]

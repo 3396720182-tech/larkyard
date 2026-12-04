@@ -32,7 +32,7 @@ A ticket takes up two things in the chat:
 
 Results aren't silently lost when sending goes wrong: if you withdraw the message that opened the ticket, the result goes to the chat instead; during a network outage images and videos wait and still land in the card once the network is back, and only degrade (grey placeholder text, or a separate video message) after failing for more than 10 minutes; re-reporting the same video doesn't upload it again.
 
-Editing the card does not notify you, so a separate one-line ping is sent when you need to answer something, and when a ticket is done or failed ("✅ T0001 好了: <conclusion>" / "❌ T0001 没做成: <reason>"). No ping if the result arrives within 2 minutes of your message (you are probably still looking), or for waiting / dropped tickets. Reply to any message of the ticket to follow up; say "stop", "hold", "go on" or "grant <dir>" to control it.
+Editing the card does not notify you, so a separate one-line ping is sent when you need to answer something, and when a ticket is done or failed ("✅ T0001 好了: <conclusion>" / "❌ T0001 没做成: <reason>"), posted as a reply to the status card so one tap jumps back to the result. No ping if the result arrives within 2 minutes of your message (you are probably still looking), or for waiting / dropped tickets. Reply to any message of the ticket to follow up; say "stop", "hold", "go on" or "grant <dir>" to control it.
 
 ## Routing: Claude Code or Codex
 

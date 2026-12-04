@@ -262,16 +262,24 @@ class CardTest(TicketdTestCase):
         self.flush()
         sent = self.pushed()[before:]
         self.assertLessEqual(len(sent), 1)
+        self.target = sent[0][sent[0].index("--message-id") + 1] if sent else None  # 提醒回复的是哪条消息
         return sent[0][sent[0].index("--text") + 1] if sent else None
 
     def test_done_ping_for_ready(self):
         self.assertEqual(self.finish("ready", "海报 4 张出好了，推荐第 2 张。共用时 12 分钟"),
-                         "✅ T0001 好了：海报 4 张出好了，推荐第 2 张\n结果在上方卡片，引用这条可追问")
+                         "✅ T0001 好了：海报 4 张出好了，推荐第 2 张\n点上面的卡片看结果，引用这条可追问")
         self.assertEqual(self.core.lookup(self.con, "om_fake_1"), "T0001")  # 引用提醒可以追问
+        # 回复在状态卡下面（聊天往下走了也点一下就到结果），不回复用户最近那条消息
+        self.assertEqual(self.target, self.t("T0001")["card_message_id"])
+
+    def test_ask_ping_still_replies_to_users_message(self):
+        # 需要你回答的提醒不变：仍回复用户最近一条消息
+        self.finish("blocked", "缺权限", ask="能放开吗？")
+        self.assertEqual(self.target, "om_req_1")
 
     def test_done_ping_failed(self):
         self.assertEqual(self.finish("failed", "对方接口一直超时。试了 3 次"),
-                         "❌ T0001 没做成：对方接口一直超时\n结果在上方卡片，引用这条可追问")
+                         "❌ T0001 没做成：对方接口一直超时\n点上面的卡片看结果，引用这条可追问")
 
     def test_done_ping_headline_is_short_and_has_no_code(self):
         msg = self.finish("ready", "改好了 `src/a.py` 里的登录重试逻辑，另外顺手把三个相关的单测也一起补上并全部跑通了。")
@@ -283,7 +291,7 @@ class CardTest(TicketdTestCase):
     def test_done_ping_text_edge_cases(self):
         from ticketd import templates
         self.assertEqual(templates.ping_message("T1", "ready", "```\nx = 1\n```", None, done=True),
-                         "✅ T1 好了\n结果在上方卡片，引用这条可追问")  # 只有代码：不把代码当结论
+                         "✅ T1 好了\n点上面的卡片看结果，引用这条可追问")  # 只有代码：不把代码当结论
         self.assertEqual(templates.ping_message("T1", "failed", "", None, done=True).splitlines()[0], "❌ T1 没做成")
         self.assertIsNone(templates.ping_message("T1", "ready", "好了", None))  # 调用方没放行：不推
 

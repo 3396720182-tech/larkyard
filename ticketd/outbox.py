@@ -766,21 +766,24 @@ def _done_ping_due(con, ticket_id: str, report_id: int, reported_at: float) -> b
     return earlier is None
 
 
-def _ping(con, r, message_id: str) -> Optional[str]:
-    """结果覆盖到了状态卡上（编辑不推送提醒）：返回要另推的一行提醒，不推时为 None。
-    需要用户回答时一定推；做完 / 做不成（T0137）在开关打开、且用户等了不短于门槛时推。"""
+def _ping(con, r, message_id: str) -> Tuple[Optional[str], Optional[str]]:
+    """结果覆盖到了状态卡上（编辑不推送提醒）：返回（要另推的一行提醒, 回复哪条消息），不推时提醒为 None。
+    需要用户回答时一定推，回复用户最近一条消息（回复目标为 None，照旧）；做完 / 做不成（T0137）在开关打开、
+    且用户等了不短于门槛时推，回复在状态卡下面：聊天往下走了，点一下引用就回到结果。"""
     if r["report_id"] is None or not message_id:
-        return None
+        return None, None
     t = con.execute("SELECT card_message_id FROM tickets WHERE id=?", (r["ticket_id"],)).fetchone()
     if t is None or t["card_message_id"] != message_id:
-        return None  # 结果是作为新消息发出的，本身就有提醒
+        return None, None  # 结果是作为新消息发出的，本身就有提醒
     rep = con.execute("SELECT status, summary, ask, created_at FROM reports WHERE id=?",
                       (r["report_id"],)).fetchone()
     if not rep:
-        return None
+        return None, None
     done = (config.done_ping() and rep["status"] in templates.DONE_PING
             and _done_ping_due(con, r["ticket_id"], r["report_id"], rep["created_at"]))
-    return templates.ping_message(r["ticket_id"], rep["status"], rep["summary"], rep["ask"], done=done)
+    text = templates.ping_message(r["ticket_id"], rep["status"], rep["summary"], rep["ask"], done=done)
+    asks = bool((rep["ask"] or "").strip()) or rep["status"] == "blocked"
+    return text, (message_id if text and done and not asks else None)
 
 
 def _redirect_to_chat(con, r, info: str):
@@ -1089,14 +1092,14 @@ def _settle(con, r, ok: bool, info: str, permanent: bool, sender) -> bool:
                 _metric(con, r["ticket_id"], "delivery", "card_patched" if oncard else "sent")
             except Exception:
                 pass
-        ping = _ping(con, r, info)
+        ping, ping_to = _ping(con, r, info)
         with db.tx(con):
             con.execute("UPDATE outbox SET status='sent', attempts=?, sent_message_id=?, last_error=NULL"
                         " WHERE id=?", (attempts, info, r["id"]))
             if info:
                 con.execute("INSERT OR IGNORE INTO bindings VALUES(?,?)", (info, r["ticket_id"]))
             if ping:
-                core.enqueue_message(con, r["ticket_id"], ping)
+                core.enqueue_message(con, r["ticket_id"], ping, reply_to=ping_to)
     elif permanent:
         con.execute("UPDATE outbox SET status='dead', attempts=?, last_error=? WHERE id=?",
                     (attempts, info, r["id"]))

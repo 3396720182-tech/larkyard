@@ -4,7 +4,7 @@ T0017 起结果直接覆盖到状态卡上，飞书「编辑消息」不响铃�
 
 ## What Changes
 
-- **做完提醒**（`ticketd/outbox.py` `_ping`、`ticketd/templates.py` `ping_message`）：结果覆盖到卡上之后，`ready` / `failed` 且不带 `--ask` 的，另推一行「✅ T0001 好了：<结论>」/「❌ T0001 没做成：<结论>」+「结果在上方卡片，引用这条可追问」。投递和现有「需要你决定」的提醒一样：回复用户最近一条消息、绑定到工单。
+- **做完提醒**（`ticketd/outbox.py` `_ping`、`ticketd/templates.py` `ping_message`）：结果覆盖到卡上之后，`ready` / `failed` 且不带 `--ask` 的，另推一行「✅ T0001 好了：<结论>」/「❌ T0001 没做成：<结论>」+「点上面的卡片看结果，引用这条可追问」。回复在本单的状态卡下面（聊天往下走了也点一下就回到结果），绑定到工单；「需要你决定」的提醒不变，仍回复用户最近一条消息。
 - **不打扰**：从用户最近一次开口（派单、追问、授权、放开）到结果送达不到 120 秒的不推；同一次开口之后只推一次；`waiting`、`dropped` 不推；结果本身作为新消息发出的不推。
 - **开关**（`ticketd/config.py`）：`TICKETD_DONE_PING`（默认 `on`）、`TICKETD_DONE_PING_AFTER`（默认 `120` 秒）。
 

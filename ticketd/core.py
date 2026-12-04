@@ -441,11 +441,11 @@ def _add_report(con, ticket_id, status, summary, arts, ask, run) -> None:
 
 
 def enqueue_message(con: sqlite3.Connection, ticket_id: str, text: str, card: Optional[dict] = None,
-                    report_id: Optional[int] = None) -> None:
-    """推一条新消息给用户（回复最近一条投递过的用户消息），由发件箱发送。"""
+                    report_id: Optional[int] = None, reply_to: Optional[str] = None) -> None:
+    """推一条新消息给用户，由发件箱发送。默认回复最近一条投递过的用户消息；reply_to 指定回复哪条（做完提醒回复状态卡）。"""
     con.execute("INSERT INTO outbox(ticket_id, reply_to, text, card_json, report_id, created_at)"
                 " VALUES(?,?,?,?,?,?)",
-                (ticket_id, _reply_target(con, ticket_id), text,
+                (ticket_id, reply_to or _reply_target(con, ticket_id), text,
                  json.dumps(card, ensure_ascii=False) if card else None, report_id, db.now()))
 
 
