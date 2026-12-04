@@ -245,6 +245,25 @@ class SchedulerTest(TicketdTestCase):
         log = open(os.path.join(t["workdir"], "过程.log"), encoding="utf-8").read()
         self.assertIn("工单已换了会话", log)
 
+    def test_restart_between_pick_and_start_uses_new_session(self):  # T0142 复查
+        # 调度器读出候选行之后、开轮之前用户「换会话」：这一轮要用新会话，不能 --resume 旧会话再被当成换过会话杀掉
+        tid = self.new_ticket()
+        self.wait(lambda: self.state(tid) == "idle" and tid not in self.sched.running, self.sched)
+        self.core.send_followup(self.con, tid, "om_2", "接着做 [[fake:ready]]")
+        stale = self.core.get(self.con, tid)
+        self.core.restart(self.con, tid)
+        new = self.core.get(self.con, tid)["session_id"]
+        self.assertNotEqual(stale["session_id"], new)
+        self.assertTrue(self.sched.start(stale))
+        self.assertEqual(self.sched.running[tid].session_id, new)
+        self.wait(lambda: tid not in self.sched.running and self.state(tid) == "idle", self.sched)
+        argv = self.argv_log(tid)[-1]["argv"]
+        self.assertNotIn("--resume", argv)
+        self.assertEqual(argv[argv.index("--session-id") + 1], new)
+        self.assertEqual(self.core.last_report(self.con, tid)["status"], "ready")
+        self.assertFalse(self.con.execute("SELECT 1 FROM inputs WHERE ticket_id=? AND status='pending'",
+                                          (tid,)).fetchone())
+
     def test_late_init_from_old_session_does_not_touch_new_session(self):  # T0140
         from ticketd.scheduler import Running
         tid = self.new_ticket()
