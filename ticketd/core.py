@@ -163,7 +163,8 @@ def create_ticket(con: sqlite3.Connection, *, chat_id: str, message_id: str, tit
 
 def lookup(con: sqlite3.Connection, message_id: str) -> Optional[str]:
     row = con.execute("SELECT ticket_id FROM bindings WHERE message_id=?", (message_id,)).fetchone()
-    return row["ticket_id"] if row else None
+    # 系统消息（告警、授权卡、总览卡、报到卡）发出后也会记一条绑定，但它们不属于任何工单：引用它们不算追问某张单
+    return row["ticket_id"] if row and row["ticket_id"] != "_ticketd" else None
 
 
 def send_followup(con: sqlite3.Connection, ticket_id: str, message_id: str, text: str) -> None:

@@ -14,6 +14,7 @@ import type { SessionStore } from '../session/store';
 import type { WorkspaceStore } from '../workspace/store';
 import { commandSessionCatalogIdentity } from '../bot/session-catalog-identity';
 import { lookupMessageThreadId } from '../bot/thread-id';
+import { SAY_COMMAND, sayExample, type TicketRunner } from '../larkyard/ticket-fast-path';
 
 /** Marker key on a button's value object that flags the cardAction as
  * a callback that should be forwarded back to the agent instead
@@ -40,6 +41,8 @@ export interface CardDispatchDeps {
   callbackAuth?: CallbackAuth;
   callbackPolicyFingerprint?: string;
   callbackPolicyFingerprintForScope?: (scope: string) => string | undefined;
+  /** Tests: stand-in for the `ticket` CLI used by the hello card's example buttons. */
+  ticketRunner?: TicketRunner;
 }
 
 export async function handleCardAction(deps: CardDispatchDeps): Promise<void> {
@@ -83,6 +86,22 @@ export async function handleCardAction(deps: CardDispatchDeps): Promise<void> {
   }
 
   const cmd = typeof payload.cmd === 'string' ? payload.cmd : '';
+  // Larkyard hello card (T0139): an example button sends its fixed sentence as the clicker's message.
+  if (cmd === SAY_COMMAND) {
+    await sayExample({
+      channel: deps.channel,
+      key: typeof payload.arg === 'string' ? payload.arg : '',
+      cardMessageId: deps.evt.messageId,
+      chatId,
+      chatType: mode === 'p2p' ? 'p2p' : 'group',
+      threadId,
+      senderId: operatorId,
+      senderName: deps.evt.operator.name,
+      push: (msg) => deps.pending.push(scope, msg),
+      run: deps.ticketRunner,
+    });
+    return;
+  }
   if (cmd) {
     if (isSignedBridgeCallback(payload) && !verifyBridgeToken(deps, payload, scope, cmd)) {
       return;

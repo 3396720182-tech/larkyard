@@ -42,6 +42,21 @@ export function explicitControl(text: string): { intent: Exclude<Intent, 'follow
   return { intent, ticket: `T${m[2]}` };
 }
 
+/** Whole-message phrases answered with a card by ticketd (T0139): the board of my tickets, the hello card. */
+const ASK_WORDS: Record<'board' | 'board-all' | 'hello', readonly string[]> = {
+  board: ['我手上的单', '我的单', '手上的单', '我手上有哪些单', '我手上有什么单'],
+  'board-all': ['我所有的单', '所有的单', '全部的单'],
+  hello: ['你能做什么', '你会做什么', '你可以做什么', '怎么用', '帮助', '能做什么'],
+};
+
+export function askFor(text: string): 'board' | 'board-all' | 'hello' | undefined {
+  const t = normalize(text);
+  for (const [k, words] of Object.entries(ASK_WORDS)) {
+    if (words.includes(t)) return k as 'board' | 'board-all' | 'hello';
+  }
+  return undefined;
+}
+
 /** Exit code and output of one `ticket` CLI call. */
 export interface TicketResult {
   code: number;
@@ -58,6 +73,8 @@ export interface FastPathMessage {
   /** The message this one reply-quotes, if any. */
   quotedId?: string;
   hasResources: boolean;
+  /** Group chats list only the tickets sent from this chat on the board card. */
+  groupChatId?: string;
 }
 
 export interface FastPathOutcome {
@@ -77,6 +94,18 @@ export async function routeTicketMessage(
   run: TicketRunner,
 ): Promise<FastPathOutcome | undefined> {
   if (msg.hasResources) return undefined;
+  const ask = msg.quotedId ? undefined : askFor(msg.content);
+  if (ask) {
+    const args =
+      ask === 'hello'
+        ? ['hello', '--message', msg.messageId]
+        : ['board', '--message', msg.messageId, ...(ask === 'board-all' ? ['--all'] : []),
+           ...(msg.groupChatId ? ['--chat', msg.groupChatId] : [])];
+    const done = await run(args);
+    // ticketd sends the card itself (it answers this message); a refusal goes back to the session.
+    if (!done || done.code !== 0) return undefined;
+    return { ticket: '', action: args[0]!, reply: done.stdout.trim() };
+  }
   const explicit = explicitControl(msg.content);
   if (explicit) {
     const done = await run([CONTROL_COMMAND[explicit.intent], explicit.ticket]);
@@ -177,11 +206,13 @@ export async function tryTicketFastPath(input: {
       content: msg.content.replace(/^(@\S+\s*)+/u, '').trim(),
       quotedId: quotedMessageId(msg, input.chatMode),
       hasResources: msg.resources.length > 0,
+      groupChatId: input.chatMode === 'p2p' ? undefined : msg.chatId,
     },
     input.run ?? createTicketRunner(bin),
   );
   if (!out) return false;
   log.info('intake', 'larkyard-fast-path', { msgId: msg.messageId, ticket: out.ticket, action: out.action });
+  if (!out.reply) return true; // the card is on its way from ticketd: nothing else to say
   try {
     await input.channel.send(
       msg.chatId,
@@ -193,4 +224,78 @@ export async function tryTicketFastPath(input: {
     log.warn('intake', 'larkyard-fast-path-reply-failed', { msgId: msg.messageId, err: String(err) });
   }
   return true;
+}
+
+/** The hello card's example buttons carry only this command and an example key (T0139). */
+export const SAY_COMMAND = 'larkyard.say';
+const SAY_DEDUP_MS = 10_000;
+const recentSays = new Map<string, number>();
+
+/**
+ * A click on an example button of the hello card: look up the sentence by key
+ * (`ticket example <key>`; unknown keys are ignored, so a forged button can
+ * only send one of the fixed sentences), post "你点了：…" under the card, and
+ * hand that sentence to the bridge session as if the clicker had typed it. The
+ * session dispatches as usual; the new ticket binds to the "你点了" message, so
+ * clicking twice never collides on one message id. Returns the queued message,
+ * or undefined when nothing was done.
+ */
+export async function sayExample(input: {
+  channel: LarkChannel;
+  key: string;
+  cardMessageId: string;
+  chatId: string;
+  chatType: 'p2p' | 'group';
+  threadId?: string;
+  senderId: string;
+  senderName?: string;
+  push: (msg: NormalizedMessage) => void;
+  bin?: string;
+  run?: TicketRunner;
+  now?: () => number;
+}): Promise<NormalizedMessage | undefined> {
+  const bin = input.bin ?? process.env.LARKYARD_TICKET_BIN;
+  if (!input.run && !bin) return undefined;
+  if (!/^[a-z0-9-]{1,32}$/.test(input.key)) return undefined;
+  const now = (input.now ?? Date.now)();
+  const dedupKey = `${input.cardMessageId}|${input.key}|${input.senderId}`;
+  const last = recentSays.get(dedupKey);
+  if (last !== undefined && now - last < SAY_DEDUP_MS) return undefined;
+  recentSays.set(dedupKey, now);
+  for (const [k, at] of recentSays) if (now - at >= SAY_DEDUP_MS) recentSays.delete(k);
+  const found = await (input.run ?? createTicketRunner(bin!))(['example', input.key]);
+  const say = found && found.code === 0 ? found.stdout.trim() : '';
+  if (!say) {
+    log.info('cardAction', 'larkyard-say-unknown', { key: input.key });
+    return undefined;
+  }
+  let messageId: string;
+  try {
+    ({ messageId } = await input.channel.send(
+      input.chatId,
+      { text: `你点了：${say}` },
+      { replyTo: input.cardMessageId, ...(input.threadId ? { replyInThread: true } : {}) },
+    ));
+  } catch (err) {
+    log.warn('cardAction', 'larkyard-say-send-failed', { key: input.key, err: String(err) });
+    return undefined;
+  }
+  const msg: NormalizedMessage = {
+    messageId,
+    chatId: input.chatId,
+    chatType: input.chatType,
+    threadId: input.threadId,
+    senderId: input.senderId,
+    senderName: input.senderName,
+    content: say,
+    rawContentType: 'text',
+    resources: [],
+    mentions: [],
+    mentionAll: false,
+    mentionedBot: true,
+    createTime: now,
+  };
+  input.push(msg);
+  log.info('cardAction', 'larkyard-say', { key: input.key, msgId: messageId });
+  return msg;
 }

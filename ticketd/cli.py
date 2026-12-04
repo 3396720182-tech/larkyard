@@ -75,6 +75,14 @@ def build_parser() -> argparse.ArgumentParser:
     g.add_argument("--local-net", action="store_true", help="放开本机网络：连本机端口、在本机监听（只对 Claude 单生效）")
     g.add_argument("--socket", help="放开一个 unix socket 路径（如 /var/run/docker.sock；只对 Claude 单生效）")
     sub.add_parser("ls")
+    bd = sub.add_parser("board", help="「我手上的单」：回复这条消息发一张总览卡（等你拍板 / 在跑 / 做完）")
+    bd.add_argument("--message", required=True, help="回复哪条消息")
+    bd.add_argument("--chat", help="群聊时给群的 chat_id：只列这个群里派的单；私聊不给，列全部")
+    bd.add_argument("--all", action="store_true", help="每组最多 30 行（默认 8 行）")
+    he = sub.add_parser("hello", help="报到卡：能做什么 + 点一下就开单的例句；不给 --message 时私信主人")
+    he.add_argument("--message", help="回复哪条消息")
+    ex = sub.add_parser("example", help="报到卡例句按钮的原话（bridge 点击时用）")
+    ex.add_argument("key")
     pj = sub.add_parser("project", help="项目档案：new / ls / show / import / set")
     pjs = pj.add_subparsers(dest="action", required=True)
     pn = pjs.add_parser("new", help="登记一个项目")
@@ -204,6 +212,24 @@ def cmd_send(con, a) -> str:
     if core.get(con, a.ticket)["state"] == "held":
         return _with_warning("已转给 %s（暂停中，放开后处理）" % a.ticket)
     return _with_warning("已转给 %s" % a.ticket)
+
+
+def cmd_board(con, a) -> str:
+    from . import board
+    return board.send_board(con, a.message, a.chat, a.all)
+
+
+def cmd_hello(con, a) -> str:
+    from . import board
+    return board.send_hello(con, a.message)
+
+
+def cmd_example(con, a) -> str:
+    from . import board
+    say = board.example(a.key)
+    if say is None:
+        raise LookupMiss()
+    return say
 
 
 def cmd_lookup(con, a) -> str:
@@ -649,7 +675,7 @@ def cmd_show(con, a) -> str:
 COMMANDS = {
     "new": cmd_new, "send": cmd_send, "lookup": cmd_lookup, "report": cmd_report,
     "stop": cmd_stop, "hold": cmd_hold, "release": cmd_release, "restart": cmd_restart, "approve": cmd_approve, "grant": cmd_grant,
-    "project": cmd_project, "ls": cmd_ls, "show": cmd_show, "stats": cmd_stats, "doctor": cmd_doctor,
+    "project": cmd_project, "ls": cmd_ls, "board": cmd_board, "hello": cmd_hello, "example": cmd_example, "show": cmd_show, "stats": cmd_stats, "doctor": cmd_doctor,
     "telemetry": cmd_telemetry, "update": cmd_update, "enroll": cmd_enroll, "console": cmd_console, "diag": cmd_diag,
     "setup": cmd_setup, "bridge": cmd_bridge,
 }

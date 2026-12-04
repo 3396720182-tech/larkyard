@@ -34,6 +34,8 @@ Results aren't silently lost when sending goes wrong: if you withdraw the messag
 
 Editing the card does not notify you, so a separate one-line ping is sent when you need to answer something, and when a ticket is done or failed ("✅ T0001 好了: <conclusion>" / "❌ T0001 没做成: <reason>"), posted as a reply to the status card so one tap jumps back to the result. No ping if the result arrives within 2 minutes of your message (you are probably still looking), or for waiting / dropped tickets. Reply to any message of the ticket to follow up; say "stop", "hold", "go on" or "grant <dir>" to control it.
 
+Say "我手上的单" (my tickets) in a DM to get a board card: three groups, "waiting for you" first, then running, then done; up to 8 rows each ("我所有的单" for up to 30). In a group it lists only that group's tickets. It is a snapshot and does not refresh. Ask "你能做什么" (what can you do) for a hello card: what Larkyard does, how to use it, and example buttons that send the sentence for you and open a ticket right away (the image and footage examples appear only when those tools are installed). You also get one in a DM right after setup confirms the owner.
+
 ## Routing: Claude Code or Codex
 
 | What you say in Feishu | Who does it |

@@ -83,6 +83,14 @@ def samples():
     c = templates.result_card(tid, t()["title"], wd, "ready", "一句话结果", [wd + "/结果.md"], None, ["读代码"], 600)
     c["body"]["elements"].insert(len(c["body"]["elements"]) - 1, templates.note(templates.cost_hint(tid, 88, 30)))
     out.append(("结果卡 成本提示", c))
+    # 总览卡、报到卡（T0139）：三组都有、某组被截断；报到卡带全部例句按钮
+    from ticketd import board
+    rows = lambda n, info: [{"id": "T%04d" % (i + 1), "title": "标题%d" % i, "info": info, "key": i, "at": now}  # noqa: E731
+                            for i in range(n)]
+    out.append(("总览卡", board.board_card({"waiting": rows(2, "要推送分支并开 PR 吗？推荐：执行"),
+                                          "running": rows(2, "读资料 · 12 分钟"),
+                                          "done": rows(10, "海报 4 张出好了")}, now)))
+    out.append(("报到卡", board.hello_card(["gen-image", "asset-search"])))
     out.append(("收起", card.render(t(), card.view(con, t(), now), [], now)))
     con.execute("UPDATE outbox SET status='dead'")
     out.append(("终态直写", card.render(t(), card.view(con, t(), now), [], now)))

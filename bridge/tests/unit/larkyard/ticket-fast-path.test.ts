@@ -207,3 +207,91 @@ describe('createTicketRunner (real process)', () => {
     expect(Date.now() - started).toBeLessThan(5000);
   });
 });
+
+describe('board and hello cards (T0139)', () => {
+  it('recognises only the whole phrases', async () => {
+    const { askFor } = await import('../../../src/larkyard/ticket-fast-path');
+    expect(askFor('我手上的单')).toBe('board');
+    expect(askFor('@Larkyard 我手上的单？')).toBe('board');
+    expect(askFor('我所有的单')).toBe('board-all');
+    expect(askFor('你能做什么')).toBe('hello');
+    expect(askFor('帮助')).toBe('hello');
+    expect(askFor('帮我看看我手上的单哪个最急')).toBeUndefined();
+    expect(askFor('帮助我写个周报')).toBeUndefined();
+  });
+
+  it('runs ticket board and stays silent when ticketd sends the card', async () => {
+    const t = fakeTicket({ board: ok('') });
+    const out = await routeTicketMessage({ messageId: 'om_2', content: '我手上的单', hasResources: false }, t.run);
+    expect(t.calls).toEqual([['board', '--message', 'om_2']]);
+    expect(out?.reply).toBe('');
+  });
+
+  it('scopes the board to the group and relays a one-line answer', async () => {
+    const t = fakeTicket({ board: ok('手上没有单\n') });
+    const out = await routeTicketMessage(
+      { messageId: 'om_2', content: '我所有的单', hasResources: false, groupChatId: 'oc_g' }, t.run);
+    expect(t.calls).toEqual([['board', '--message', 'om_2', '--all', '--chat', 'oc_g']]);
+    expect(out?.reply).toBe('手上没有单');
+  });
+
+  it('runs ticket hello; a failure goes back to the session', async () => {
+    const t = fakeTicket({ hello: err('错误：内部错误') });
+    const out = await routeTicketMessage({ messageId: 'om_2', content: '你能做什么', hasResources: false }, t.run);
+    expect(t.calls).toEqual([['hello', '--message', 'om_2']]);
+    expect(out).toBeUndefined();
+  });
+
+  it('a quoted 帮助 is still a follow-up on the quoted ticket', async () => {
+    const t = fakeTicket({ lookup: ok('T0005\n'), send: ok('已转给 T0005') });
+    await routeTicketMessage({ messageId: 'om_2', content: '帮助', quotedId: 'om_1', hasResources: false }, t.run);
+    expect(t.calls[0]).toEqual(['lookup', '--message', 'om_1']);
+  });
+});
+
+describe('sayExample (hello card buttons, T0139)', () => {
+  function channel() {
+    const sent: Array<{ chatId: string; content: unknown; opts: unknown }> = [];
+    return {
+      sent,
+      ch: { send: async (chatId: string, content: unknown, opts: unknown) => {
+        sent.push({ chatId, content, opts });
+        return { messageId: `om_said${sent.length}` };
+      } } as never,
+    };
+  }
+  const base = { cardMessageId: 'om_card', chatId: 'oc_dm', chatType: 'p2p' as const, senderId: 'ou_me' };
+
+  it('posts 你点了 under the card and queues the sentence as the clicker', async () => {
+    const { sayExample } = await import('../../../src/larkyard/ticket-fast-path');
+    const c = channel();
+    const t = fakeTicket({ example: ok('出 4 张春节活动海报，暖色调\n') });
+    const pushed: unknown[] = [];
+    const msg = await sayExample({ ...base, channel: c.ch, key: 'poster', run: t.run, push: (m) => pushed.push(m), now: () => 1 });
+    expect(t.calls).toEqual([['example', 'poster']]);
+    expect(c.sent).toEqual([{ chatId: 'oc_dm', content: { text: '你点了：出 4 张春节活动海报，暖色调' }, opts: { replyTo: 'om_card' } }]);
+    expect(pushed).toHaveLength(1);
+    expect(msg?.messageId).toBe('om_said1');
+    expect(msg?.content).toBe('出 4 张春节活动海报，暖色调');
+    expect(msg?.senderId).toBe('ou_me');
+  });
+
+  it('ignores unknown keys, bad keys and a double click', async () => {
+    const { sayExample } = await import('../../../src/larkyard/ticket-fast-path');
+    const c = channel();
+    const pushed: unknown[] = [];
+    const push = (m: unknown) => pushed.push(m);
+    const unknown = fakeTicket({ example: miss });
+    expect(await sayExample({ ...base, channel: c.ch, key: 'nope', run: unknown.run, push, now: () => 1 })).toBeUndefined();
+    const bad = fakeTicket({});
+    expect(await sayExample({ ...base, channel: c.ch, key: '../x; rm', run: bad.run, push, now: () => 1 })).toBeUndefined();
+    expect(bad.calls).toEqual([]);
+    const t = fakeTicket({ example: ok('写一份清单') });
+    await sayExample({ ...base, cardMessageId: 'om_c2', channel: c.ch, key: 'doc', run: t.run, push, now: () => 100 });
+    await sayExample({ ...base, cardMessageId: 'om_c2', channel: c.ch, key: 'doc', run: t.run, push, now: () => 5_000 });
+    expect(pushed).toHaveLength(1);
+    await sayExample({ ...base, cardMessageId: 'om_c2', channel: c.ch, key: 'doc', run: t.run, push, now: () => 20_000 });
+    expect(pushed).toHaveLength(2);
+    expect(c.sent).toHaveLength(2);
+  });
+});

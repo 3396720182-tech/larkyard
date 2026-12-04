@@ -1,0 +1,10 @@
+- [x] `ticketd/board.py`：分组、排序、截断、两张卡、文字兜底、入发件箱
+- [x] `ticket board` / `ticket hello` / `ticket example`
+- [x] `core.lookup` 不返回 `_ticketd`
+- [x] `ticket setup` 认完主人后私信报到卡
+- [x] bridge 快速通道整句识别；`larkyard.say` 点击处理
+- [x] 主会话约定：查进度、问能做什么
+- [x] 测试：`tests/test_board.py`、bridge 单测和回调集成测试
+- [x] `scripts/validate_cards.py` 两张卡通过飞书校验
+- [x] spec §5.6、README、CHANGELOG
+- [ ] 发版后在飞书里看一眼实际排版

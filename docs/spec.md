@@ -253,6 +253,31 @@ ticket report --status ready|blocked|failed|dropped|waiting \
 
 用户问进度时，主会话读这两个命令的输出，用一两句回答，不打扰 worker。
 
+**调整（2026-12-05，T0139）总览卡和报到卡**（`ticketd/board.py`）
+
+| 命令 | 内容 |
+|---|---|
+| `ticket board --message <id> [--chat <oc_>] [--all]` | 回复这条消息发「我手上的单」总览卡；一单都没有时不发卡，输出「手上没有单」 |
+| `ticket hello [--message <id>]` | 回复这条消息发报到卡；不给 `--message` 时私信主人 |
+| `ticket example <编号>` | 报到卡例句的原话；编号不认识时退出码 1 |
+
+- 总览卡分三组，按 `card.view` 判断（和状态卡同一口径）：
+  - 等你拍板：最近一次终态汇报是 blocked，或带 `--ask`（dropped 除外），工单没停止、没失败、不在跑。显示问题的第一句。等得最久的在前。
+  - 在跑：running、queued、held，或有待处理的输入。显示阶段和用时；疑似卡住、排队、临时故障、等后台任务、正在发送结果时显示状态卡的标签。开始早的在前。
+  - 做完：其余（ready、failed、waiting、dropped、已停止、还没有结果）。显示日期和结论的第一句，failed 前加 ❌。最近更新的在前。
+  - 每组最多 8 行（`--all` 30 行），多出来的写「还有 N 单，说『我所有的单』看完整列表」。每行的问题 / 结论最长 40 字，去掉代码和反引号。文字一律 plain_text。
+  - 私聊列全部工单（现在只为主人派单）；群聊给 `--chat` 只列 `chat_id` 是这个群的单。
+  - 卡头「我手上的单 · 截至 HH:MM」，是快照，不刷新，不放按钮。
+- 报到卡：一句介绍、我能做什么、怎么用、例句按钮。例句是 `board.EXAMPLES` 里的固定句子，出图那句要求装了 `gen-image`、找素材那句要求装了 `asset-search`（`skills.installed()`）。按钮的回调值只有 `{"cmd": "larkyard.say", "arg": <编号>}`。
+- 两张卡走系统消息那一路：发件箱 `ticket_id = _ticketd`，`reply_to` 是用户这条消息（报到卡私信主人时是 `@owner`）。发出后发件箱照旧写一条绑定，但 `core.lookup` 不再把 `_ticketd` 当工单返回：引用系统消息回复交给主会话判断。
+- 叫出来：
+  - bridge 快速通道（§13.x）：没有引用、整条消息（去掉开头 @ 和句末标点）恰好是「我手上的单 / 我的单 / 手上的单 / 我手上有哪些单 / 我手上有什么单」→ `ticket board`；「我所有的单 / 所有的单 / 全部的单」→ 加 `--all`；「你能做什么 / 你会做什么 / 你可以做什么 / 怎么用 / 帮助 / 能做什么」→ `ticket hello`。群里加 `--chat <群>`。命令成功且没有输出时 bridge 不再回复（卡由 ticketd 发）；有输出时把它作为文字回复；失败交回主会话。
+  - 其他说法由主会话执行 `ticket board` / `ticket hello`（`workspace/CLAUDE.md.tmpl`「查进度」「问能做什么」）。
+  - `ticket setup` 认完主人（之前 config.env 里没有主人）后私信主人一张报到卡。
+- 例句按钮（bridge `src/card/dispatcher.ts` → `src/larkyard/ticket-fast-path.ts` 的 `sayExample`）：点击照常经过卡片回调的访问控制（私聊看允许的人，群聊看允许的群和人）。编号只能是小写字母、数字和连字符；bridge 执行 `ticket example <编号>` 取原话，取不到就忽略。然后用机器人回复报到卡一条「你点了：<原话>」，把原话作为点击人发的一条消息（消息号用这条「你点了」，在群里算 @ 了机器人）放进这个会话的主会话队列，主会话照常派单。用「你点了」的消息号是因为派单要绑定一条唯一的消息，报到卡的消息号点第二次就会冲突。同一张卡、同一个编号、同一个人 10 秒内只认一次。没有 `LARKYARD_TICKET_BIN` 的 bridge 忽略这类点击。
+- 不做：定时推总览卡（周报不变）；例句按人定制；点按钮先改再发。
+- 测试：`tests/test_board.py`（分组、排序、截断、空、群范围、去代码、发件箱和不绑定、技能过滤、按钮只带编号、CLI）；bridge `tests/unit/larkyard/ticket-fast-path.test.ts`（整句识别、路由、`sayExample` 的发送、入队、未知编号、非法编号、连点）、`tests/integration/card/callback-dispatch.test.ts`（回调进主会话队列）；`scripts/validate_cards.py` 加两张卡。
+
 ## 6. 权限边界
 
 - 默认只能写工单目录，加上 `grants` 里的目录。

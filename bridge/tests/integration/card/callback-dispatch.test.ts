@@ -65,6 +65,18 @@ describe('signed card callback dispatch', () => {
     expect(queued[0]?.chatType).toBe('group');
   });
 
+  it('hello card example buttons queue the fixed sentence for allowed users only (T0139)', async () => {
+    const h = await createHarness();
+    const run = async (args: string[]) =>
+      args[0] === 'example' && args[1] === 'doc' ? { code: 0, stdout: '写一份新人入职第一周的清单\n', stderr: '' } : { code: 1, stdout: '', stderr: '' };
+    await h.dispatch({ cmd: 'larkyard.say', arg: 'doc' }, undefined, { ticketRunner: run });
+    const queued = h.pending.cancel('oc_group');
+    expect(queued).toHaveLength(1);
+    expect(queued[0]?.content).toBe('写一份新人入职第一周的清单');
+    await h.dispatch({ cmd: 'larkyard.say', arg: 'nope' }, undefined, { ticketRunner: run });
+    expect(h.pending.cancel('oc_group')).toHaveLength(0);
+  });
+
   it('drops legacy Claude callback markers before command dispatch', async () => {
     const h = await createHarness();
     const activeRun = h.agent.run({ runId: 'run-active', prompt: 'running' }) as FakeAgentRun;
@@ -125,7 +137,11 @@ type Harness = {
   controls: Controls;
   pending: PendingQueue;
   auth: CallbackAuth;
-  dispatch(value: Record<string, unknown>, formValue?: Record<string, unknown>): Promise<void>;
+  dispatch(
+    value: Record<string, unknown>,
+    formValue?: Record<string, unknown>,
+    extra?: Partial<Parameters<typeof handleCardAction>[0]>,
+  ): Promise<void>;
   token(
     action: string,
     overrides?: { operatorOpenId?: string; nonce?: string; scope?: string },
@@ -201,7 +217,7 @@ async function createHarness(
         ttlMs: 60_000,
       });
     },
-    dispatch: (value, formValue) =>
+    dispatch: (value, formValue, extra = {}) =>
       handleCardAction({
         channel: channel as unknown as Parameters<typeof handleCardAction>[0]['channel'],
         evt: cardEvent(value, formValue),
@@ -214,6 +230,7 @@ async function createHarness(
         chatModeCache,
         ...(opts.callbackAuth === false ? {} : { callbackAuth: auth }),
         callbackPolicyFingerprint: 'fp-1',
+        ...extra,
       }),
   };
 }

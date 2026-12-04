@@ -348,6 +348,19 @@ class Wizard:
             return sender
         return None
 
+    def send_hello(self) -> None:
+        """刚认完主人：私信一张报到卡（能做什么 + 例句按钮，T0139）。发不出去不影响安装。"""
+        from . import board
+        try:
+            con = db.connect()
+            try:
+                board.send_hello(con)
+            finally:
+                con.close()
+            self.t.say("   已私信你一张报到卡：写着能做什么，点例句就能开第一张单")
+        except Exception:  # noqa: BLE001
+            pass
+
     def step_user_auth(self, profile: str, ask: bool = True) -> None:
         if not self.t.interactive:
             return
@@ -407,7 +420,9 @@ def run(profile: str = "", workspace: str = "", app_id: str = "", user_auth_only
     w.step_workspace(ws)
     managed = w.step_services(profile)
     if managed:
-        w.step_owner(profile)
+        had = (config.file_value("TICKETD_OWNER") or "").strip()
+        if w.step_owner(profile) and not had:
+            w.send_hello()
     else:
         w.t.say("④ 主人：bridge 是分开安装的，迁移后再执行 ticket setup 认主人（或手动填 TICKETD_OWNER）")
     w.step_user_auth(profile)
