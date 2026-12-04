@@ -355,7 +355,8 @@ class Scheduler:
         tid = t["id"]
         workdir = Path(t["workdir"])
         with db.tx(self.con):
-            if core.get(self.con, tid)["state"] not in ("queued", "idle", "failed"):
+            t = core.get(self.con, tid)  # 候选行读出后用户可能换了会话：会话号、任务卡一律用事务里的这一行
+            if t["state"] not in ("queued", "idle", "failed") or not self._needs_compact(t):
                 return False
             mark = self.con.execute("SELECT COALESCE(MAX(id),0) FROM reports WHERE ticket_id=?", (tid,)).fetchone()[0]
             core.touch(self.con, tid, state="running", last_action_at=db.now(), stall_alerted=0,
@@ -394,8 +395,11 @@ class Scheduler:
         gp = core.grants(self.con, tid)
         workdir = Path(t["workdir"])
         with db.tx(self.con):
-            if core.get(self.con, tid)["state"] not in ("queued", "idle", "failed"):
-                return False  # 读取候选行之后用户可能已停止/暂停
+            # 读取候选行之后用户可能已停止/暂停，或「换会话」（restart）：会话号、任务卡、命令一律用事务里重读的这一行，
+            # 否则新会话的输入会被 --resume 旧会话的进程领走，下一个 tick 又被当成换过会话杀掉，输入白白消耗
+            t = core.get(self.con, tid)
+            if t["state"] not in ("queued", "idle", "failed") or self._needs_compact(t):
+                return False
             held = self.con.execute("SELECT path, ticket_id FROM locks WHERE ticket_id<>?", (tid,)).fetchall()
             if any(overlaps(g, h["path"]) for g in gp for h in held):
                 return False
@@ -848,7 +852,7 @@ class Scheduler:
                 # 一个 tick 都没看到 stopped，状态已经回到 idle（T0140：stop + restart 相隔几毫秒，旧进程又跑了 44 分钟，
                 # 还把 session_started 记到了从没建出来的新会话上）。只有 _settle 会在进程活着时把 running 改走
                 r.user_halt = state if state in ("stopped", "held") else ("stopped" if _replaced(r, t) else "held")
-                why = {"held": "用户暂停"}.get(state, "用户停止")
+                why = {"held": "用户暂停"}.get(r.user_halt, "用户停止")
                 if state not in ("stopped", "held"):
                     why += "（工单已%s）" % ("换了会话" if _replaced(r, t) else "恢复")
                 self._terminate(r, why)
