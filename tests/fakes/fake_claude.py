@@ -16,6 +16,8 @@ with Path(".fake_argv.jsonl").open("a", encoding="utf-8") as f:
 history = [json.loads(x)["card"] for x in Path(".fake_argv.jsonl").read_text(encoding="utf-8").splitlines() if x]
 modes = re.findall(r"\[\[fake:([a-z_]+)\]\]", "\n".join(history))
 mode = modes[-1] if modes else "ready"
+if os.environ.get("FAKE_MODE_OVERRIDE") and "--session-id" in argv:  # 换会话后的首轮按测试指定的行为
+    mode = os.environ["FAKE_MODE_OVERRIDE"]
 sid = argv[argv.index("--session-id") + 1] if "--session-id" in argv else argv[argv.index("--resume") + 1]
 
 
@@ -27,6 +29,13 @@ def report(*args):
     subprocess.run(["ticket", "report"] + list(args), check=True)
 
 
+if "--resume" in argv and Path(".lost_sessions").exists() and sid in Path(".lost_sessions").read_text().split():
+    # 会话在 claude 里不存在（T0140）：真实 claude 不发 init，0 秒退出，stderr 和 result.errors 都是这句
+    msg = "No conversation found with session ID: %s" % sid
+    sys.stderr.write(msg + "\n")
+    emit({"type": "result", "subtype": "error_during_execution", "is_error": True, "num_turns": 0,
+          "session_id": sid, "total_cost_usd": 0, "errors": [msg]})
+    sys.exit(1)
 emit({"type": "system", "subtype": "init", "session_id": sid})
 if argv and argv[-1].startswith("/compact"):
     # 会话压缩（ticketd 在上下文很大时先跑这一轮）：不读任务卡、不汇报

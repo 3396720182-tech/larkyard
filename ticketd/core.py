@@ -516,19 +516,71 @@ def restart(con: sqlite3.Connection, ticket_id: str) -> None:
         t = get(con, ticket_id)
         if t["state"] in ("running", "queued"):
             raise TicketError("%s 正在运行或排队，先停止或暂停再换会话" % ticket_id)
-        asks = con.execute("SELECT text FROM inputs WHERE ticket_id=? AND kind='followup' ORDER BY id",
-                           (ticket_id,)).fetchall()
-        text = FRESH_TEXT
-        if asks:
-            shown = asks[-10:]
-            text += "\n\n用户在之前会话里的追问（按时间顺序%s）：\n" % (
-                "，只列最近 10 条" if len(asks) > 10 else "")
-            text += "\n".join("%d. %s" % (i + 1, templates.short(a["text"], 500)) for i, a in enumerate(shown))
+        text = _fresh_text(con, ticket_id, FRESH_TEXT, delivered_only=False)
         # 之前没投递的输入已经包含在上面的追问里，标掉，免得新会话里重复
         con.execute("UPDATE inputs SET status='delivered' WHERE ticket_id=? AND status='pending'", (ticket_id,))
         touch(con, ticket_id, session_id=str(uuid.uuid4()), session_started=0, state="idle",
               retries=0, retry_at=0, outage_since=None, session_cost=0, auto_halted=0)
         add_input(con, ticket_id, "fresh", text)
+
+
+def _fresh_text(con: sqlite3.Connection, ticket_id: str, head: str, delivered_only: bool) -> str:
+    """换会话时给新会话的说明，附上历次追问（最多最近 10 条）。delivered_only：还没投递的追问会原样投递，不重复列。"""
+    asks = con.execute("SELECT text FROM inputs WHERE ticket_id=? AND kind='followup'%s ORDER BY id"
+                       % (" AND status<>'pending'" if delivered_only else ""), (ticket_id,)).fetchall()
+    text = head
+    if asks:
+        shown = asks[-10:]
+        text += "\n\n用户在之前会话里的追问（按时间顺序%s）：\n" % (
+            "，只列最近 10 条" if len(asks) > 10 else "")
+        text += "\n".join("%d. %s" % (i + 1, templates.short(a["text"], 500)) for i, a in enumerate(shown))
+    return text
+
+
+LOST_TEXT = ("这一轮换了新会话：ticketd 记下的会话在 Claude Code 里找不到了（No conversation found），已自动换新会话。"
+             "你看不到之前的对话，先读工单目录里的 结果.md、过程.log 和已有产物，弄清做到哪一步，再接着做；"
+             "不要重复已经完成的外部动作（沙箱外执行跑没跑过，看工单目录里的 沙箱外执行-R*.log）。"
+             "用户追问里如果有「执行」「批准」，多半是想批准你之前的沙箱外执行申请，但那时已经没有待批准的申请，"
+             "才转成了追问：核对脚本和现状后重新用 --run 申请。")
+# 用户发起的输入（派单、追问、放开、授权、换会话、沙箱外执行结果）。ticketd 自己补的通知（重试、恢复、漏看后台任务、
+# 会话丢失后换会话）不算：它们不代表新情况
+USER_INPUT_KINDS = ("assignment", "followup", "release", "fresh", "run_result", "grant")
+
+
+def discard_spool(spool_dir: str) -> int:
+    """被停掉的进程留在 .reports/ 里、没收的汇报改名作废（*.json → *.json.bad），免得下一轮当成自己的汇报收进来。
+    目录由 worker 控制：不跟随链接，只按目录 fd 改名。"""
+    try:
+        dfd = os.open(str(spool_dir), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError:
+        return 0
+    n = 0
+    try:
+        for name in os.listdir(dfd):
+            if name.endswith(".json") and not name.startswith("."):
+                try:
+                    os.rename(name, name + ".bad", src_dir_fd=dfd, dst_dir_fd=dfd)
+                    n += 1
+                except OSError:
+                    pass
+    finally:
+        os.close(dfd)
+    return n
+
+
+def session_lost(con: sqlite3.Connection, ticket_id: str, input_ids: Iterable[int]) -> None:
+    """续做时会话找不到了（T0140）：自动换新会话，这一轮的输入改回 pending 原样投递，不让用户的消息被吞掉。"""
+    with db.tx(con):
+        # 旧的换会话 / 重试 / 恢复通知不再投递：新会话的说明已经替代它们
+        con.executemany("UPDATE inputs SET status='pending' WHERE id=? AND ticket_id=?"
+                        " AND kind NOT IN ('fresh','retry','recovery','session_lost')", [(i, ticket_id) for i in input_ids])
+        con.execute("UPDATE inputs SET status='delivered' WHERE ticket_id=? AND status='pending'"
+                    " AND kind IN ('retry','recovery')", (ticket_id,))
+        text = _fresh_text(con, ticket_id, LOST_TEXT, delivered_only=True)
+        touch(con, ticket_id, session_id=str(uuid.uuid4()), session_started=0, session_cost=0,
+              retries=0, retry_at=0, outage_since=None)
+        touch_if(con, ticket_id, ("running",), state="idle", pid=None)
+        add_input(con, ticket_id, "session_lost", text)
 
 
 def _cost_hint(con: sqlite3.Connection, t) -> Optional[str]:
