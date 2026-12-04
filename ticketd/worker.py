@@ -387,6 +387,20 @@ def result_error_text(result_event: Optional[dict]) -> str:
     return str(result_event.get("result") or result_event.get("subtype") or "").strip()
 
 
+SESSION_MISSING = "no conversation found with session id"
+
+
+def session_missing(result_event: Optional[dict], stderr_text: str) -> bool:
+    """claude --resume 的会话不存在（T0140：0 秒退出，result.errors 和 stderr 都是「No conversation found with
+    session ID: …」）。原样重试永远不会好，要换新会话。"""
+    errs = result_event.get("errors") if isinstance(result_event, dict) else None
+    parts = [stderr_text or "", result_error_text(result_event)]
+    if isinstance(errs, list):
+        parts += [e for e in errs if isinstance(e, str)]
+    text = "\n".join(parts)
+    return SESSION_MISSING in text.lower()
+
+
 CLIENT_ERROR_RE = re.compile(r"\bapi error:?\s*(?:400|404|413|422)\b")
 
 
