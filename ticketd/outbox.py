@@ -743,15 +743,44 @@ def _doc_failures(con, r) -> list:
         return []
 
 
+# 用户发起的输入（与 card._user_round 同一口径）：做完提醒的门槛从用户最近一次开口算起
+USER_INPUTS = ("assignment", "followup", "grant", "release", "fresh")
+
+
+def _done_ping_due(con, ticket_id: str, report_id: int, reported_at: float) -> bool:
+    """这份 ready / failed 汇报覆盖到卡上之后要不要推做完提醒（开关已开）。
+    从用户最近一次开口（派单、追问、授权、放开；只看汇报之前的）算到现在（结果送到的时刻）：
+    不到门槛不推，用户多半还在看。不用本轮的开始时间：排队、故障等待后重跑的轮次本身很短，但用户早已走开；
+    也不算到汇报时刻：传大视频、断网时结果可能晚很久才送到。算不出时宁可推，不漏。
+    同一次开口之后已经有过会推提醒的终态汇报（同一轮改口又交一份）：卡片再覆盖一次，不再推第二行。"""
+    marks = ",".join("?" * len(USER_INPUTS))
+    row = con.execute("SELECT MAX(created_at) AS at FROM inputs WHERE ticket_id=? AND kind IN (%s) AND created_at<=?"
+                      % marks, (ticket_id,) + USER_INPUTS + (reported_at,)).fetchone()
+    since = row["at"] if row and row["at"] is not None else None
+    if since is not None and db.now() - since < config.done_ping_after():
+        return False
+    earlier = con.execute(
+        "SELECT 1 FROM reports WHERE ticket_id=? AND id<? AND created_at>=? AND (status IN ('ready','failed','blocked')"
+        " OR (status NOT IN ('progress','dropped') AND TRIM(COALESCE(ask,''))<>'')) LIMIT 1",
+        (ticket_id, report_id, since or 0)).fetchone()
+    return earlier is None
+
+
 def _ping(con, r, message_id: str) -> Optional[str]:
-    """结果覆盖到了状态卡上（编辑不推送提醒）：需要用户回答时返回要另推的一行提醒，否则 None。"""
+    """结果覆盖到了状态卡上（编辑不推送提醒）：返回要另推的一行提醒，不推时为 None。
+    需要用户回答时一定推；做完 / 做不成（T0137）在开关打开、且用户等了不短于门槛时推。"""
     if r["report_id"] is None or not message_id:
         return None
     t = con.execute("SELECT card_message_id FROM tickets WHERE id=?", (r["ticket_id"],)).fetchone()
     if t is None or t["card_message_id"] != message_id:
         return None  # 结果是作为新消息发出的，本身就有提醒
-    rep = con.execute("SELECT status, summary, ask FROM reports WHERE id=?", (r["report_id"],)).fetchone()
-    return templates.ping_message(r["ticket_id"], rep["status"], rep["summary"], rep["ask"]) if rep else None
+    rep = con.execute("SELECT status, summary, ask, created_at FROM reports WHERE id=?",
+                      (r["report_id"],)).fetchone()
+    if not rep:
+        return None
+    done = (config.done_ping() and rep["status"] in templates.DONE_PING
+            and _done_ping_due(con, r["ticket_id"], r["report_id"], rep["created_at"]))
+    return templates.ping_message(r["ticket_id"], rep["status"], rep["summary"], rep["ask"], done=done)
 
 
 def _redirect_to_chat(con, r, info: str):

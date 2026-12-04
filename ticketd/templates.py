@@ -537,11 +537,27 @@ def report_message(ticket_id: str, status: str, summary: str,
     return "\n".join(lines)
 
 
-def ping_message(ticket_id: str, status: str, summary: str, ask: Optional[str]) -> Optional[str]:
-    """结果已覆盖到状态卡上（编辑不推送提醒）时的一行提醒：只在需要用户回答时发（blocked，或带 --ask 且不是 dropped）。"""
+DONE_PING_MAX = 40    # 做完提醒里结论的上限（含截断时的省略号）
+DONE_PING = {"ready": "✅ %s 好了：%s", "failed": "❌ %s 没做成：%s"}
+
+
+def ping_message(ticket_id: str, status: str, summary: str, ask: Optional[str],
+                 done: bool = False) -> Optional[str]:
+    """结果已覆盖到状态卡上（编辑不推送提醒）时另推的一行提醒，不推时返回 None。
+    需要用户回答时（blocked，或带 --ask 且不是 dropped）一定推；done=True（调用方已判断开关和门槛）时，
+    不带问题的 ready / failed 也推一行「做完提醒」（T0137）。waiting / dropped 不带问题时不推。"""
     ask = (ask or "").strip()
-    if status == "dropped" or not (ask or status == "blocked"):
+    if status == "dropped":
         return None
+    if not (ask or status == "blocked"):
+        if not done or status not in DONE_PING:
+            return None
+        # 和结果卡的结论同一句（代码块之外的第一句）；行内代码的反引号在聊天里会原样显示，去掉。
+        # 截到上限少一个字，加上省略号也不超过上限
+        text = prose(summary)
+        head = short(split_summary(text)[0].replace("`", ""), DONE_PING_MAX - 1).strip() if text else ""
+        line = DONE_PING[status] % (ticket_id, head) if head else DONE_PING[status].split("：")[0] % ticket_id
+        return line + "\n结果在上方卡片，引用这条可追问"
     emoji, word = LABELS[status].split(" ", 1)
     if status == "blocked":
         q = brief(ask or split_summary(prose(summary) or summary)[0], ASK_MAX, paths=False)[0]

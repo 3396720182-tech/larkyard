@@ -32,7 +32,7 @@ A ticket takes up two things in the chat:
 
 Results aren't silently lost when sending goes wrong: if you withdraw the message that opened the ticket, the result goes to the chat instead; during a network outage images and videos wait and still land in the card once the network is back, and only degrade (grey placeholder text, or a separate video message) after failing for more than 10 minutes; re-reporting the same video doesn't upload it again.
 
-A separate short ping is sent only when you need to answer something. Reply to any message of the ticket to follow up; say "stop", "hold", "go on" or "grant <dir>" to control it.
+Editing the card does not notify you, so a separate one-line ping is sent when you need to answer something, and when a ticket is done or failed ("✅ T0001 好了: <conclusion>" / "❌ T0001 没做成: <reason>"). No ping if the result arrives within 2 minutes of your message (you are probably still looking), or for waiting / dropped tickets. Reply to any message of the ticket to follow up; say "stop", "hold", "go on" or "grant <dir>" to control it.
 
 ## Routing: Claude Code or Codex
 
@@ -269,6 +269,8 @@ Everything lives in `~/.ticketd/config.env` (environment variables of the same n
 | `TICKETD_RUN_TIMEOUT` | `1800` | Longest run for an approved out-of-sandbox script (seconds); stopped when exceeded |
 | `TICKETD_WORKSPACE` | empty | The bridge workspace; `ticket doctor` checks whether its CLAUDE.md lags behind the template. Empty reads the bridge's default workspace from its config |
 | `TICKETD_DIGEST` | `mon 10:00` | When to send the weekly summary (`ticket stats`) to the owner as a direct message; empty turns it off |
+| `TICKETD_DONE_PING` | `on` | After the result overwrites the status card, also ping one line when the ticket is done or failed; `off` pings only when you need to answer |
+| `TICKETD_DONE_PING_AFTER` | `120` | No done ping if the result arrives within this many seconds of your latest message |
 | `TICKETD_COST_HINT_USD` | `30` | Once a session's cumulative cost reaches this (USD), suggest a fresh session or a new ticket; `0` turns it off |
 | `TICKETD_TELEMETRY` | empty | `0` forces anonymous usage statistics off (same as `DO_NOT_TRACK=1`). Statistics are off by default and only start after `ticket telemetry on`; see [docs/telemetry.md](./docs/telemetry.md) (Chinese) |
 | `TICKETD_TELEMETRY_URL` | empty (set once the backend is deployed) | Where anonymous statistics are sent; forks can point it at their own backend (`server/telemetry/`) |

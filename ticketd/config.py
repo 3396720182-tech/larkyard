@@ -214,6 +214,21 @@ def round_card_delay() -> float:
     return float(_env("TICKETD_ROUND_CARD_DELAY", "120"))
 
 
+def done_ping() -> bool:
+    """结果覆盖到状态卡上（编辑不推送提醒）后，做完（ready）/ 做不成（failed）也另推一行提醒（T0137）。
+    off / 0 / false / no 关掉，回到只有需要用户回答时才另推。"""
+    return _env("TICKETD_DONE_PING", "on").strip().lower() not in ("off", "0", "false", "no")
+
+
+def done_ping_after() -> float:
+    """做完提醒的门槛（秒）：从用户最近一条消息算起不到这么久结果就送到了，不推（用户多半还在看）。
+    写错时按默认值：它在发件箱记账的路上，抛异常会让结果一直发不完。"""
+    try:
+        return max(0.0, float(_env("TICKETD_DONE_PING_AFTER", "120")))
+    except ValueError:
+        return 120.0
+
+
 def stall_seconds() -> float:
     """运行中多久没有任何工具调用就判定为疑似卡住、主动推一条消息。"""
     return float(_env("TICKETD_STALL_SECONDS", "600"))
