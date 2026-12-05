@@ -877,10 +877,26 @@ class DoctorTest(ConsoleBase):
         for cid, line in cli.doctor_checks(self.con):
             self.assertIn(cid, cli.DOCTOR_IDS)
         hb = console.build_heartbeat(self.con)
-        bad = sorted({cid for cid, line in cli.doctor_checks(self.con) if line.startswith("❌") and cid != "console"})
+        bad = sorted({cid for cid, line in cli.doctor_checks(self.con)
+                      if line.startswith("❌") and cid not in console.HEARTBEAT_SKIP})
         self.assertEqual(sorted(hb["doctor"]["failed"]), bad)
         self.assertEqual(hb["doctor"]["ok"], not bad)
         self.assertIn("owner", bad)  # 测试环境里 config.env 没有 TICKETD_OWNER
+
+    def test_heartbeat_skips_daemon_check(self):
+        # 心跳里的自检不带「守护进程」这一项（T0116）：心跳就是守护进程发的；睡醒后主循环先起心跳线程、后刷新
+        # 守护进程心跳文件，第一次心跳读到几小时前的文件时间，自报「守护进程没在运行」。本机 doctor 照常显示
+        hb_file = config.heartbeat_path()
+        hb_file.parent.mkdir(parents=True, exist_ok=True)
+        hb_file.touch()
+        old = time.time() - 4 * 3600
+        os.utime(str(hb_file), (old, old))
+        line = dict(cli.doctor_checks(self.con))["daemon"]
+        self.assertTrue(line.startswith("❌ 守护进程心跳"), line)
+        self.assertNotIn("daemon", console.build_heartbeat(self.con)["doctor"]["failed"])
+        hb_file.unlink()
+        self.assertTrue(dict(cli.doctor_checks(self.con))["daemon"].startswith("❌ 没有守护进程心跳文件"))
+        self.assertNotIn("daemon", console.build_heartbeat(self.con)["doctor"]["failed"])
 
     def test_console_line_states(self):
         self.enrolled_state()
