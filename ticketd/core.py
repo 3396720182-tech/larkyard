@@ -213,13 +213,24 @@ def check_media_artifacts(workdir: str, artifacts: Iterable[str]) -> None:
                           "再用工单目录里的路径重新执行这条 ticket report" % ("；".join(bad), workdir))
 
 
-def _validate_report(status: str, summary: str, run: Optional[dict] = None) -> None:
+AUTH_ERR_MAX = 2000
+
+
+def _validate_report(status: str, summary: str, run: Optional[dict] = None,
+                     auth_error: Optional[str] = None) -> None:
     if status not in STATUSES:
         raise TicketError("未知状态：%s" % status)
     if not summary.strip():
         raise TicketError("summary 不能为空")
     if run is not None and status != "blocked":
         raise TicketError("--run 只能和 --status blocked 一起用（要等用户批准）")
+    if auth_error is not None:
+        if status != "blocked":
+            raise TicketError("--need-user-auth 只能和 --status blocked 一起用")
+        if not auth_error.strip():
+            raise TicketError("--need-user-auth 的报错原文是空的")
+        if len(auth_error) > AUTH_ERR_MAX:
+            raise TicketError("--need-user-auth 的报错原文超过 %d 字，只贴 lark-cli 那段报错" % AUTH_ERR_MAX)
 
 
 RUN_MAX_BYTES = 8 * 1024
@@ -247,14 +258,16 @@ def read_run_script(workdir: str, path: str) -> dict:
 
 
 def write_spool(spool_dir: str, status: str, summary: str, artifacts: Iterable[str] = (),
-                ask: Optional[str] = None, run: Optional[dict] = None) -> Path:
-    _validate_report(status, summary, run)
+                ask: Optional[str] = None, run: Optional[dict] = None,
+                auth_error: Optional[str] = None) -> Path:
+    _validate_report(status, summary, run, auth_error)
     d = Path(spool_dir)
     d.mkdir(parents=True, exist_ok=True)
     name = "%020d-%d.json" % (time.time_ns(), os.getpid())
     tmp = d / (".tmp-" + name)
     tmp.write_text(json.dumps({"status": status, "summary": summary, "artifacts": list(artifacts),
-                               "ask": ask, "run": run}, ensure_ascii=False), encoding="utf-8")
+                               "ask": ask, "run": run, "auth_error": auth_error}, ensure_ascii=False),
+                   encoding="utf-8")
     final = d / name
     os.replace(str(tmp), str(final))
     return final
@@ -305,6 +318,9 @@ def _check_spool_schema(d) -> None:
                 or not isinstance(run.get("script"), str) or not run["script"].strip()
                 or len(run["script"].encode("utf-8")) > RUN_MAX_BYTES):
             raise TypeError("bad run")
+    auth = d.get("auth_error")
+    if auth is not None and (not isinstance(auth, str) or len(auth) > AUTH_ERR_MAX):
+        raise TypeError("bad auth_error")
 
 
 def _read_spool_file(dfd: int, name: str) -> dict:
@@ -369,7 +385,8 @@ def ingest_spool(con: sqlite3.Connection, ticket_id: str, spool_dir: str, limit:
                     n += 1
                     continue
                 add_report(con, ticket_id, data["status"], data["summary"],
-                           data.get("artifacts") or [], data.get("ask"), run=data.get("run"))
+                           data.get("artifacts") or [], data.get("ask"), run=data.get("run"),
+                           auth_error=data.get("auth_error"))
             except (OSError, ValueError, KeyError, TypeError, TicketError):
                 mark_bad(name, claimed)
                 continue
@@ -395,11 +412,18 @@ def _prior_run(con: sqlite3.Connection, ticket_id: str, run_id: int, run: dict) 
 
 
 def add_report(con: sqlite3.Connection, ticket_id: str, status: str, summary: str,
-               artifacts: Iterable[str] = (), ask: Optional[str] = None, run: Optional[dict] = None) -> None:
-    _validate_report(status, summary, run)
+               artifacts: Iterable[str] = (), ask: Optional[str] = None, run: Optional[dict] = None,
+               auth_error: Optional[str] = None) -> None:
+    _validate_report(status, summary, run, auth_error)
     arts = list(artifacts)
     if run is not None and not ask:
         ask = RUN_DEFAULT_ASK
+    if auth_error is not None:
+        # worker 缺飞书用户授权（T0143）：记成没授权、要求马上发链接、把这张单记进等授权的列表。
+        # 不是授权类报错时按普通 blocked 处理（ask 保持 worker 自己写的）
+        from . import userauth
+        if userauth.mark_worker_blocked(con, ticket_id, auth_error):
+            ask = userauth.worker_blocked_reason(auth_error)
     _add_report(con, ticket_id, status, summary, arts, ask, run)
     if status in ("ready", "failed", "dropped"):
         from . import projects  # 事务已结束；projects 在模块顶部导入 core，这里只能延迟导入
@@ -543,8 +567,8 @@ LOST_TEXT = ("这一轮换了新会话：ticketd 记下的会话在 Claude Code 
              "用户追问里如果有「执行」「批准」，多半是想批准你之前的沙箱外执行申请，但那时已经没有待批准的申请，"
              "才转成了追问：核对脚本和现状后重新用 --run 申请。")
 # 用户发起的输入（派单、追问、放开、授权、换会话、沙箱外执行结果）。ticketd 自己补的通知（重试、恢复、漏看后台任务、
-# 会话丢失后换会话）不算：它们不代表新情况
-USER_INPUT_KINDS = ("assignment", "followup", "release", "fresh", "run_result", "grant")
+# 会话丢失后换会话）不算：它们不代表新情况。auth_ok 是用户点完授权链接带来的，算用户发起（T0143）
+USER_INPUT_KINDS = ("assignment", "followup", "release", "fresh", "run_result", "grant", "auth_ok")
 
 
 def discard_spool(spool_dir: str) -> int:
