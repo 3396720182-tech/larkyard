@@ -198,6 +198,23 @@ class TemplateTest(unittest.TestCase):
         self.assertIn("生图、生视频一律派单", t)
         self.assertIn("不要说「没开通」「找管理员加导演组」", t)
 
+    def test_readonly_work_stays_in_main_session(self):
+        """只读不改的活（查进度、扫群聊、查资料）主会话当场做，不派单（T0143 块 1）。"""
+        t = workspace.template_path().read_text(encoding="utf-8")
+        self.assertIn("只读、不改任何文件和飞书内容的活", t)
+        self.assertIn("哪怕要多步", t)
+        # 要改东西、要出产物的照旧派单
+        self.assertIn("要改东西、要产出文件/文档、写代码的", t)
+        # 只读查询直接回答，不用写结果文件
+        self.assertIn("只读查询直接回答即可，不用写结果文件", t)
+
+    def test_generation_dispatch_rule_unchanged(self):
+        """块 1 只动派单门槛：生图生视频那段一个字不改。"""
+        t = workspace.template_path().read_text(encoding="utf-8")
+        self.assertIn("出图、出视频、改图、图层拆分，哪怕只要一张也派单，不在当前会话里先试。", t)
+        self.assertIn("生图网关的令牌只发给工单", t)
+        self.assertIn("用户说「一会发提示词 / 参考图」：回一句「好，发来就派单」，到了再派。", t)
+
     def test_every_committed_template_is_known(self):
         """改模板时要把改之前那一版的摘要追加进 CLAUDE.md.history，不然停在那一版的电脑不会自动换。"""
         try:
