@@ -73,6 +73,64 @@ def deliver(con, ticket_id: str, result: dict, patch=None, now: Optional[float] 
     return False, info, False
 
 
+WAIT_NOTE_ID = "ticketd_wait_note"   # 结果卡上那一行「现在在等什么」：再刷时替换它，不叠加
+
+
+def _delivered_card(con, t):
+    """本轮结果卡覆盖到状态卡上时发出去的那份卡片 JSON（发件箱的行不删，图片/视频占位也已换好）。
+    拿不到时返回 None：这时不动那张卡，免得重渲染把结果里的脚本面板和图片丢掉。"""
+    row = con.execute("SELECT o.card_json FROM outbox o JOIN reports r ON r.id=o.report_id"
+                      " WHERE o.ticket_id=? AND o.card_json NOT IN ('') AND o.card_json IS NOT NULL"
+                      " AND o.sent_message_id=? ORDER BY o.id DESC LIMIT 1",
+                      (t["id"], t["card_message_id"])).fetchone()
+    if row is None:
+        return None
+    try:
+        card = json.loads(row["card_json"])
+    except ValueError:
+        return None
+    return card if isinstance(card, dict) and isinstance(card.get("body"), dict) else None
+
+
+def _with_wait_note(card: dict, v: dict) -> dict:
+    """在已发出的结果卡末尾写一行「现在在等什么」（T0143）。结果本身一个字不改。"""
+    els = [e for e in card["body"]["elements"] if e.get("element_id") != WAIT_NOTE_ID]
+    el = dict(note(v["wait_note"], color="grey"), element_id=WAIT_NOTE_ID)
+    card = dict(card, body=dict(card["body"], elements=els + [el]))
+    card["header"] = dict(card["header"], subtitle={"tag": "plain_text", "content": v["label"]})
+    return card
+
+
+def _run_wait(con, tid: str, now: float):
+    """沙箱外执行通道现在卡在哪一头（T0143）：等用户批准，还是脚本正在跑。
+    返回 (label, 卡上写的一行, 颜色) 或 None。只看最新那一份申请。"""
+    row = con.execute("SELECT id, status, started_at FROM runs WHERE ticket_id=? AND status IN ('pending','running')"
+                      " ORDER BY id DESC LIMIT 1", (tid,)).fetchone()
+    if row is None:
+        return None
+    if row["status"] == "pending":
+        return ("👉 等你批准：沙箱外执行 R%d" % row["id"],
+                "👉 等你批准：沙箱外执行 R%d（回复此卡「执行」）" % row["id"], "orange")
+    ran = now - (row["started_at"] or now)
+    return ("⚙️ 沙箱外脚本在跑：R%d" % row["id"],
+            "⚙️ 沙箱外脚本在跑：R%d · 已跑 %s" % (row["id"], dur(max(0.0, ran))), "blue")
+
+
+def _lock_wait(con, tid: str):
+    """排队等别的单释放目录（scheduler.start 的 locks 检查）：返回 (label, 卡上写的一行, 颜色) 或 None。
+    现查 locks，不在工单行上加列——挡住这张单的是谁随时在变。"""
+    from .scheduler import overlaps
+    gp = core.grants(con, tid)
+    if not gp:
+        return None
+    for h in con.execute("SELECT path, ticket_id FROM locks WHERE ticket_id<>?", (tid,)).fetchall():
+        for g in gp:
+            if overlaps(g, h["path"]):
+                return ("🕒 排队中：等 %s 释放目录" % h["ticket_id"],
+                        "🕒 排队中：等 %s 释放 %s" % (h["ticket_id"], templates.nice_path(h["path"])), "wathet")
+    return None
+
+
 def view(con, t, now: float) -> dict:
     """把工单当前状态整理成状态卡和 `ticket show` 共用的视图。
 
@@ -94,7 +152,7 @@ def view(con, t, now: float) -> dict:
         "phase_at": progress["created_at"] if progress else None,
         "phases": core.phases(con, tid, since) if started else [],
         "last_step": t["last_step"], "last_action_at": last_action or None, "elapsed": None,
-        "queued_note": None, "bg_wait": None,
+        "queued_note": None, "bg_wait": None, "wait_note": None,
         "badge": console.badge(con, now),  # 入网控制台的机器才有；不进 key，不会因为它单独刷卡
     }
     if state == "stopped":
@@ -138,7 +196,18 @@ def view(con, t, now: float) -> dict:
         if v["form"] == "sending":
             v["label"], v["color"] = "📮 已汇报，正在发送结果", "turquoise"
     fid = f["id"] if f is not None else None
-    # 收起/终态的卡片内容和进程是否还在无关：签名里不带 state，进程退出时不必再刷一次
+    # 卡上写明现在在等什么（T0143）：等批准 / 脚本在跑 / 排队等别的单释放目录。
+    # 这几种情况原来都显示通用的 label（「需要你决定」「排队中」），用户看不出在等什么。
+    # 已停止 / 已暂停的单不写：那时批准会被拒（core.approve 要求 idle/failed），别让用户白点
+    wait = None if state in ("stopped", "held") else _run_wait(con, tid, now)
+    if wait is None and state not in ("stopped", "held") and (state == "queued" or pending) \
+            and not v["queued_note"]:
+        wait = _lock_wait(con, tid)
+    if wait is not None:
+        v["label"], v["wait_note"], v["color"] = wait
+    # 收起/终态的卡片内容和进程是否还在无关：签名里不带 state，进程退出时不必再刷一次。
+    # wait_note 本身不进签名（里面的「已跑 n 分钟」每分钟都变，会把心跳节流绕开）：
+    # 等批准 / 在跑 / 排队等谁都已经写进 label，状态一变签名就变
     v["key"] = "|".join(str(x) for x in (
         "" if v["form"] in ("folded", "final", "result") else state, v["form"], v["label"], v["phase"], fid))
     return v
@@ -193,6 +262,8 @@ def render(t, v: dict, grant_paths, now: float) -> dict:
             els.append(text(templates.trail(v["phases"], done=v["final"] is not None)))
         if v["queued_note"]:
             els.append(text(v["queued_note"]))
+        if v["wait_note"]:
+            els.append(text(v["wait_note"]))
     if els:
         els.append(hr())
     goal = templates.goal_text(t["ack_text"])
@@ -303,6 +374,18 @@ def _refresh_one(con, t, now: float, create, patch) -> str:
             idem = "ticketd-card-%s-%d" % (tid, int(t["started_at"] * 1000) % 10 ** 10)
             return _create(con, t, v, now, create, core._reply_target(con, tid), idem)
         else:
+            # 结果卡已覆盖上去、这一轮没结束：在它末尾写一行「现在在等什么」（等批准 / 脚本在跑 /
+            # 排队等目录，T0143）。改的是已发出的那份 JSON，结果本身不动——重渲染会丢掉脚本面板和图片
+            if v["wait_note"] and v["key"] != t["card_key"]:
+                base = _delivered_card(con, t)
+                if base is not None and now - t["card_at"] >= MIN_INTERVAL:
+                    ok, info, permanent = patch(t["card_message_id"], _with_wait_note(base, v))
+                    if not ok:
+                        _failed(con, t, info, permanent, now, "刷新", creating=False)
+                        return info
+                    con.execute("UPDATE tickets SET card_key=?, card_at=?, card_attempts=0, card_retry_at=0"
+                                " WHERE id=?", (v["key"], now, tid))
+                    return ""
             if v["state"] != "running":
                 con.execute("UPDATE tickets SET card_at=? WHERE id=?", (now, tid))
             return ""

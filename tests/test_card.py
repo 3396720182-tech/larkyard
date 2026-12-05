@@ -567,6 +567,168 @@ class CardTest(TicketdTestCase):
         self.refresh(time.time() + 20)
         self.assertEqual(self.t(tid)["card_wanted"], 0)
 
+    # ---------- 卡上写明在等什么（T0143 块 4） ----------
+    def request_run(self, tid, script="echo hi\n"):
+        """worker 报 blocked 带 --run：卡上应写「等你批准」。返回申请编号。"""
+        self.core.add_report(self.con, tid, "blocked", "要在沙箱外跑一下", run={"path": "r.sh", "script": script})
+        return self.core.pending_run(self.con, tid)["id"]
+
+    def test_pending_run_says_waiting_for_approval(self):
+        tid = self.new_ticket()
+        t0 = time.time()
+        self.refresh(t0)
+        self.run_state(tid, t0)
+        rid = self.request_run(tid)
+        self.con.execute("UPDATE tickets SET state='idle' WHERE id=?", (tid,))
+        v = self.card.view(self.con, self.t(tid), t0 + 10)
+        self.assertEqual(v["label"], "👉 等你批准：沙箱外执行 R%d" % rid)
+        self.assertIn("回复此卡「执行」", v["wait_note"])
+        self.assertIn("R%d" % rid, v["wait_note"])
+
+    def test_running_run_says_script_is_running(self):
+        tid = self.new_ticket()
+        t0 = time.time()
+        self.refresh(t0)
+        self.run_state(tid, t0)
+        rid = self.request_run(tid)
+        self.con.execute("UPDATE runs SET status='running', started_at=? WHERE id=?", (t0 + 10, rid))
+        self.con.execute("UPDATE tickets SET state='running', last_step=? WHERE id=?",
+                         ("沙箱外执行 R%d" % rid, tid))
+        v = self.card.view(self.con, self.t(tid), t0 + 10 + 180)
+        self.assertEqual(v["label"], "⚙️ 沙箱外脚本在跑：R%d" % rid)
+        self.assertIn("3 分钟", v["wait_note"])
+
+    def test_queued_behind_another_ticket_names_it(self):
+        tid = self.new_ticket()
+        other = self.new_ticket(message="om_other")
+        t0 = time.time()
+        self.refresh(t0)
+        d = str(self.tmp / "shared")
+        self.con.execute("INSERT INTO grants VALUES(?,?,?)", (tid, d, t0))
+        self.con.execute("INSERT INTO locks VALUES(?,?)", (d, other))
+        self.con.execute("UPDATE tickets SET state='queued' WHERE id=?", (tid,))
+        v = self.card.view(self.con, self.t(tid), t0 + 10)
+        self.assertEqual(v["label"], "🕒 排队中：等 %s 释放目录" % other)
+        self.assertIn(other, v["wait_note"])
+        self.assertIn("shared", v["wait_note"])
+
+    def test_queued_without_overlap_stays_plain(self):
+        tid = self.new_ticket()
+        t0 = time.time()
+        self.refresh(t0)
+        self.con.execute("UPDATE tickets SET state='queued' WHERE id=?", (tid,))
+        v = self.card.view(self.con, self.t(tid), t0 + 10)
+        self.assertEqual(v["label"], "🕒 排队中")
+        self.assertIsNone(v["wait_note"])
+
+    def test_wait_label_changes_the_key_so_the_card_refreshes(self):
+        """这些状态要进 key，否则状态变了卡不刷新。"""
+        tid = self.new_ticket()
+        t0 = time.time()
+        self.refresh(t0)
+        self.run_state(tid, t0)
+        rid = self.request_run(tid)
+        self.con.execute("UPDATE tickets SET state='idle' WHERE id=?", (tid,))
+        waiting = self.card.view(self.con, self.t(tid), t0 + 10)["key"]
+        self.con.execute("UPDATE runs SET status='running', started_at=? WHERE id=?", (t0 + 11, rid))
+        self.con.execute("UPDATE tickets SET state='running' WHERE id=?", (tid,))
+        running = self.card.view(self.con, self.t(tid), t0 + 12)["key"]
+        self.assertNotEqual(waiting, running)
+
+    def test_show_displays_the_wait_note(self):
+        """ticket show 和卡共用 view()。"""
+        import argparse
+        from ticketd import cli
+        tid = self.new_ticket()
+        t0 = time.time()
+        self.refresh(t0)
+        self.run_state(tid, t0)
+        self.request_run(tid)
+        self.con.execute("UPDATE tickets SET state='idle' WHERE id=?", (tid,))
+        out = cli.cmd_show(self.con, argparse.Namespace(ticket=tid))
+        self.assertIn("等你批准", out)
+
+    def deliver_run_result(self, tid, t0):
+        """worker 报 blocked 带 --run，结果卡覆盖到状态卡上（卡片随之收起）。返回申请编号。"""
+        self.run_state(tid, t0)
+        rid = self.request_run(tid)
+        self.flush()
+        return rid
+
+    def wait_notes(self, card):
+        return [e["text"]["content"] for e in card["body"]["elements"]
+                if e.get("element_id") == self.card.WAIT_NOTE_ID]
+
+    def test_wait_note_lands_on_the_delivered_result_card(self):
+        """结果卡已经覆盖上去（卡片收起）后，仍要在它末尾写明在等什么，且不动结果本身。"""
+        tid = self.new_ticket()
+        t0 = time.time()
+        self.refresh(t0)
+        rid = self.deliver_run_result(tid, t0)
+        self.con.execute("UPDATE tickets SET state='idle' WHERE id=?", (tid,))
+        n = len(self.lark.patched)
+        self.refresh(t0 + 60)
+        self.assertEqual(len(self.lark.patched), n + 1)
+        c = self.lark.patched[-1][1]
+        self.assertEqual(c["header"]["subtitle"]["content"], "👉 等你批准：沙箱外执行 R%d" % rid)
+        self.assertEqual(self.wait_notes(c), ["👉 等你批准：沙箱外执行 R%d（回复此卡「执行」）" % rid])
+        # 结果里的脚本面板还在：这张卡是在已发出的那份上改的，不是重渲染
+        self.assertTrue(any(e.get("tag") == "collapsible_panel" for e in c["body"]["elements"]))
+
+    def test_wait_note_is_replaced_not_stacked(self):
+        tid = self.new_ticket()
+        t0 = time.time()
+        self.refresh(t0)
+        rid = self.deliver_run_result(tid, t0)
+        self.con.execute("UPDATE tickets SET state='idle' WHERE id=?", (tid,))
+        self.refresh(t0 + 60)
+        self.con.execute("UPDATE runs SET status='running', started_at=? WHERE id=?", (t0 + 120, rid))
+        self.con.execute("UPDATE tickets SET state='running', updated_at=? WHERE id=?", (t0 + 120, tid))
+        self.refresh(t0 + 300)
+        c = self.lark.patched[-1][1]
+        self.assertEqual(self.wait_notes(c), ["⚙️ 沙箱外脚本在跑：R%d · 已跑 3 分钟" % rid])
+        self.assertEqual(c["header"]["subtitle"]["content"], "⚙️ 沙箱外脚本在跑：R%d" % rid)
+
+    def test_queued_behind_lock_shown_on_delivered_card(self):
+        tid = self.new_ticket()
+        other = self.new_ticket(message="om_other")
+        t0 = time.time()
+        self.refresh(t0)
+        rid = self.deliver_run_result(tid, t0)
+        d = str(self.tmp / "shared")
+        self.con.execute("UPDATE runs SET status='done' WHERE id=?", (rid,))
+        self.con.execute("INSERT INTO grants VALUES(?,?,?)", (tid, d, t0))
+        self.con.execute("INSERT INTO locks VALUES(?,?)", (d, other))
+        self.con.execute("UPDATE tickets SET state='queued', updated_at=? WHERE id=?", (t0 + 200, tid))
+        self.refresh(t0 + 210)
+        c = self.lark.patched[-1][1]
+        self.assertEqual(c["header"]["subtitle"]["content"], "🕒 排队中：等 %s 释放目录" % other)
+        self.assertIn("shared", self.wait_notes(c)[0])
+
+    def test_stopped_or_held_does_not_ask_for_approval(self):
+        """已停止 / 已暂停时批准会被拒（core.approve 要求 idle/failed）：卡上不写「等你批准」。"""
+        for verb in ("stop", "hold"):
+            tid = self.new_ticket(message="om_%s" % verb)
+            t0 = time.time()
+            self.run_state(tid, t0)
+            self.request_run(tid)
+            getattr(self.core, verb)(self.con, tid)
+            v = self.card.view(self.con, self.t(tid), t0 + 10)
+            self.assertNotIn("等你批准", v["label"])
+            self.assertIsNone(v["wait_note"])
+
+    def test_delivered_card_untouched_when_nothing_to_wait_for(self):
+        tid = self.new_ticket()
+        t0 = time.time()
+        self.refresh(t0)
+        self.run_state(tid, t0)
+        self.core.add_report(self.con, tid, "ready", "好了")
+        self.flush()
+        n = len(self.lark.patched)
+        self.con.execute("UPDATE tickets SET state='idle', updated_at=? WHERE id=?", (t0 + 60, tid))
+        self.refresh(t0 + 70)
+        self.assertEqual(len(self.lark.patched), n)
+
     def test_one_bad_ticket_does_not_block_others(self):
         a = self.new_ticket(message="om_a")
         b = self.new_ticket(message="om_b")
