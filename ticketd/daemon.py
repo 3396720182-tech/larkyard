@@ -305,6 +305,10 @@ def main(argv=None) -> int:
     code = 0
     while not stop["flag"]:
         media.ensure()
+        # 每轮开头就刷新「活着」的标记（T0144）：睡醒、或上一轮卡在飞书网络上超过 1 分钟后，这一轮的控制台心跳、
+        # 更新自检读到的都是刚刷新的时间，不会自报「守护进程没在运行」。轮末那次照留：这一轮本身走得慢时，
+        # 更新自检（要求 60 秒内）照旧看得到新鲜的心跳
+        _beat()
         _guarded(throttle, "tick", sched.tick)
         _guarded(throttle, "card", lambda: card.refresh(con))  # 先发新单的状态卡，再发结果消息
         # 只发已经准备好的行；要上传/导入的行先在媒体通道线程里准备，慢上传不拖住主循环
