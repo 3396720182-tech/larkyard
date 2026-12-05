@@ -192,6 +192,15 @@ ticket report --status ready|blocked|failed|dropped|waiting \
 - **诊断包**多一节「飞书用户身份和最近的上传失败」：状态、有没有没过期的链接（不带设备码）、待补发几份、最近 7 天 `doc_failures` 10 条、`alerts.log` 里导入 / 上传 / 授权相关的最近 15 行原文。
 - `ticket setup --user-auth` 和向导第 ⑤ 步的 `auth login` 带上同一组范围，成功后让守护进程马上查一次。
 
+**调整：worker 缺用户授权时自动发链接、授权后接着做（2026-12-05，T0143）**：T0107 的链路只接了 ticketd 自己出稿那一路（`publish` / `share` / `outbox`）。worker 以用户身份读群消息、读云文档失败时只会报一次 blocked，没人发链接，单子停住；授权范围也固定是 `SCOPES`（文档那一组），不含 worker 要的读群、读文档。现在（`ticketd/userauth.py`、`core.add_report`）：
+- **识别**：worker 报 blocked 时带 `ticket report --status blocked --need-user-auth "<lark-cli 报错原文>"`（只能配 `blocked`，原文 ≤2000 字，沙箱里经待收件传回，schema 多一个 `auth_error`）。`core.add_report` 调 `userauth.mark_worker_blocked`：授权类（`classify` 判 auth）才记，其余按普通 blocked 处理、`--ask` 保持 worker 写的。worker 提示词（两个执行器）写明遇到 `need_user_authorization` / `missing_scope` / `user_unauthorized` 要用这个参数，不要只用文字报 blocked。
+- **带对权限**：从报错里取 `error.missing_scopes`（lark-cli 的实际字段名，退而取 `required_scope`），和 `SCOPES` 合并后申请链接；缺的那几项记在 `kv userauth.want_scopes`，这次链接的完整范围记进 `userauth.link.scopes`。取不到 scope 时照旧只申请 `SCOPES`，用户至少能把文档那一路授权好。
+- **立即发**：`kv userauth.need_now` 标记「用户正卡着等」，这一次不受 30 分钟（`RESEND_AFTER`）节流，`Lane.due` 下一拍就醒；已经有没过期的链接时不重发，但这张单照样记进等待列表。
+- **记下等授权的单**：`kv userauth.waiting` 存工单号列表（去重、最多 50 张），多张单同时卡住只发一条链接。
+- **授权后自动续做**：`step()` 在 `authorized:*` 之后给列表里每张单加一条 `auth_ok` 输入（`core.USER_INPUT_KINDS` 多这一种，算用户发起）：「飞书用户身份已授权（含 …），请重试刚才因为没授权失败的那一步」。用户不用回复。被用户停止 / 暂停的单不续（暂停要一直保持），列表无论如何都清空。只同意了部分权限（`scope`）时同样续，缺的权限留在 `want_scopes` 里，下一条链接还带上。
+- **提醒文案**：这类 blocked 的 `--ask` 由 ticketd 写成「缺飞书用户授权（<缺的权限>），已私信你授权链接，点完会自动接着做，不用回复这条消息」。
+- **身份**：worker 子进程的环境从守护进程继承（`worker.worker_env` 基于 `os.environ`），`LARKSUITE_CLI_CONFIG_DIR` 等 lark-cli 变量原样传下去，和 `userauth._env()` 查的是同一份 profile，所以授权了 worker 就能用（有单测钉住）。
+
 **调整：群聊的单，产出的云文档默认共享给本群（2026-12-01，T0081）**：用户要求「群聊内做的任务，产生的文件，要默认群友可读可编写」。原来稿子和视频以用户身份传到用户自己的云空间、不设权限，群里别人点「打开」只能去申请。现在（`ticketd/share.py`）：
 - **哪些单**：工单所在会话是群聊（bot 身份 `lark-cli im chats get --chat-id`，`chat_mode` 为 `group` / `topic`；结果记在 kv `chat_mode.<chat_id>`，查不到不记、写告警、这次不共享）。私聊的单不共享。
 - **怎么共享**：以文档所有者（用户身份）把群加为协作者：`lark-cli drive +member-add --as user --token <链接> --member-type openchat --member-id <群> --perm edit --yes`，不发通知（重复添加同一权限是幂等的）。权限由 `TICKETD_GROUP_DOC_PERM` 决定：`edit`（默认，群成员可编辑）/ `view` / `off`（不共享，行为同前）。
@@ -351,6 +360,15 @@ ticket report --status ready|blocked|failed|dropped|waiting \
   - **调整（2026-11-07，issue #11）**：已发出的卡刷新失败满 30 次、但不是永久失败（多半是长时间断网）时，只放弃这一张卡：收起（`card_closed=1`），这一轮的结果改发新消息；`card_wanted` 不再置 0，这一单之后用户发起的轮次照常另发新卡。原来断网 3 小时后整单再也没有状态卡。永久失败、超过 14 天编辑窗口照旧整单放弃。
 - 卡片的 message_id 写入 `bindings`，引用卡片追问能路由到工单。
 - 主动推新消息只有三种（T0137 起结果覆盖到卡上后，做完 / 没做成也另推一行提醒，见上方「T0137 调整」）：终态汇报（同 §5.3）、需要用户决策（blocked 或带 `--ask`）、疑似卡死（运行中 `TICKETD_STALL_SECONDS`（默认 600 秒）没有任何工具调用，含子代理；每次安静期只推一次，只提醒不杀）。
+
+**调整（2026-12-05，T0143）卡上写明现在在等什么**：三种情况用户看不出在等什么——worker 报 blocked 带 `--run` 在等批准、批准后脚本正在沙箱外跑、脚本跑完 worker 要开下一轮但被别的单占着目录锁（`scheduler.start` 的 `locks` 检查）一直排队。前两种卡上都是通用的「⚠️ 需要你决定」，第三种卡还停在旧的「需要你决定」。现在 `card.view` 多算一个 `wait_note`，并改写 label：
+- 等你批准（最新一份 `runs` 是 `pending`）→ 「👉 等你批准：沙箱外执行 Rn」，卡上一行「（回复此卡「执行」）」。
+- 沙箱外脚本在跑（`runs.status='running'`）→ 「⚙️ 沙箱外脚本在跑：Rn」，卡上一行「· 已跑 N 分钟」。
+- 排队等目录（`queued` 或有待投递输入，且这张单的授权目录和别的单的 `locks` 重叠）→ 「🕒 排队中：等 Txxxx 释放目录」，卡上写具体目录。现查 `locks`，不在工单行上加列：挡住这张单的是谁随时在变。
+- 「已做完在写总结」沿用原来的「📮 已汇报，正在发送结果」。已停止 / 已暂停的单不写这一行：那时批准会被拒（`core.approve` 要求 `idle`/`failed`），别让用户白点。
+- label 进 `card_key`，状态一变卡就刷新；`wait_note` 本身不进（「已跑 N 分钟」每分钟都变，会绕开心跳节流）。
+- 结果卡已经覆盖到状态卡上（`card_closed=1`）之后，这一行改为**在已发出的那份卡片 JSON 上追加**（从发件箱取回，`element_id=ticketd_wait_note`，再刷时替换不叠加），不重新渲染：重渲染会丢掉结果里的脚本折叠面板和已上传的图片。没有可写的等待状态时那张卡一个字不动。
+- `ticket show` 和卡共用 `view()`，同步显示。
 
 ### 7.2 运营指标（2026-11-08，运行复盘后新增）
 
@@ -629,6 +647,7 @@ worker 判断靠环境变量，worker 去掉变量再用伪终端可以发起 `e
 - 还没覆盖：原生 Windows（PR #43）用的是 npm 上的上游 bridge，没有这条快速通道；以后 Windows 改用打包的 bridge 时，`ticket.cmd` 不能被 Node 直接 spawn（新版 Node 拒绝不经 shell 执行 .cmd / .bat），执行器要改成经 shell 调用，并在 windows-latest 上补测试。
 - 测试（先写测试）：fork 里意图判断、路由、真实进程的执行器的单测，以及经 `startChannel` 跑完整收消息流程、用真实可执行的假 `ticket` 验证主会话一次都没启动的集成测试；fork 全部 837 个测试、类型检查、构建通过。
 - **调整（2026-11-29）效果进统计**：`ticket stats` 加一行「快速通道：N 条直接交给 ticketd，主会话收到 M 条（快速通道占 x%）」，用来判断快速通道省了多少、要不要再扩规则。数据来自 bridge 日志（和「主会话当前累计」读同一批文件：`$LARK_CHANNEL_HOME/config.json` 的 activeProfile 下的 `logs/bridge-YYYYMMDD.jsonl`），按 intake 阶段的 `larkyard-fast-path`（交给 ticketd）和 `queued`（进主会话）计数，按消息 id 去重，窗口按每行的 `ts` 筛；斜杠命令两边都不算。两类都是 0、日志不存在或读不懂时不显示这一行，坏行跳过，不影响别的统计。日志路径两个平台相同，没有平台分支。
+- **调整（2026-12-05，T0143）「授权 / 放开」交回主会话**：引用工单卡片回「授权 ~/xxx 目录」「放开本机网络」「放开 socket …」时，原来不是控制词就一律 `ticket send` 给 worker，worker 不能给自己授权，又报一次没权限（T0134 发现）。现在 `routeTicketMessage` 在 `lookup` 命中之后、`send` 之前，消息（去掉开头 @ 后）以「授权」或「放开」开头的一律 `return undefined`，交回 bridge 会话，由主会话按工作区约定执行 `ticket grant`。路径校验、一次只授权一样这些规则留在主会话侧，快速通道里不复制一份、也不自己解析路径执行 grant。只是提到这两个词的追问（「这个要先授权吗」「我已经放开了，接着做」）照常转给 worker；控制词照常执行。
 
 ### 13.y 源码并入仓库、空闲换新（2026-11-28，T0112）
 
@@ -690,6 +709,8 @@ worker 判断靠环境变量，worker 去掉变量再用伪终端可以发起 `e
 - 改模板时把改之前那一版的摘要追加进 `CLAUDE.md.history`；`tests/test_workspace.py` 在完整克隆里核对每个提交过的模板都在里面。
 
 **模板这次加的规则**：生图、生视频、改图一律派单，不在主会话里先试；不说「没开通 / 找管理员」，不找 key、不试别的网关。gen-image 那边配合：不在工单里时报 `NotInTicket`（「这里不是 Larkyard 工单，要派单，不代表没开通」），探测命令不再去探模型。
+
+**调整（2026-12-05，T0143）只读的活主会话当场做**：派单门槛原来只按时长算（「预计超过 1 分钟或需要多步」），查进度、扫群聊、查资料这类只读不改的活也被派成工单，用户要等开单、等 worker 起来、等结果推送，比主会话直接答慢得多，也白占一张单。现在模板里的「什么时候派单」多两条：只读、不改任何文件和飞书内容的活（查进度、扫群聊或遍历群消息、查资料、读文档并总结）→ 主会话当场做，哪怕要多步、要几分钟，不开工单；要改东西、要产出文件/文档、写代码的照原规则派单。生图生视频一律派单那一段不动（单测钉住它逐字不变）。配套：开工确认对只读查询同样适用（先一句话说清在查什么）；长任务完成反馈里写明只读查询直接回答即可、不用写 `结果-*.md`（结论长到一条消息写不下时才写）。
 
 
 ## 15. 分层记忆与工作范式（2026-11-29）
