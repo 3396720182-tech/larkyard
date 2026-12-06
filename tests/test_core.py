@@ -367,6 +367,72 @@ class SpoolProjectSetSqliteTest(TicketdTestCase):
         self.assertEqual(c, 1)
 
 
+class SpoolDbErrorTest(TicketdTestCase):
+    """平台路线图 P0-6：入库时库忙（sqlite3.Error）不能把已认领的汇报弄丢。"""
+
+    def setUp(self):
+        super().setUp()
+        from ticketd import core
+        self.core = core
+        self.tid = self.new_ticket()
+        self.spool = self.tmp / "spool"
+        self.spool.mkdir()
+
+    def names(self):
+        return sorted(p.name for p in self.spool.iterdir())
+
+    def reports(self):
+        return [r["summary"] for r in self.con.execute(
+            "SELECT summary FROM reports WHERE ticket_id=? ORDER BY id", (self.tid,))]
+
+    def test_busy_db_puts_file_back_and_keeps_order(self):
+        import sqlite3
+        from unittest import mock
+        (self.spool / "01.json").write_text('{"status": "progress", "summary": "一"}', encoding="utf-8")
+        (self.spool / "02.json").write_text('{"status": "ready", "summary": "二"}', encoding="utf-8")
+        with mock.patch.object(self.core, "_add_report", side_effect=sqlite3.OperationalError("database is locked")):
+            self.assertEqual(self.core.ingest_spool(self.con, self.tid, str(self.spool)), 0)
+        self.assertEqual(self.names(), ["01.json", "02.json"])  # 原样留到下一轮，后面的也不越过它先收
+        self.assertEqual(self.reports(), [])
+        self.assertEqual(self.core.ingest_spool(self.con, self.tid, str(self.spool)), 2)
+        self.assertEqual(self.reports(), ["一", "二"])
+        self.assertEqual(self.names(), [])
+
+    def test_orphan_claimed_file_is_recovered(self):
+        # 守护进程在认领之后、入库之前被杀：下一次收件把它找回来
+        (self.spool / ".claimed-01.json").write_text(GOOD, encoding="utf-8")
+        self.assertEqual(self.core.ingest_spool(self.con, self.tid, str(self.spool)), 1)
+        self.assertEqual(self.names(), [])
+        self.assertEqual(len(self.reports()), 1)
+
+    def test_unexpected_error_marks_bad_and_continues(self):
+        from unittest import mock
+        (self.spool / "01.json").write_text(GOOD, encoding="utf-8")
+        (self.spool / "02.json").write_text(GOOD, encoding="utf-8")
+        real = self.core._add_report
+        calls = []
+
+        def flaky(*a, **k):
+            calls.append(1)
+            if len(calls) == 1:
+                raise RuntimeError("bug")
+            return real(*a, **k)
+        with mock.patch.object(self.core, "_add_report", side_effect=flaky):
+            self.assertEqual(self.core.ingest_spool(self.con, self.tid, str(self.spool)), 1)
+        self.assertEqual(self.names(), ["01.json.bad"])
+
+    def test_error_after_commit_does_not_duplicate(self):
+        # 汇报已经落库，之后的项目档案合并出错：不能留到下一轮再收一遍
+        import sqlite3
+        from unittest import mock
+        from ticketd import projects
+        (self.spool / "01.json").write_text(GOOD, encoding="utf-8")
+        with mock.patch.object(projects, "on_final_report", side_effect=sqlite3.OperationalError("database is locked")):
+            self.assertEqual(self.core.ingest_spool(self.con, self.tid, str(self.spool)), 1)
+        self.assertEqual(self.names(), [])
+        self.assertEqual(self.core.ingest_spool(self.con, self.tid, str(self.spool)), 0)
+        self.assertEqual(len(self.reports()), 1)
+
 class SpoolHardenTest(TicketdTestCase):
     def setUp(self):
         super().setUp()

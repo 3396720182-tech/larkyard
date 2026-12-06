@@ -344,7 +344,8 @@ def _read_spool_file(dfd: int, name: str) -> dict:
 
 def ingest_spool(con: sqlite3.Connection, ticket_id: str, spool_dir: str, limit: int = SPOOL_MAX_FILES) -> int:
     # spool 目录由 worker 控制：一律当作敌对输入（不跟随符号链接、不读大文件、不按路径字符串改名/删除）。
-    # 运行中每个 tick 都会调用：先把文件改名为点文件「认领」再入库，删不掉也不会被重复收件。
+    # 运行中每个 tick 都会调用：先把文件改名为点文件「认领」再入库；收完删掉，删不掉改名 .done-* 也不会被重复收件；
+    # 库忙时改回原名下一轮再收（平台路线图 P0-6）。
     try:
         dfd = os.open(str(spool_dir), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     except OSError:
@@ -357,6 +358,17 @@ def ingest_spool(con: sqlite3.Connection, ticket_id: str, spool_dir: str, limit:
             except OSError:
                 pass
 
+        # 认领了却没收完的（守护进程在中间被杀，或者改回原名失败）：改回原名重收。只有守护进程的调度线程调这里，
+        # 所以此刻存在的 .claimed-* 都是孤儿（平台路线图 P0-6）
+        present = set(os.listdir(dfd))
+        for x in sorted(present):
+            if x.startswith(".claimed-") and x.endswith(".json"):
+                orig = x[len(".claimed-"):]
+                if not orig.startswith(".") and orig not in present:
+                    try:
+                        os.rename(x, orig, src_dir_fd=dfd, dst_dir_fd=dfd)
+                    except OSError:
+                        pass
         names = sorted(x for x in os.listdir(dfd) if x.endswith(".json") and not x.startswith("."))
         for name in names:
             if n >= limit:
@@ -385,10 +397,7 @@ def ingest_spool(con: sqlite3.Connection, ticket_id: str, spool_dir: str, limit:
                             pass
                         mark_bad(name, claimed)
                         continue
-                    try:
-                        os.unlink(claimed, dir_fd=dfd)
-                    except OSError:
-                        pass
+                    _drop_claimed(dfd, claimed, name)
                     n += 1
                     continue
                 add_report(con, ticket_id, data["status"], data["summary"],
@@ -397,14 +406,33 @@ def ingest_spool(con: sqlite3.Connection, ticket_id: str, spool_dir: str, limit:
             except (OSError, ValueError, KeyError, TypeError, TicketError):
                 mark_bad(name, claimed)
                 continue
-            try:
-                os.unlink(claimed, dir_fd=dfd)
-            except OSError:
-                pass
+            except sqlite3.Error:
+                # 库忙或库出错：写库在一个事务里，已经回滚。改回原名留到下一轮；后面的也先不收，免得越过它（顺序有意义）
+                try:
+                    os.rename(claimed, name, src_dir_fd=dfd, dst_dir_fd=dfd)
+                except OSError:
+                    pass  # 下一次收件按孤儿找回
+                break
+            except Exception:  # noqa: BLE001  意料之外的错：标 .bad 留证据，不让一份汇报挡住整个调度
+                mark_bad(name, claimed)
+                continue
+            _drop_claimed(dfd, claimed, name)
             n += 1
     finally:
         os.close(dfd)
     return n
+
+
+def _drop_claimed(dfd: int, claimed: str, name: str) -> None:
+    """收完了：删掉。删不掉就改名成 .done-*，和孤儿 .claimed-* 分开，下一次收件不会再收一遍。
+    认领那一步已经在这个目录里改过名，这一步一般也能成功。"""
+    try:
+        os.unlink(claimed, dir_fd=dfd)
+    except OSError:
+        try:
+            os.rename(claimed, ".done-" + name, src_dir_fd=dfd, dst_dir_fd=dfd)
+        except OSError:
+            pass
 
 
 def _prior_run(con: sqlite3.Connection, ticket_id: str, run_id: int, run: dict) -> Optional[dict]:
@@ -434,7 +462,10 @@ def add_report(con: sqlite3.Connection, ticket_id: str, status: str, summary: st
     _add_report(con, ticket_id, status, summary, arts, ask, run)
     if status in ("ready", "failed", "dropped"):
         from . import projects  # 事务已结束；projects 在模块顶部导入 core，这里只能延迟导入
-        projects.on_final_report(con, ticket_id, status)
+        try:
+            projects.on_final_report(con, ticket_id, status)
+        except Exception:  # noqa: BLE001  汇报已经落库：档案合并是附带的，这里抛出去收件会把同一份汇报再收一遍
+            pass
 
 
 def _add_report(con, ticket_id, status, summary, arts, ask, run) -> None:
