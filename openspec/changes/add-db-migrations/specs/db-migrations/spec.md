@@ -58,11 +58,11 @@
 一行能删，要同时满足：`created_at` 早于「现在 − 保留天数」；而且这一行属于某张单时，`created_at` 早于这张单的 `started_at`（`started_at` 为空时不删）。在这个前提下：
 
 - outbox SHALL 只删 `sent` / `dead`，MUST NOT 删 `pending`，MUST NOT 删 `sent_message_id` 等于任一工单 `card_message_id` 的行；
-- reports SHALL 只删 `progress`，MUST NOT 删这张单 id 最大的那条；
-- events MUST NOT 删全表 id 最大的那条，MUST NOT 删 `outage_since` 不为空的单的事件；
+- reports SHALL 只删 `progress`，MUST NOT 删这张单 id 最大的那条，MUST NOT 删被 `pending` 发件箱行或当前状态卡对应的发件箱行引用的；
+- events MUST NOT 删每张单每种事件（`ticket_id, kind`）id 最大的那条（全表 id 最大的那条因此也在），MUST NOT 删 `outage_start` / `outage_end`，MUST NOT 删 `outage_since` 不为空的单的事件；
 - inputs MUST NOT 删。
 
-每批 SHALL 不超过 500 行、一个短事务，每次每张表不超过 20 批。库忙时 SHALL 停止这一次，一小时后再试。
+每批 SHALL 不超过 500 行、一个短事务，每次每张表不超过 20 批。清理时等写锁 SHALL 不超过 0.5 秒（之后还原主循环的等锁时间）；库忙时 SHALL 停止这一次，一小时后再试；其他错误照常抛给主循环记录，同样一小时后再试，MUST NOT 每秒重试。
 
 #### Scenario: 一张三个月没动的单
 - **WHEN** 保留 90 天，一张单 100 天前做过两轮，最后一轮开始于 95 天前

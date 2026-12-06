@@ -271,6 +271,7 @@ Everything lives in `~/.ticketd/config.env` (environment variables of the same n
 | `TICKETD_RUN_TIMEOUT` | `1800` | Longest run for an approved out-of-sandbox script (seconds); stopped when exceeded |
 | `TICKETD_WORKSPACE` | empty | The bridge workspace; `ticket doctor` checks whether its CLAUDE.md lags behind the template. Empty reads the bridge's default workspace from its config |
 | `TICKETD_DIGEST` | `mon 10:00` | When to send the weekly summary (`ticket stats`) to the owner as a direct message; empty turns it off |
+| `TICKETD_RETENTION_DAYS` | `90` | How many days of process records (sent messages, progress reports, events) to keep; the daemon deletes older ones from earlier rounds once a day. Final reports and what you said are never deleted. `0` turns it off; values below 30 count as 30 |
 | `TICKETD_DONE_PING` | `on` | After the result overwrites the status card, also ping one line when the ticket is done or failed; `off` pings only when you need to answer |
 | `TICKETD_DONE_PING_AFTER` | `120` | No done ping if the result arrives within this many seconds of your latest message |
 | `TICKETD_COST_HINT_USD` | `30` | Once a session's cumulative cost reaches this (USD), suggest a fresh session or a new ticket; `0` turns it off |

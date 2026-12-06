@@ -638,6 +638,10 @@ def cmd_stats(con, a) -> str:
     if a.backfill:
         out.append("补了 %d 张老工单的成本" % metrics.backfill_costs(con))
     out.append(metrics.stats(con, a.days))
+    keep = config.retention_days()
+    if keep and a.days > keep:
+        out.append("注：过程记录（事件、进度汇报、已发出的消息）只保留最近 %d 天（TICKETD_RETENTION_DAYS），"
+                   "更早的不在上面的统计里" % keep)
     return "\n".join(out)
 
 

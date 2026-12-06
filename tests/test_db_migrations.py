@@ -322,3 +322,19 @@ class DoctorVersionLineTest(TicketdTestCase):
         from ticketd import cli, db
         ids = [k for k, _ in cli.doctor_checks(db.connect())]
         self.assertFalse(any("schema" in k or "db" == k for k in ids), ids)
+
+
+class StatsEventOrderTest(TicketdTestCase):
+    """12-07 拿真实库副本对出来的：加 events(kind) 索引前，ticket stats 里同数的事件谁先谁后看临时排序，
+    加索引后 GROUP BY 按种类名走索引，同数的按种类名排、输出稳定。守住这一点，查询计划再变时这里会报出来。"""
+
+    def test_ties_sorted_by_kind(self):
+        from ticketd import db, metrics
+        now = db.now()
+        for kind in ("stall_flag", "outage_start", "compact", "compact"):
+            self.con.execute("INSERT INTO events(ticket_id, kind, created_at) VALUES('T1', ?, ?)", (kind, now - 60))
+        line = [x for x in metrics.stats(self.con, 7, now).splitlines() if x.startswith("事件：")][0]
+        labels = [part.rsplit(" ", 1)[0] for part in line[len("事件："):].split("，")]
+        ties = [metrics.EVENT_LABELS.get(k, k) for k in sorted(("stall_flag", "outage_start"))]
+        self.assertEqual(labels[0], metrics.EVENT_LABELS.get("compact", "compact"))
+        self.assertEqual(labels[1:], ties)

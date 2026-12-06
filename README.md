@@ -274,6 +274,7 @@ sudo loginctl enable-linger "$USER"
 | `TICKETD_RUN_TIMEOUT` | `1800` | 沙箱外执行（用户批准的 worker 脚本）最长多少秒，超时中止 |
 | `TICKETD_WORKSPACE` | 空 | bridge 的工作目录，`ticket doctor` 检查里面的主会话约定是否落后于模板；不填就读 bridge 配置里的默认工作目录 |
 | `TICKETD_DIGEST` | `mon 10:00` | 每周运行概况（`ticket stats`）私信给主用户的时刻；空为不发 |
+| `TICKETD_RETENTION_DAYS` | `90` | 过程记录（已发出的消息、进度汇报、事件）保留多少天，守护进程每天清一次更早的、上一轮及以前的；终态汇报和你说过的话不删。`0` 为不清理，小于 30 按 30 |
 | `TICKETD_DONE_PING` | `on` | 结果覆盖到状态卡后，做完 / 没做成也另推一行提醒；`off` 为只在需要你回答时推 |
 | `TICKETD_DONE_PING_AFTER` | `120` | 从你最近一条消息算起不到这么多秒就出结果，不推做完提醒 |
 | `TICKETD_COST_HINT_USD` | `30` | 会话累计成本到这个数（美元）就提示换新会话或开新单；`0` 为不提示 |

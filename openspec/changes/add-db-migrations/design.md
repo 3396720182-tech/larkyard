@@ -138,6 +138,14 @@ UNIQUE 和 CHECK 会让旧代码原本合法的写入失败；触发器会改变
 - 匿名统计、诊断包、周报：窗口都在 30 天以内，不受影响。
 - `ticket stats --days N`（N 大于保留天数）：事件那一行不全，终态汇报和 rounds 是全的。末尾加一句说明。
 
+**实现时收紧（2026-12-07，对源码逐处核过）**：上表三处改得更保守——
+
+- events：由「全表 id 最大的那条」改为**每张单每种事件留最新一条**。`core._cost_hint`（`core.py:681`）按单比较 `compact` / `compact_failed` 哪个最新，`update.event` 的去重、控制台心跳的 `last_code` 按种类取最近一条；只留全表最大那条时，最近一次压缩失败在保留期外就会被删、成本提示跟着变。全表最大那条是它所属（单, 种类）的最新一条，所以控制台游标照样不受影响。
+- events：`outage_start` / `outage_end` 一律不删。`metrics.open_outage_since` 按事件配对故障起止，注释写明用户追问会清掉 `tickets.outage_since`，所以只保护 `outage_since` 不为空的单挡不住「起点被删、终点还在等」的情况。两类事件行数很少。
+- reports：还在等发送（`pending`）的、或当前状态卡对应的发件箱行引用的 progress 不删。progress 汇报也会进发件箱（`core._add_report` 对 progress 也 `enqueue_message`），读这些行的 `outbox._doc_sources` 等虽然处理了汇报不存在，但留着更稳。
+
+另：清理时等写锁最多 0.5 秒（`Pruner.tick` 临时改 `busy_timeout`，结束还原 10 秒），不然库忙时主循环会被卡 10 秒。
+
 ### D8 可见性
 
 `ticket doctor` 末尾加一行「数据库：结构版本 N（本版 M）」，库比代码新时说明「是回滚后的状态，照常运行」。
