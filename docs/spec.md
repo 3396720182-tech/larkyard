@@ -673,6 +673,10 @@ worker 判断靠环境变量，worker 去掉变量再用伪终端可以发起 `e
 - 没覆盖的：日志判断不到的活动——会议里机器人只在听、没有提问时不写日志，空闲换新可能在会议中重启 bridge（会议状态本来就落盘，重启后 `resume` 接上，和每天的窗口一样）；主会话在跑时 `pool` 有记录，不会被打断。
 - 测试：`tests/test_bridgeidle.py`（日志判断含启动宽限、截断看不出、安静几天、两个平台的空闲换新、5 分钟节奏、失败退避、互斥、换到一半补救、服务环境补齐、下载期间来人不换、守护进程环境里的 LARK_CHANNEL）、`tests/test_build_bridge.py`（取源码）、`tests/test_release.py`（按树对象号核对、源码不进包、老 tag 按锁文件）。
 
+### 13.z 命令不清空排队消息（调整 2026-12-06，平台路线图 P0-8）
+
+bridge 对同一会话的消息先排队、防抖后一起交给主会话。原来任何命令（含 `/status`、`/help`）处理完都清掉这个会话里还没交出去的消息，用户在命令前发的追问被静默丢掉。现在由 `commandClearsPending`（`bridge/src/commands/index.ts`）决定：只有换会话、换目录、停止本会话任务的命令清——`/new`、`/reset`、不带参数的 `/stop`、带路径的 `/cd`、`/ws use <名>`、`/resume use <id>`；管理员命令发送人没权限时不清。查看和列表类命令（`/status`、`/help`、`/ws`、`/resume`、`/ps` 等）、`/stop <别的 scope>`、`/exit` 不动队列。会议卡片、会议纪要这类非斜杠拦截也不清。
+
 ## 14. 升级已有安装（2026-11-21，T0056）
 
 行为以 `openspec/changes/migrate-existing-install/specs/migrate-existing/spec.md` 为准，取舍见同目录 `design.md`。

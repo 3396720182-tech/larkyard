@@ -28,7 +28,7 @@ import {
   type RunState,
 } from '../card/run-state';
 import { renderText } from '../card/text-renderer';
-import { tryHandleCommand, type Controls } from '../commands';
+import { commandClearsPending, tryHandleCommand, type Controls } from '../commands';
 import type { AppConfig } from '../config/schema';
 import {
   getAgentStopGraceMs,
@@ -852,7 +852,8 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
     controls,
   });
   if (handled) {
-    const dropped = pending.cancel(scope);
+    // Only session/workspace switches and /stop drop queued follow-ups (平台路线图 P0-8).
+    const dropped = commandClearsPending(emsg, controls) ? pending.cancel(scope) : [];
     log.info('intake', 'command', { scope, droppedPending: dropped.length });
     return;
   }
