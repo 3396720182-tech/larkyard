@@ -456,16 +456,22 @@ class GrantOverlapTest(TicketdTestCase):
         os.environ["HOME"] = str(user)
         os.environ["TICKETD_WORKSPACE"] = str(self.tmp / "ws")
         lc = Path(os.environ["LARK_CHANNEL_HOME"])
+        ws = self.tmp / "ws"
         dirs = [user / ".claude", user / "Library" / "LaunchAgents", user / ".config" / "systemd",
-                lc, self.tmp / "ws"]
+                lc, ws / ".claude"]
         for d in dirs:
             (d / "sub").mkdir(parents=True)
-        for p in [config.REPO] + dirs + [d / "sub" for d in dirs] + [user / "Library", user / ".config"]:
+        # 工作区本身和它的上级也不能授权（会盖住工作区的 .claude/ 和 CLAUDE.md）
+        for p in [config.REPO] + dirs + [d / "sub" for d in dirs] + [user / "Library", user / ".config", ws]:
             with self.assertRaises(core.TicketError, msg=str(p)):
                 self.new_ticket(grant_paths=[str(p)])
         ok = user / "Documents" / "proj"
         ok.mkdir(parents=True)
         self.new_ticket(grant_paths=[str(ok)])
+        # 工作区下面的项目目录照常能授权（主会话工作区一般就是放项目的地方，如 ~/Projects/<项目>）
+        proj = ws / "ticketd"
+        proj.mkdir()
+        self.new_ticket(grant_paths=[str(proj)], message="om_3")
         # 工作区配成了家目录本身：不能因此什么都不能授权
         os.environ["TICKETD_WORKSPACE"] = str(user)
         self.new_ticket(grant_paths=[str(ok)], message="om_2")

@@ -8,6 +8,10 @@
 - **WHEN** 用户让主会话授权 `~/.claude`、`~/.claude/hooks` 或 `~/Library`
 - **THEN** 报错说明原因，工单不建、授权不加
 
+#### Scenario: 工作区下的项目可以授权
+- **WHEN** `TICKETD_WORKSPACE=~/Projects`，授权 `~/Projects/ticketd`
+- **THEN** 正常授权；授权 `~/Projects` 或 `~/Projects/.claude` 被拒
+
 #### Scenario: 工作区配成家目录
 - **WHEN** `TICKETD_WORKSPACE=~`，授权 `~/Documents/proj`
 - **THEN** 正常授权
@@ -23,3 +27,7 @@ Claude worker 的设置 SHALL 把禁写目录写进 `sandbox.filesystem.denyWrit
 #### Scenario: lark-cli 配置仍可写
 - **WHEN** `LARKSUITE_CLI_CONFIG_DIR` 在 `~/.lark-channel` 下面
 - **THEN** `~/.lark-channel` 不进 denyWrite，lark-cli 配置目录照常在 allowWrite
+
+#### Scenario: 工作区控制文件禁写
+- **WHEN** 库里这张单的授权是主会话工作区本身（旧版本授权的）
+- **THEN** 工作区的 `.claude/`、`CLAUDE.md`、`CLAUDE.local.md`、`AGENTS.md`、`.mcp.json` 在 denyWrite 里，工作区下的项目目录不在

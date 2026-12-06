@@ -80,20 +80,45 @@ def readonly_dirs() -> List[str]:
     return out
 
 
+# 主会话工作区里会被主会话（Claude Code / Codex）当成指令或配置读取、在沙箱外生效的文件（平台路线图 P0-5）。
+# .claude/ 是目录，单独列进 protected_dirs()
+WORKSPACE_CONTROL_FILES = ("CLAUDE.md", "CLAUDE.local.md", "AGENTS.md", ".mcp.json")
+
+
+def _workspace_roots() -> List[str]:
+    """主会话工作区的字面路径和真实路径；没配就是空。"""
+    from . import workspace
+    ws = workspace.bridge_workspace()
+    if not ws:
+        return []
+    c = Path(ws).expanduser()
+    if not c.is_absolute():
+        return []
+    out: List[str] = []
+    for p in (str(c.absolute()), str(c.resolve())):
+        if p not in out:
+            out.append(p)
+    return out
+
+
 def protected_dirs() -> List[str]:
     """worker 写进去的东西会在沙箱外执行的目录（平台路线图 P0-5，spec §6「禁写目录」）：ticketd 自己的数据和代码
-    （$TICKETD_HOME 含 app / bin / bridge / runtime / settings、本仓库）、Claude Code 的用户配置（钩子、设置、技能）、
+    （$TICKETD_HOME 含 app / bin / bridge / runtime / settings、正在运行的这份代码 config.REPO：受管安装时是
+    $TICKETD_HOME/app/versions/<v>，不是源码克隆）、Claude Code 的用户配置（钩子、设置、技能）、
     开机自启的服务定义（macOS 的 LaunchAgents、Linux 的 systemd 用户单元，两个平台都列：只是路径，不分平台）、
-    bridge 的配置和主会话的工作区、ticketd 专用的 CODEX_HOME。
+    bridge 的配置、主会话工作区的 .claude/、ticketd 专用的 CODEX_HOME。
+    主会话工作区整个不列：项目一般就放在工作区下面（比如 ~/Projects/<项目>），要能授权。只保护它的 .claude/
+    （判断时它的上级也算，所以工作区本身和工作区的上级同样不能授权）和 WORKSPACE_CONTROL_FILES 那几个文件
+    （见 workspace_control_files()）。
     core._norm_grant 拒绝授权它们（相等、祖先或后代），build_settings 把它们写进 denyWrite（挡住旧版本已经授权过的单）。
-    家目录本身或它的上级（比如工作区配成了 ~）不列：列了就什么都不能授权了。真实路径和字面路径不同时两个都写。"""
-    from . import bridge, workspace
+    家目录本身或它的上级不列：列了就什么都不能授权了。真实路径和字面路径不同时两个都写。"""
+    from . import bridge
     user = Path.home()
     cands = [config.home(), config.REPO, user / ".claude", user / "Library" / "LaunchAgents",
              user / ".config" / "systemd", bridge.lc_home()]
-    for extra in (workspace.bridge_workspace(), config.codex_home()):
-        if extra:
-            cands.append(Path(extra).expanduser())
+    cands += [Path(ws) / ".claude" for ws in _workspace_roots()]
+    if config.codex_home():
+        cands.append(Path(config.codex_home()).expanduser())
     user_parts = user.resolve().parts
     out: List[str] = []
     for c in cands:
@@ -102,6 +127,18 @@ def protected_dirs() -> List[str]:
         for p in (str(c.absolute()), str(c.resolve())):
             if Path(p).parts == user_parts[:len(Path(p).parts)]:  # 家目录本身或它的上级
                 continue
+            if p not in out:
+                out.append(p)
+    return out
+
+
+def workspace_control_files() -> List[str]:
+    """主会话工作区里的 CLAUDE.md 这类控制文件（平台路线图 P0-5）。授权目录不可能是文件，所以只进 denyWrite，
+    挡住旧版本授权过工作区或它上级的单。"""
+    out: List[str] = []
+    for ws in _workspace_roots():
+        for name in WORKSPACE_CONTROL_FILES:
+            p = str(Path(ws) / name)
             if p not in out:
                 out.append(p)
     return out
@@ -156,6 +193,12 @@ def build_settings(workdir: str, grant_paths: List[str], net: Optional[dict] = N
         protected = [d for d in protected if os.path.isdir(d)]
     for s in protected:
         deny += ["%s(/%s/**)" % (tool, s) for tool in ("Edit", "Write", "NotebookEdit")]
+    control = workspace_control_files()
+    if host.is_linux():
+        control = [f for f in control if os.path.exists(f)]
+    for f in control:
+        deny += ["%s(/%s)" % (tool, f) for tool in ("Edit", "Write", "NotebookEdit")]
+    protected = protected + control
     sandbox_write = _existing_on_linux(sandbox_write, len(paths))
     network = {"allowedDomains": ["*"]}
     if not host.is_linux():

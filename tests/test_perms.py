@@ -247,8 +247,16 @@ class ProtectedDirTest(TicketdTestCase):
         (self.tmp / "ws").mkdir()
         s = perms.build_settings(str(self.work), [str(self.user)])  # 旧版本授权过整个家目录
         for d in (config.REPO, self.user / ".claude", self.user / "Library" / "LaunchAgents",
-                  self.tmp / "ws", config.home()):
+                  self.tmp / "ws" / ".claude", config.home()):
             self.assertTrue(self.denied(s, str(d)), str(d))
+        # 工作区只禁控制文件，工作区下面的项目照常可写
+        fs = s["sandbox"]["filesystem"]
+        for name in ("CLAUDE.md", "CLAUDE.local.md", "AGENTS.md", ".mcp.json"):
+            f = str(self.tmp / "ws" / name)
+            self.assertIn(f, fs["denyWrite"])
+            self.assertIn("Write(/%s)" % f, s["permissions"]["deny"])
+        self.assertNotIn(str(self.tmp / "ws"), fs["denyWrite"])
+        self.assertFalse(any(r.endswith("/ws/**)") for r in s["permissions"]["deny"]))
         # 读不受影响：只进 denyWrite，不进 denyRead
         self.assertNotIn(str(self.user / ".claude"), s["sandbox"]["filesystem"]["denyRead"])
         self.assertNotIn("Read(/%s/**)" % (self.user / ".claude"), s["permissions"]["deny"])
@@ -277,3 +285,22 @@ class ProtectedDirTest(TicketdTestCase):
         del os.environ["LARKSUITE_CLI_CONFIG_DIR"]
         s = perms.build_settings(str(self.work), [])
         self.assertTrue(self.denied(s, str(bridge.lc_home())))
+
+    def test_linux_lists_only_existing_workspace_control_files(self):
+        from ticketd import perms
+        ws = self.tmp / "ws"
+        ws.mkdir()
+        (ws / "CLAUDE.md").write_text("x", encoding="utf-8")
+        with on("linux"):
+            s = perms.build_settings(str(self.work), [])
+        dw = s["sandbox"]["filesystem"]["denyWrite"]
+        self.assertIn(str(ws / "CLAUDE.md"), dw)
+        self.assertNotIn(str(ws / "AGENTS.md"), dw)
+
+    def test_workspace_itself_not_listed(self):
+        # 审核发现：~/Projects/ticketd 这类源码克隆放在工作区下面，原实现把整个工作区禁了，授权不了
+        from ticketd import perms
+        ws = self.tmp / "ws"
+        (ws / "ticketd").mkdir(parents=True)
+        for d in perms.protected_dirs():
+            self.assertNotIn(Path(d), (ws, ws / "ticketd"), d)
