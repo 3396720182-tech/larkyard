@@ -1,15 +1,15 @@
 ## ADDED Requirements
 
 ### Requirement: 结构版本和有序迁移
-`db.connect()` SHALL 先照旧执行基线（`SCHEMA` 建表、`MIGRATIONS` 补列），再读 `PRAGMA user_version`。小于本版 `LATEST` 时，SHALL 在一个 `BEGIN IMMEDIATE` 事务里重读版本号，按顺序执行 `STEPS` 里还没执行的步骤，把 `user_version` 设为 `LATEST`，把 `kv['db.min_compatible']` 设为 `MIN_COMPATIBLE`，然后提交。等于 `LATEST` 时 MUST NOT 开写事务。任一条语句失败 SHALL 回滚整个事务并抛出异常。版本号和已建对象 MUST 保持迁移前的样子。步骤 MUST NOT 用 `executescript` 执行。
+`db.connect()` SHALL 先照旧执行基线（`SCHEMA` 建表、`MIGRATIONS` 补列），再读 `PRAGMA user_version`。小于本版 `db.latest()` 时，SHALL 在一个 `BEGIN IMMEDIATE` 事务里重读版本号，按顺序执行 `STEPS` 里还没执行的步骤，把 `user_version` 设为 `db.latest()`，把 `kv['db.min_compatible']` 设为 `MIN_COMPATIBLE`，然后提交。等于 `db.latest()` 时 MUST NOT 开写事务。任一条语句失败 SHALL 回滚整个事务并抛出异常。版本号和已建对象 MUST 保持迁移前的样子。步骤 MUST NOT 用 `executescript` 执行。
 
 #### Scenario: 新装机
 - **WHEN** 第一次打开一个不存在的库
-- **THEN** 建好全部表，`user_version` 等于 `LATEST`，第 1 步的 7 个索引都在
+- **THEN** 建好全部表，`user_version` 等于 `db.latest()`，第 1 步的 7 个索引都在
 
 #### Scenario: 已有的库（没有版本号）
 - **WHEN** 打开一个由上一版代码建的、`user_version` 为 0 的库，里面有工单、汇报、发件箱、事件
-- **THEN** 原有行一条不少，索引建好，`user_version` 等于 `LATEST`
+- **THEN** 原有行一条不少，索引建好，`user_version` 等于 `db.latest()`
 
 #### Scenario: 两个进程同时打开
 - **WHEN** 守护进程和一条 `ticket` 命令同时打开一个 `user_version` 为 0 的库
@@ -20,7 +20,7 @@
 - **THEN** `connect()` 抛出异常，`user_version` 仍是原值，这一步的第一条语句建的对象不存在
 
 #### Scenario: 已是最新
-- **WHEN** 另一个连接正拿着写锁，这时打开一个已是 `LATEST` 的库
+- **WHEN** 另一个连接正拿着写锁，这时打开一个已是 `db.latest()` 的库
 - **THEN** 不等写锁，立即返回
 
 ### Requirement: 旧代码能读新库
@@ -35,14 +35,14 @@
 - **THEN** 检查函数报出这一步和原因
 
 ### Requirement: 库比代码新
-`user_version` 大于本版 `LATEST` 时，`db.connect()` SHALL 读 `kv['db.min_compatible']`（没有按 0）。它不大于 `LATEST` 时 SHALL 照常返回，MUST NOT 执行步骤，MUST NOT 改 `user_version` 和这条标记。大于 `LATEST` 时 SHALL 抛 `db.SchemaTooNew`，说明这份库至少要第几步的代码。本期 `MIN_COMPATIBLE` MUST 为 0。
+`user_version` 大于本版 `db.latest()` 时，`db.connect()` SHALL 读 `kv['db.min_compatible']`（没有按 0）。它不大于 `db.latest()` 时 SHALL 照常返回，MUST NOT 执行步骤，MUST NOT 改 `user_version` 和这条标记。大于 `db.latest()` 时 SHALL 抛 `db.SchemaTooNew`，说明这份库至少要第几步的代码。本期 `MIN_COMPATIBLE` MUST 为 0。
 
 #### Scenario: 以后的版本加了一列，又切回本版
 - **WHEN** 库已由带第 2 步（加一个可空列）的代码迁到 2，再用只有第 1 步的代码打开
 - **THEN** 照常运行，插入工单成功（新列为空），`user_version` 仍是 2；再用带第 2 步的代码打开，不重复执行
 
 #### Scenario: 库声明不兼容
-- **WHEN** `kv['db.min_compatible']` 大于本版 `LATEST`
+- **WHEN** `kv['db.min_compatible']` 大于本版 `db.latest()`
 - **THEN** `connect()` 抛 `SchemaTooNew`，库里什么都不改
 
 ### Requirement: 第 1 步补索引
@@ -88,5 +88,5 @@
 `ticket doctor` SHALL 在末尾打印「数据库：结构版本 N（本版 M）」，N > M 时说明「是回滚后的状态，照常运行」。这一行 MUST NOT 加进 `doctor_checks`（控制台心跳读它的检查项）。`ticket stats --days D` 中 D 大于保留天数时，SHALL 在末尾注明「事件只保留最近 N 天」。
 
 #### Scenario: 回滚后看 doctor
-- **WHEN** `user_version` 比本版 `LATEST` 大 1
+- **WHEN** `user_version` 比本版 `db.latest()` 大 1
 - **THEN** doctor 末尾写明版本，并说明这是回滚后的状态

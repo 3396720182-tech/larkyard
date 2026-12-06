@@ -1,23 +1,23 @@
-> 状态：草稿，待用户审（平台路线图 P1-4）。审过、且 P0 合并后再从最新 main 写代码（届时本分支变基）。
+> 状态：进行中（平台路线图 P1-4）。2026-12-07 用户审过，「待拍板」全按推荐。第一个提交做迁移框架和第 1 步索引；清理旧数据（2.6、2.7、3.3、3.4、3.5 的 stats 说明）在第二个提交。
 
 ## 1. 规格
 
-- [ ] 1.1 proposal / design / specs（db-migrations），和用户确认「待拍板」
+- [x] 1.1 proposal / design / specs（db-migrations），和用户确认「待拍板」
 
 ## 2. 测试（先写，跑一遍确认失败）
 
-- [ ] 2.1 `tests/fixtures/db_v0.py`：本 change 之前 `db.py` 的 `SCHEMA` / `MIGRATIONS` / `_migrate` / `connect` 原样副本（去掉 config 依赖），外加旧代码对 tickets / inputs / reports / outbox / events 的主要 INSERT 和查询语句。文件头写明冻结
-- [ ] 2.2 `tests/test_db_migrations.py` 迁移部分：新装机；旧库（v0 建、带数据）升级；两个连接同时打开只迁一次；注入失败的步骤后整体回滚；已是最新时不等写锁（另一个连接拿着 `BEGIN IMMEDIATE`）
-- [ ] 2.3 同一文件的回滚部分：迁移 + 清理后用 `db_v0` 打开并读写，再用新代码打开不重复迁移、`integrity_check` ok；加假的第 2 步迁到 2，再截回 1 打开照常、版本号不降、插入成功，再加回不重复执行；`min_compatible > LATEST` 抛 `SchemaTooNew`；钉住 `MIN_COMPATIBLE == 0`
-- [ ] 2.4 同一文件的静态检查：`STEPS` 每条都合规；构造 DROP / RENAME / UNIQUE / 没有默认值的 NOT NULL / UPDATE 各一条，检查函数能拦下
-- [ ] 2.5 同一文件的查询计划：spec 列的 8 类查询用上索引，没有 SCAN 和 AUTOMATIC
+- [x] 2.1 `tests/fixtures/db_v0.py`：本 change 之前 `db.py` 的 `SCHEMA` / `MIGRATIONS` / `_migrate` / `connect` 原样副本（去掉 config 依赖），外加旧代码对 tickets / inputs / reports / outbox / events 的主要 INSERT 和查询语句。文件头写明冻结
+- [x] 2.2 `tests/test_db_migrations.py` 迁移部分：新装机；旧库（v0 建、带数据）升级；两个连接同时打开只迁一次；注入失败的步骤后整体回滚；已是最新时不等写锁（另一个连接拿着 `BEGIN IMMEDIATE`）
+- [ ] 2.3 同一文件的回滚部分：迁移 + 清理后用 `db_v0` 打开并读写，再用新代码打开不重复迁移、`integrity_check` ok；加假的第 2 步迁到 2，再截回 1 打开照常、版本号不降、插入成功，再加回不重复执行；`min_compatible > db.latest()` 抛 `SchemaTooNew`；钉住 `MIN_COMPATIBLE == 0`
+- [x] 2.4 同一文件的静态检查：`STEPS` 每条都合规；构造 DROP / RENAME / UNIQUE / 没有默认值的 NOT NULL / UPDATE 各一条，检查函数能拦下
+- [x] 2.5 同一文件的查询计划：spec 列的 8 类查询用上索引，没有 SCAN 和 AUTOMATIC
 - [ ] 2.6 `tests/test_prune.py`：D7 每条规则各一个用例（发件箱 pending、当前卡对应的行、本轮的行、终态汇报、每单最新一条、全表最大事件、故障等待中的单、系统行、inputs 不删）；保留天数的 0 / 小于 30 / 写错 / 没设；分批上限；库忙停下；`prune.last_at` 和「启动满 10 分钟」；CLI 打开库不清理
 - [ ] 2.7 读历史回归：清理前后 `ticket show` / `ticket ls` / `metrics.stats(days=7)` / `telemetry.build`（昨天）/ `console._problems_part` 输出相同
 
 ## 3. 实现
 
-- [ ] 3.1 `ticketd/db.py`：`STEPS`、`LATEST`、`MIN_COMPATIBLE = 0`、`SchemaTooNew`、`connect()` 里的版本处理；基线两段加注释「冻结，新东西写进 STEPS」
-- [ ] 3.2 第 1 步：7 个 `CREATE INDEX IF NOT EXISTS`
+- [x] 3.1 `ticketd/db.py`：`STEPS`、`db.latest()`、`MIN_COMPATIBLE = 0`、`SchemaTooNew`、`connect()` 里的版本处理；基线两段加注释「冻结，新东西写进 STEPS」
+- [x] 3.2 第 1 步：7 个 `CREATE INDEX IF NOT EXISTS`
 - [ ] 3.3 `ticketd/prune.py`；`ticketd/daemon.py` 主循环加 `_guarded(throttle, "prune", …)`
 - [ ] 3.4 `ticketd/config.py` 的 `retention_days()`（经 `_env`），同步 `config.example.env` 和 README 配置表
 - [ ] 3.5 `ticketd/cli.py`：`cmd_doctor` 末尾加版本行（不进 `doctor_checks`）；`cmd_stats` 在天数超过保留期时加说明
@@ -39,7 +39,7 @@
 
 - [ ] 6.1 小范围独立审查，重点看 D7 的删除条件和 D3 的分支，修完阻断项
 
-## 待拍板
+## 待拍板（2026-12-07 已定：全按推荐）
 
 1. **清理做成迁移还是定期任务？** 推荐**定期任务**（守护进程每天一次）。这和路线图原文「第一个迁移…和旧数据清理」不一样，原因在 design D6：迁移在 bridge 快速通道的 `ticket lookup` 里也会跑，而且清理不是一次性的事。
 2. **保留天数？** 推荐**默认 90 天，最少 30，0 = 关**。30 天下限大于卡片能编辑的 14 天和各处 7 天的窗口。

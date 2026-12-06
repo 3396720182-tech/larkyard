@@ -101,6 +101,13 @@ outbox(id, ticket_id, reply_to, text, status, attempts, next_at, last_error, sen
 locks(path PRIMARY KEY, ticket_id)                 -- 项目写锁
 ```
 
+**调整（2026-12-07，平台路线图 P1-4，openspec add-db-migrations）：结构版本和有序迁移。** 以前每次打开库只跑建表（`SCHEMA`）和逐列补列（`MIGRATIONS`），库里没有版本号，只能加表加列，索引和只跑一次的步骤都没地方放；四张流水表（inputs / reports / outbox / events）连一个索引都没有，守护进程每秒选单、刷卡、取发件箱队头都在全表扫。现在：
+
+- `PRAGMA user_version` 记库迁到了第几步；`db.STEPS` 是有序的步骤列表，每步一组 SQL。打开库时先照旧跑基线（`SCHEMA` + `MIGRATIONS`，冻结，不再往里加），再把没跑过的步骤和新版本号放进一个 `BEGIN IMMEDIATE` 事务提交（拿到写锁后重读版本号，多个进程同时打开只迁一次）；任一条失败整体回滚并往外抛。已是最新时不拿写锁。
+- 步骤只能加不能改：只允许 `CREATE INDEX IF NOT EXISTS`（普通列）、`CREATE TABLE IF NOT EXISTS`、`ALTER TABLE … ADD COLUMN`（可空或带默认值），由 `db.check_step` 静态检查、单测强制。这样旧代码照常读写迁过的库（见 §10 的调整）。
+- 第 1 步按查询补 7 个索引：`inputs(ticket_id, status)`、`reports(ticket_id)`、`outbox(status, ticket_id)`、`outbox(report_id)`、`outbox(ticket_id)`、`events(ticket_id, kind)`、`events(kind)`。每秒执行和按单执行的查询都改走索引（2026-12-07 跑全量单测录下 `ticketd/` 发出的 SQL，逐条看过查询计划）；`ticket stats`、周报、匿名统计这类一天一次的统计不建索引。
+- `ticket doctor` 末尾多一行「数据库：结构版本 N（本版 M）」，不进 `doctor_checks`（控制台心跳读那里的检查项 id）。
+
 ## 5. 工单生命周期
 
 ### 5.1 派单
@@ -470,6 +477,8 @@ cp <工作区>/CLAUDE.md.bak-<时间> <工作区>/CLAUDE.md
 `~/.ticketd/` 和工单目录保留，不删。
 
 **调整（2026-11-20，T0042，自动更新）**：多了一种「受管安装」。执行过 `ticket update adopt` 的安装，代码在 `~/.ticketd/app/versions/<版本>/`，服务经版本目录外的启动器 `~/.ticketd/app/launcher.py` 运行 `~/.ticketd/app/current/bin/ticketd`，bridge 工作区 `CLAUDE.md` 里的 ticket 路径是 `~/.ticketd/app/current/bin/ticket`。它的回滚有三层：自动（新版本试用期内自检不过，启动器切回上一个版本）、`ticket update rollback`（空闲时切回本机上一个版本）、`ticket update adopt --undo`（退回就地运行，服务和工作区都改回原克隆）。守护进程和命令都起不来时手工把 `current` 链接改回旧版本目录再重启服务（README「自动更新」一节）。没有执行 `adopt` 的安装，上线和回滚和上面完全一样。
+
+**调整（2026-12-07，平台路线图 P1-4）：旧代码能读新库。** 库比代码新不只出现在回滚后（试用期切回、`ticket update rollback`、`adopt --undo`、`migrate --undo`），每次升级都会有几秒：`current` 已切到新版，新的 `ticket` 命令先把库迁了，旧守护进程还没退。所以迁移步骤只加不改（见 §4 的调整）：没有这套框架的旧版本不读 `user_version`，照常跑它的基线，多出来的索引由 SQLite 在写入时自动维护。有框架的代码遇到 `user_version` 比自己大时照常运行，不跑步骤、不降版本号；只有库里 `kv['db.min_compatible']` 明确大于本版步数时才拒绝启动（`db.SchemaTooNew`）。这个值在迁移时写成 `db.MIN_COMPATIBLE`，现在钉死为 0（单测钉住）。和控制台（P0-3）的默认相反：控制台默认库比代码新就拒绝；ticketd 自动更新切回之后没有下一层兜底，拒绝等于服务停掉，所以默认照常运行。以后真要做破坏性迁移，得先另开 change 做迁移前备份和切回时恢复。迁移失败时守护进程起不来，试用期内由启动器切回上一版；事务已回滚，旧版看到的是没迁过的库。
 
 ## 11. 自动更新（2026-11-20，T0042）
 

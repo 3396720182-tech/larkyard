@@ -28,12 +28,12 @@
 connect():
   基线（原样）
   v = PRAGMA user_version
-  if v > LATEST:  按 D3 处理，返回
-  if v == LATEST: 返回（不拿写锁）
+  if v > latest():  按 D3 处理，返回
+  if v == latest(): 返回（不拿写锁）
   BEGIN IMMEDIATE
     重读 v（别的进程可能刚迁完）
     逐条执行 STEPS[v:] 的 SQL（用 execute，不用 executescript：后者会先 COMMIT）
-    PRAGMA user_version = LATEST
+    PRAGMA user_version = latest()
     kv['db.min_compatible'] = MIN_COMPATIBLE
   COMMIT（出错 ROLLBACK 并往外抛）
 ```
@@ -45,7 +45,7 @@ connect():
 
 ### D3 库比代码新时
 
-`user_version > LATEST` 只在两种情况下出现：
+`user_version > db.latest()` 只在两种情况下出现：
 
 - 回滚后：试用期切回、`ticket update rollback`、`adopt --undo`、`ticket migrate --undo`；
 - 升级切换的那几秒：`current` 已经切到新版本，新的 `ticket` 命令先把库迁了，旧守护进程还没退出。spec §11 写过 CLI 和守护进程短时间跑不同版本的情况。
@@ -54,8 +54,8 @@ connect():
 
 处理：读 `kv['db.min_compatible']`（没有就当 0）。
 
-- 它 ≤ 本版 `LATEST`：照常运行，不跑步骤，不改版本号和标记。
-- 它 > 本版 `LATEST`：抛 `db.SchemaTooNew`，提示「这份库至少要第 N 步的代码」。
+- 它 ≤ 本版 `db.latest()`：照常运行，不跑步骤，不改版本号和标记。
+- 它 > 本版 `db.latest()`：抛 `db.SchemaTooNew`，提示「这份库至少要第 N 步的代码」。
 
 `MIN_COMPATIBLE` 这一期钉死为 0，测试也钉住。所以拒绝这条路走不到，只是给以后留的缝。以后真要做破坏性变更，得先另开 change 解决「迁移前备份、切回时恢复」，否则试用期切回之后旧代码会起不来。
 
@@ -162,7 +162,7 @@ UNIQUE 和 CHECK 会让旧代码原本合法的写入失败；触发器会改变
 - **测试怎么模拟「上一版代码」**：
   1. `tests/fixtures/db_v0.py`：本 change 之前 `db.py` 的 `SCHEMA`、`MIGRATIONS`、`_migrate`、`connect` 的原样副本（去掉 `config` 依赖），外加旧代码对五张表的主要 INSERT / 查询语句，文件头写明「冻结，不要改」。新代码迁移并清理后，用它打开同一个库：不报错，能读写；再用新代码打开，版本号不变、不重复迁移，旧代码写的行能通过索引查到，`PRAGMA integrity_check` 是 ok。
   2. 往 `STEPS` 里临时加一个只加不删的第 2 步（比如 `ALTER TABLE tickets ADD COLUMN future_col TEXT`），迁到 2；再截回 1 步当「上一版」打开：照常运行，版本号仍是 2，插入工单不写新列也成功；再加回第 2 步打开，不重复执行。
-  3. 把 `min_compatible` 设成大于 `LATEST`：打开时抛 `SchemaTooNew`。另有测试钉住 `MIN_COMPATIBLE == 0`。
+  3. 把 `min_compatible` 设成大于 `db.latest()`：打开时抛 `SchemaTooNew`。另有测试钉住 `MIN_COMPATIBLE == 0`。
 - **手工验证（维护者，不进仓库）**：在临时 HOME 里，用上一版发布包的 `ticket ls` / `show` / `stats` / `doctor` 和守护进程（假 claude、假 lark-cli）读一份迁移、清理过的库副本。
 
 ## 风险

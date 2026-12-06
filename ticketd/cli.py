@@ -497,6 +497,7 @@ def cmd_doctor(con, a) -> str:
     lines = [line for _, line in doctor_checks(con, dm=getattr(a, "dm", False))]
     bad = sum(1 for line in lines if line.startswith("❌"))
     lines.insert(0, "配置自检：%s" % ("没有发现问题" if not bad else "%d 个问题" % bad))
+    lines.append(db.version_line(con))  # 不进 doctor_checks：控制台心跳读那里的检查项 id
     return "\n".join(lines)
 
 
