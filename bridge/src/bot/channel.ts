@@ -62,6 +62,7 @@ import type { SessionStore } from '../session/store';
 import type { WorkspaceStore } from '../workspace/store';
 import { ActiveRuns, type RunHandle } from './active-runs';
 import { ChatModeCache, type ChatMode } from './chat-mode-cache';
+import { IntakeOrder } from './intake-order';
 import { handleCommentMention } from './comments';
 import { recordRunSessionEvent, startRunFlow } from './run-flow';
 import { commandSessionCatalogIdentity } from './session-catalog-identity';
@@ -345,25 +346,36 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
   // Counter for stdout reconnect escalation; reset on `reconnected`.
   let consecutiveReconnects = 0;
 
+  // With chatQueue disabled the SDK does not wait for one message's intake
+  // before handing over the next; keep each chat's messages in arrival order
+  // through intake (平台路线图 P0-9, see intake-order.ts).
+  const intakeOrder = new IntakeOrder({
+    onWaitTimeout: (chatId) => log.warn('intake', 'order-wait-timeout', { chatId }),
+  });
+
   channel.on({
     message: async (msg) => {
-      await withTrace({ chatId: msg.chatId, msgId: msg.messageId }, () =>
-        intakeMessage({
-          channel,
-          agent,
-          sessions,
-          sessionCatalog,
-          workspaces,
-          activeRuns,
-          pending,
-          msg,
-          controls,
-          chatModeCache,
-          logThreadModeOverride,
-          executor,
-          pool,
-        }),
-      ).catch((err) => log.fail('intake', err));
+      await intakeOrder
+        .run(msg.chatId, () =>
+          withTrace({ chatId: msg.chatId, msgId: msg.messageId }, () =>
+            intakeMessage({
+              channel,
+              agent,
+              sessions,
+              sessionCatalog,
+              workspaces,
+              activeRuns,
+              pending,
+              msg,
+              controls,
+              chatModeCache,
+              logThreadModeOverride,
+              executor,
+              pool,
+            }),
+          ),
+        )
+        .catch((err) => log.fail('intake', err));
     },
     reject: (evt) => {
       log.info('intake', 'reject', { chatId: evt.chatId, reason: evt.reason });
