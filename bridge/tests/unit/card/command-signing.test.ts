@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { chmod, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
@@ -150,6 +150,26 @@ describe('withSignedCommandCards stream', () => {
     expect(check(seen[2], 'status')).toBe('ok');
   });
 
+  it('leaves a run-token stop button alone inside a streamed card', async () => {
+    const a = auth();
+    const seen: unknown[] = [];
+    const base = {
+      async stream(_to: string, input: { card: { initial: object; producer: (c: any) => Promise<void> } }) {
+        seen.push(input.card.initial);
+        await input.card.producer({ messageId: 'om_s', current: {}, async update(next: object) { seen.push(next); } });
+        return { messageId: 'om_s' };
+      },
+    };
+    const stop = { tag: 'button', behaviors: [{ type: 'callback', value: { cmd: 'stop', __bridge_cb: true, bridge_token: 't' } }] };
+    const ch = withSignedCommandCards(base, a);
+    await ch.stream('oc_1', { card: { initial: { elements: [stop] }, producer: async (ctrl: any) => ctrl.update({ elements: [stop] }) } });
+    for (const c of seen) {
+      const v = (c as any).elements[0].behaviors[0].value;
+      expect(v[COMMAND_SIG_FIELD]).toBeUndefined();
+      expect(v.bridge_token).toBe('t');
+    }
+  });
+
   it('signs cards sent through reply', async () => {
     const a = auth();
     const calls: unknown[][] = [];
@@ -171,6 +191,9 @@ describe('loadOrCreateCallbackKey', () => {
       expect((await stat(path)).mode & 0o777).toBe(0o600);
       expect(await loadOrCreateCallbackKey(path)).toBe(k1);
       expect(await loadOrCreateCallbackKey(join(dir, 'other'))).not.toBe(k1);
+      await chmod(path, 0o644);
+      expect(await loadOrCreateCallbackKey(path)).toBe(k1);
+      if (process.platform !== 'win32') expect((await stat(path)).mode & 0o777).toBe(0o600);
       await writeFile(path, 'short');
       const k2 = await loadOrCreateCallbackKey(path);
       expect(k2).not.toBe('short');

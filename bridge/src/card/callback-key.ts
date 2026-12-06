@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { readFile } from 'node:fs/promises';
+import { chmod, readFile } from 'node:fs/promises';
 import { log } from '../core/logger';
 import { writeFileAtomic } from '../platform/atomic-write';
 
@@ -9,7 +9,9 @@ import { writeFileAtomic } from '../platform/atomic-write';
  *
  * 以前签名用的是飞书应用密钥，可 agent 的 lark-cli 配置里就有应用密钥，
  * 拿到它就能给自己发的卡片按钮伪造签名。这把密钥只有 bridge 用，不进 lark-cli 配置、
- * 不进 agent 的环境变量。
+ * 不进 agent 的环境变量；ticketd 的 Claude worker 设置禁读它（ticketd/perms.py secret_files）。
+ * 挡不住的：主会话 agent 和 bridge 是同一个用户、默认不在沙箱里，它读得到这个文件
+ * （它本来就能以主人身份做任何事）；Codex worker 的沙箱不限制读，也读得到。
  *
  * 版本号从 2 开始：1 是原来的应用密钥，不再接受。
  */
@@ -19,7 +21,11 @@ const KEY_BYTES = 32;
 export async function loadOrCreateCallbackKey(path: string): Promise<string> {
   try {
     const existing = (await readFile(path, 'utf8')).trim();
-    if (/^[A-Za-z0-9_-]{43,}$/.test(existing)) return existing;
+    if (/^[A-Za-z0-9_-]{43,}$/.test(existing)) {
+      // 拷过 profile 之类会让权限变宽：每次启动收紧回 0600（Windows 上 chmod 只管只读位，失败不挡启动）
+      await chmod(path, 0o600).catch(() => {});
+      return existing;
+    }
     log.warn('callback-key', 'invalid-regenerate', { path });
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;

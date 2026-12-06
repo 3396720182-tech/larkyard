@@ -20,9 +20,9 @@ bridge SHALL 给自己发出的每张卡片上的 `cmd` 按钮加签名；点击
 - **WHEN** 用户在 `/doctor` 或运行中的流式卡片上点按钮
 - **THEN** 初始卡和每次更新都带签名，按钮照常执行
 
-### Requirement: 签名密钥 agent 拿不到
+### Requirement: 签名密钥不是应用密钥，Claude worker 拿不到
 
-签名密钥 SHALL 是 bridge 自己生成、只存在 profile 目录 `callback-key`（0600）的随机密钥，MUST NOT 是飞书应用密钥；ticketd worker MUST NOT 能读写它。
+签名密钥 SHALL 是 bridge 自己生成、只存在 profile 目录 `callback-key`（0600）的随机密钥，MUST NOT 是飞书应用密钥；ticketd 的 Claude worker MUST NOT 能读写它。不在范围内：主会话 agent（和 bridge 同一个用户、默认不在沙箱里）和 Codex worker（沙箱不限制读）读得到它，见 docs/spec.md §6。
 
 #### Scenario: agent 知道应用密钥
 - **WHEN** agent 用应用密钥给伪造按钮算签名
