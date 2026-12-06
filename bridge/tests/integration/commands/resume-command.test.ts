@@ -5,6 +5,9 @@ import { claudeCapability, codexCapability } from '../../../src/agent/capability
 import { ActiveRuns } from '../../../src/bot/active-runs.js';
 import type { ChatModeCache } from '../../../src/bot/chat-mode-cache.js';
 import { PendingQueue } from '../../../src/bot/pending-queue.js';
+import { CallbackAuth } from '../../../src/card/callback-auth.js';
+import { CallbackNonceStore } from '../../../src/card/callback-store.js';
+import { COMMAND_SIG_FIELD } from '../../../src/card/command-signing.js';
 import { handleCardAction } from '../../../src/card/dispatcher.js';
 import { tryHandleCommand, type CommandContext, type Controls } from '../../../src/commands/index.js';
 import { createDefaultProfileConfig, type AgentKind, type ProfileConfig } from '../../../src/config/profile-schema.js';
@@ -324,10 +327,20 @@ async function createHarness(
       codexHistoryProvider: async () => codexHistory,
     });
 
+  // The resume card's buttons are signed when the bridge sends the card (平台路线图 P0-4).
+  const callbackAuth = new CallbackAuth({
+    keys: [{ version: 1, secret: 'resume-secret' }],
+    nonceStore: new CallbackNonceStore(join(tmp.profile, 'callback-nonces.json')),
+  });
   const dispatchResumeArg = (arg: string): Promise<void> =>
     handleCardAction({
       channel: channel as unknown as Parameters<typeof handleCardAction>[0]['channel'],
-      evt: cardEvent({ cmd: 'resume.use', arg }),
+      evt: cardEvent({
+        cmd: 'resume.use',
+        arg,
+        [COMMAND_SIG_FIELD]: callbackAuth.signCommand({ cmd: 'resume.use', arg }),
+      }),
+      callbackAuth,
       sessions,
       sessionCatalog: catalog,
       workspaces,

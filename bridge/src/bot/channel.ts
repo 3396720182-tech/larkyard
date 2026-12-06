@@ -17,6 +17,7 @@ import {
 import type { AgentAdapter, AgentEvent } from '../agent/types';
 import { handleCardAction } from '../card/dispatcher';
 import { CallbackAuth } from '../card/callback-auth';
+import { withSignedCommandCards } from '../card/command-signing';
 import { CallbackNonceStore } from '../card/callback-store';
 import { renderCard } from '../card/run-renderer';
 import {
@@ -283,7 +284,10 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
     respectProxyEnv: true,
   };
 
-  const channel = createLarkChannel(opts);
+  // Every card the bridge sends gets its command buttons signed on the way out;
+  // the card dispatcher only runs signed ones (平台路线图 P0-4).
+  const rawChannel = createLarkChannel(opts);
+  const channel = callbackAuth ? withSignedCommandCards(rawChannel, callbackAuth) : rawChannel;
   const media = new MediaCache(channel, deps.appPaths?.mediaDir);
 
   // Pending → run handoff: while a run is active on a chat, block its pending

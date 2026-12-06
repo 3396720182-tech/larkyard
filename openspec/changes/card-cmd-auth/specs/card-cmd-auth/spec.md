@@ -1,0 +1,25 @@
+## ADDED Requirements
+
+### Requirement: 只执行 bridge 签过名的命令按钮
+
+bridge SHALL 给自己发出的每张卡片上的 `cmd` 按钮加签名；点击时 `cmd` 按钮 MUST 带有效的运行回调令牌或命令签名才执行，否则丢弃并记日志。没有回调密钥时 MUST NOT 执行任何 `cmd` 按钮。
+
+#### Scenario: bridge 自己的按钮
+- **WHEN** 用户点 `/resume` 卡片上的「恢复」按钮
+- **THEN** 验签通过，执行 `/resume use <id>`
+
+#### Scenario: agent 伪造的按钮
+- **WHEN** 主会话用 lark-cli 发了一张带 `{cmd: 'cd', arg: '/'}` 按钮的卡片，主人点了
+- **THEN** 不执行，日志记 `callback denied reason=unsigned`
+
+#### Scenario: 篡改参数
+- **WHEN** 按钮的签名是给 `resume.use abc` 的，`arg` 被改成 `other`
+- **THEN** 不执行（`context-mismatch`）
+
+### Requirement: 点击按真实会话类型执行
+
+卡片按钮生成的命令消息 SHALL 按会话类型填 `chatType`：私聊为 `p2p`，群和话题群为 `group`。
+
+#### Scenario: 群里点按钮
+- **WHEN** 在群里点一个签过名的命令按钮
+- **THEN** 命令看到的 `chatType` 是 `group`，「仅私聊」的命令照常拒绝

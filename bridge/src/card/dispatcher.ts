@@ -5,6 +5,7 @@ import type { ChatModeCache } from '../bot/chat-mode-cache';
 import type { PendingQueue } from '../bot/pending-queue';
 import type { ProcessPool } from '../bot/process-pool';
 import type { CallbackAuth } from './callback-auth';
+import { COMMAND_SIG_FIELD, commandSigFields } from './command-signing';
 import { runCommandHandler, type CommandContext, type Controls } from '../commands';
 import { log } from '../core/logger';
 import { canUseDm, canUseGroup } from '../policy/access';
@@ -103,11 +104,17 @@ export async function handleCardAction(deps: CardDispatchDeps): Promise<void> {
     return;
   }
   if (cmd) {
-    if (isSignedBridgeCallback(payload) && !verifyBridgeToken(deps, payload, scope, cmd)) {
+    // Every command button must be signed (平台路线图 P0-4): either the run card's
+    // stop button with its run-bound token, or a card the bridge itself sent
+    // (signed on the way out, see card/command-signing). Buttons an agent drew
+    // through lark-cli carry neither and are dropped.
+    if (isSignedBridgeCallback(payload)) {
+      if (!verifyBridgeToken(deps, payload, scope, cmd)) return;
+    } else if (!verifyCommandSig(deps, payload, scope, cmd)) {
       return;
     }
     log.info('cardAction', 'cmd', { cmd, scope });
-    const msg = makeFakeMsg(deps.evt, threadId);
+    const msg = makeFakeMsg(deps.evt, threadId, mode);
 
     const ctx: CommandContext = {
       channel: deps.channel,
@@ -252,6 +259,23 @@ function verifyBridgeToken(
   return true;
 }
 
+function verifyCommandSig(
+  deps: CardDispatchDeps,
+  payload: Record<string, unknown>,
+  scope: string,
+  cmd: string,
+): boolean {
+  const sig = typeof payload[COMMAND_SIG_FIELD] === 'string' ? (payload[COMMAND_SIG_FIELD] as string) : '';
+  const reason = !deps.callbackAuth
+    ? 'no-callback-auth'
+    : !sig
+      ? 'unsigned'
+      : deps.callbackAuth.verifyCommand(sig, commandSigFields(payload));
+  if (reason === 'ok') return true;
+  log.warn('callback', 'denied', { scope, action: cmd, reason });
+  return false;
+}
+
 function isSignedBridgeCallback(payload: Record<string, unknown>): boolean {
   return BRIDGE_CALLBACK_MARKER in payload || typeof payload.bridge_token === 'string';
 }
@@ -271,11 +295,14 @@ function composeArgs(sub: string, payload: Record<string, unknown>): string {
 function makeFakeMsg(
   evt: CardActionEvent,
   threadId: string | undefined,
+  mode: 'p2p' | 'group' | 'topic',
 ): NormalizedMessage {
   return {
     messageId: evt.messageId,
     chatId: evt.chatId,
-    chatType: 'p2p',
+    // The real chat type: a click in a group must not pass p2p-only checks
+    // (/meeting history, …) — this used to be hard-coded 'p2p' (平台路线图 P0-4).
+    chatType: mode === 'p2p' ? 'p2p' : 'group',
     threadId,
     senderId: evt.operator.openId,
     senderName: evt.operator.name,
