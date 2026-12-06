@@ -197,3 +197,28 @@ class NetGrantSettingsTest(TicketdTestCase):
         self.assertIs(net["allowLocalBinding"], True)
         self.assertEqual(net["allowUnixSockets"], ["/var/run/docker.sock"])
         self.assertEqual(net["allowedDomains"], ["*"])
+
+
+class CallbackKeyTest(TicketdTestCase):
+    """平台路线图 P0-4：bridge 的卡片回调签名密钥 worker 读不到，否则能伪造卡片按钮。"""
+
+    @on("darwin")
+    def test_callback_key_denied(self):
+        from ticketd import bridge, perms
+        work = self.tmp / "work" / "T0001-x"
+        work.mkdir(parents=True)
+        prof = bridge.lc_home() / "profiles" / "claude"
+        prof.mkdir(parents=True)
+        (bridge.lc_home() / "profiles" / "empty").mkdir()
+        key = prof / "callback-key"
+        key.write_text("k", encoding="utf-8")
+        s = perms.build_settings(str(work), [str(self.tmp)])  # 授权再宽也读不到
+        fs = s["sandbox"]["filesystem"]
+        self.assertIn(str(key), fs["denyRead"])
+        self.assertIn(str(key), fs["denyWrite"])
+        self.assertIn("Read(/%s)" % key, s["permissions"]["deny"])
+        self.assertNotIn(str(bridge.lc_home() / "profiles" / "empty" / "callback-key"), fs["denyRead"])
+
+    def test_no_profiles_dir(self):
+        from ticketd import perms
+        self.assertEqual(perms.secret_files(), [])

@@ -1,4 +1,8 @@
+import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
+import { CALLBACK_KEY_VERSION, loadOrCreateCallbackKey } from '../../../src/card/callback-key';
 import { CallbackAuth } from '../../../src/card/callback-auth';
 import { CallbackNonceStore } from '../../../src/card/callback-store';
 import { COMMAND_SIG_FIELD, signCardCommands, withSignedCommandCards } from '../../../src/card/command-signing';
@@ -101,5 +105,79 @@ describe('withSignedCommandCards', () => {
     expect(signed(calls[3]![1][1])).toBe('ok');
     expect(signed(calls[4]![1][1])).toBe('ok');
     expect(calls[4]![1][2]).toBe(2);
+  });
+});
+
+describe('withSignedCommandCards stream', () => {
+  // 审核发现：/doctor 卡片走 stream，原来 stream 不经过签名出口，卡上的终止按钮点了没反应
+  it('signs the initial card and every streamed update', async () => {
+    const a = auth();
+    const seen: unknown[] = [];
+    let current: object = {};
+    const base = {
+      async stream(_to: string, input: { card: { initial: object; producer: (c: any) => Promise<void> } }) {
+        seen.push(input.card.initial);
+        current = input.card.initial;
+        await input.card.producer({
+          messageId: 'om_s',
+          get current() { return current; },
+          async update(next: object | ((c: object) => object)) {
+            current = typeof next === 'function' ? next(current) : next;
+            seen.push(current);
+          },
+        });
+        return { messageId: 'om_s' };
+      },
+    };
+    const ch = withSignedCommandCards(base, a);
+    const card = (cmd: string) => ({ elements: [{ tag: 'button', value: { cmd } }] });
+    let ctrlId = '';
+    await ch.stream('oc_1', {
+      card: {
+        initial: card('stop'),
+        producer: async (ctrl: any) => {
+          ctrlId = ctrl.messageId;
+          await ctrl.update(card('new'));
+          await ctrl.update(() => card('status'));
+        },
+      },
+    });
+    expect(ctrlId).toBe('om_s');
+    const check = (c: unknown, cmd: string) =>
+      a.verifyCommand((c as any).elements[0].value[COMMAND_SIG_FIELD], { cmd });
+    expect(check(seen[0], 'stop')).toBe('ok');
+    expect(check(seen[1], 'new')).toBe('ok');
+    expect(check(seen[2], 'status')).toBe('ok');
+  });
+
+  it('signs cards sent through reply', async () => {
+    const a = auth();
+    const calls: unknown[][] = [];
+    const ch = withSignedCommandCards({ async reply(...args: unknown[]) { calls.push(args); return {}; } }, a);
+    await ch.reply({ chatId: 'oc_1', messageId: 'om_0' }, { card: { elements: [{ tag: 'button', value: { cmd: 'new' } }] } });
+    const sent = (calls[0]![1] as any).card;
+    expect(a.verifyCommand(sent.elements[0].value[COMMAND_SIG_FIELD], { cmd: 'new' })).toBe('ok');
+  });
+});
+
+describe('loadOrCreateCallbackKey', () => {
+  // 审核发现：签名密钥原来是飞书应用密钥，agent 的 lark-cli 配置里就有，等于能伪造签名
+  it('creates a private random key once and reuses it', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'cb-key-'));
+    try {
+      const path = join(dir, 'callback-key');
+      const k1 = await loadOrCreateCallbackKey(path);
+      expect(k1).toMatch(/^[A-Za-z0-9_-]{43}$/);
+      expect((await stat(path)).mode & 0o777).toBe(0o600);
+      expect(await loadOrCreateCallbackKey(path)).toBe(k1);
+      expect(await loadOrCreateCallbackKey(join(dir, 'other'))).not.toBe(k1);
+      await writeFile(path, 'short');
+      const k2 = await loadOrCreateCallbackKey(path);
+      expect(k2).not.toBe('short');
+      expect((await readFile(path, 'utf8')).trim()).toBe(k2);
+      expect(CALLBACK_KEY_VERSION).toBeGreaterThan(1);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 });

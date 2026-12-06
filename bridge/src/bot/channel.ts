@@ -18,6 +18,7 @@ import type { AgentAdapter, AgentEvent } from '../agent/types';
 import { handleCardAction } from '../card/dispatcher';
 import { CallbackAuth } from '../card/callback-auth';
 import { withSignedCommandCards } from '../card/command-signing';
+import { CALLBACK_KEY_VERSION, loadOrCreateCallbackKey } from '../card/callback-key';
 import { CallbackNonceStore } from '../card/callback-store';
 import { renderCard } from '../card/run-renderer';
 import {
@@ -216,12 +217,18 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
     ? new CallbackNonceStore(join(dirname(deps.appPaths.mediaDir), 'callback-nonces.json'))
     : undefined;
   await callbackNonceStore?.load();
-  const callbackAuth = callbackNonceStore
-    ? new CallbackAuth({
-        keys: [{ version: 1, secret: appSecret }],
-        nonceStore: callbackNonceStore,
-      })
+  // Card callbacks are signed with a bridge-only random key, not the app
+  // secret: the agent's lark-cli config holds the app secret (平台路线图 P0-4).
+  const callbackKey = deps.appPaths?.mediaDir
+    ? await loadOrCreateCallbackKey(join(dirname(deps.appPaths.mediaDir), 'callback-key'))
     : undefined;
+  const callbackAuth =
+    callbackNonceStore && callbackKey
+      ? new CallbackAuth({
+          keys: [{ version: CALLBACK_KEY_VERSION, secret: callbackKey }],
+          nonceStore: callbackNonceStore,
+        })
+      : undefined;
   const activePolicyFingerprints = new Map<string, string>();
   // Per-scope record of the model used on the last run, so a `/config` model
   // switch can inject a one-time "model changed" note into the next (resumed)

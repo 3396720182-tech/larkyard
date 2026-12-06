@@ -16,6 +16,18 @@ bridge SHALL 给自己发出的每张卡片上的 `cmd` 按钮加签名；点击
 - **WHEN** 按钮的签名是给 `resume.use abc` 的，`arg` 被改成 `other`
 - **THEN** 不执行（`context-mismatch`）
 
+#### Scenario: 流式卡片上的按钮
+- **WHEN** 用户在 `/doctor` 或运行中的流式卡片上点按钮
+- **THEN** 初始卡和每次更新都带签名，按钮照常执行
+
+### Requirement: 签名密钥 agent 拿不到
+
+签名密钥 SHALL 是 bridge 自己生成、只存在 profile 目录 `callback-key`（0600）的随机密钥，MUST NOT 是飞书应用密钥；ticketd worker MUST NOT 能读写它。
+
+#### Scenario: agent 知道应用密钥
+- **WHEN** agent 用应用密钥给伪造按钮算签名
+- **THEN** 验签失败，不执行
+
 ### Requirement: 点击按真实会话类型执行
 
 卡片按钮生成的命令消息 SHALL 按会话类型填 `chatType`：私聊为 `p2p`，群和话题群为 `group`。

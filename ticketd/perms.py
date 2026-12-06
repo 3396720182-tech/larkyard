@@ -47,6 +47,28 @@ def secret_dirs() -> List[str]:
     return out
 
 
+def secret_files() -> List[str]:
+    """worker 读不到也写不了的单个文件：bridge 各 profile 的卡片回调签名密钥（平台路线图 P0-4，
+    bridge/src/card/callback-key.ts）。worker 读到它就能给自己用 lark-cli 发的卡片按钮伪造签名，
+    主人一点就以主人身份执行。profile 目录在 bridge 配好后才有，所以每轮生成设置时现找；
+    还没有的 profile 下一轮再写（bridge 第一次启动才生成密钥，那之前没有可读的）。"""
+    from . import bridge
+    out: List[str] = []
+    root = bridge.lc_home() / "profiles"
+    try:
+        profiles = sorted(root.iterdir())
+    except OSError:
+        return out
+    for d in profiles:
+        f = d / "callback-key"
+        if not f.is_file():
+            continue
+        for p in (str(f.absolute()), str(f.resolve())):
+            if p not in out:
+                out.append(p)
+    return out
+
+
 def readonly_dirs() -> List[str]:
     """worker 能读、不能写的目录（spec §12「下发技能」）：控制台下发的技能和它们的凭据。授权目录再宽也不能改，
     否则一张单的 worker 能改掉别的单要加载的技能。路径和 skills.root() 一致；真实路径不同时两个都写。"""
@@ -81,6 +103,9 @@ def build_settings(workdir: str, grant_paths: List[str], net: Optional[dict] = N
     deny = list(DENY)
     for s in secrets:
         deny += ["%s(/%s/**)" % (tool, s) for tool in ("Read", "Edit", "Write", "NotebookEdit")]
+    secret_f = secret_files()
+    for f in secret_f:
+        deny += ["%s(/%s)" % (tool, f) for tool in ("Read", "Edit", "Write", "NotebookEdit")]
     readonly = readonly_dirs()
     for s in readonly:
         deny += ["%s(/%s/**)" % (tool, s) for tool in ("Edit", "Write", "NotebookEdit")]
@@ -110,8 +135,8 @@ def build_settings(workdir: str, grant_paths: List[str], net: Optional[dict] = N
             "allowUnsandboxedCommands": False,
             # Linux / WSL2 上沙箱靠 bubblewrap + socat：没装时宁可让 worker 起不来，也不裸跑
             "failIfUnavailable": True,
-            "filesystem": {"allowWrite": sandbox_write, "denyRead": list(secrets),
-                           "denyWrite": list(secrets) + readonly},
+            "filesystem": {"allowWrite": sandbox_write, "denyRead": list(secrets) + secret_f,
+                           "denyWrite": list(secrets) + secret_f + readonly},
             "network": network,
         },
     }
