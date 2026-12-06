@@ -8,13 +8,17 @@
 - **WHEN** 待收件里有 `01.json`（progress）、`02.json`（ready），写库报 `database is locked`
 - **THEN** 两个文件原样留着，库里没有新汇报；下一轮按 01、02 的顺序收进
 
-### Requirement: 永久性库错误不挡后面的汇报
+### Requirement: 汇报本身写不进的标 .bad，整库出错的留着
 
-写库出其他 `sqlite3.Error`（完整性错误、缺表、库损坏等）时，ticketd SHALL 把这份汇报标 `.bad`，接着收后面的文件。
+写库出 `IntegrityError` / `DataError`（和这份汇报的内容有关）时，ticketd SHALL 把它标 `.bad`，接着收后面的文件。其他非库忙的 `sqlite3.Error`（整库的错）SHALL 和库忙一样改回原名、本轮停收，并记 `alerts.log`；MUST NOT 标 `.bad`。
 
 #### Scenario: 完整性错误
 - **WHEN** `01.json` 写库报 `IntegrityError`，`02.json` 正常
 - **THEN** `01.json` 改名 `01.json.bad`，`02.json` 收进库
+
+#### Scenario: 缺表 / 磁盘满
+- **WHEN** 写库报 `no such table` 或 `database or disk is full`
+- **THEN** 两个文件原样留着，alerts.log 记一条；库恢复后按顺序收进
 
 ### Requirement: 孤儿认领文件被找回
 

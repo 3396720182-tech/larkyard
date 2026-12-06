@@ -374,6 +374,7 @@ class SpoolDbErrorTest(TicketdTestCase):
         super().setUp()
         from ticketd import core
         self.core = core
+        core._spool_alerted.clear()
         self.tid = self.new_ticket()
         self.spool = self.tmp / "spool"
         self.spool.mkdir()
@@ -417,13 +418,43 @@ class SpoolDbErrorTest(TicketdTestCase):
         self.assertEqual(self.names(), ["01.json.bad"])
         self.assertEqual(self.reports(), ["二"])
 
-    def test_non_busy_operational_error_marks_bad(self):
+    def test_whole_db_error_puts_files_back_without_marking_bad(self):
+        # 复审发现：缺表、磁盘满、I/O 错误这类整库的错和这份汇报无关，下一份一定也报同样的错。
+        # 标 .bad 会把这一轮所有汇报（含结果）都作废；要留到下一轮，并记 alerts.log
         import sqlite3
         from unittest import mock
+        from ticketd import config
+        (self.spool / "01.json").write_text('{"status": "progress", "summary": "一"}', encoding="utf-8")
+        (self.spool / "02.json").write_text('{"status": "ready", "summary": "二"}', encoding="utf-8")
+        for err in (sqlite3.OperationalError("no such table: reports"), sqlite3.OperationalError("database or disk is full"),
+                    sqlite3.DatabaseError("database disk image is malformed")):
+            with mock.patch.object(self.core, "_add_report", side_effect=err):
+                self.assertEqual(self.core.ingest_spool(self.con, self.tid, str(self.spool)), 0)
+            self.assertEqual(self.names(), ["01.json", "02.json"], str(err))
+        log = (config.logs_dir() / "alerts.log").read_text(encoding="utf-8")
+        self.assertIn("no such table", log)
+        self.assertEqual(self.core.ingest_spool(self.con, self.tid, str(self.spool)), 2)
+        self.assertEqual(self.reports(), ["一", "二"])
+
+    def test_db_error_alert_logged_once(self):
+        import sqlite3
+        from unittest import mock
+        from ticketd import config
         (self.spool / "01.json").write_text(GOOD, encoding="utf-8")
-        with mock.patch.object(self.core, "_add_report", side_effect=sqlite3.OperationalError("no such table: reports")):
-            self.assertEqual(self.core.ingest_spool(self.con, self.tid, str(self.spool)), 0)
-        self.assertEqual(self.names(), ["01.json.bad"])
+        with mock.patch.object(self.core, "_add_report", side_effect=sqlite3.OperationalError("disk I/O error")):
+            for _ in range(3):
+                self.core.ingest_spool(self.con, self.tid, str(self.spool))
+        log = (config.logs_dir() / "alerts.log").read_text(encoding="utf-8")
+        self.assertEqual(log.count("disk I/O error"), 1)
+
+    def test_busy_not_alerted(self):
+        import sqlite3
+        from unittest import mock
+        from ticketd import config
+        (self.spool / "01.json").write_text(GOOD, encoding="utf-8")
+        with mock.patch.object(self.core, "_add_report", side_effect=sqlite3.OperationalError("database is locked")):
+            self.core.ingest_spool(self.con, self.tid, str(self.spool))
+        self.assertFalse((config.logs_dir() / "alerts.log").exists())
 
     def test_orphan_claimed_file_is_recovered(self):
         # 守护进程在认领之后、入库之前被杀：下一次收件把它找回来

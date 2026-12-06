@@ -345,7 +345,7 @@ def _read_spool_file(dfd: int, name: str) -> dict:
 def ingest_spool(con: sqlite3.Connection, ticket_id: str, spool_dir: str, limit: int = SPOOL_MAX_FILES) -> int:
     # spool 目录由 worker 控制：一律当作敌对输入（不跟随符号链接、不读大文件、不按路径字符串改名/删除）。
     # 运行中每个 tick 都会调用：先把文件改名为点文件「认领」再入库；收完删掉，删不掉改名 .done-* 也不会被重复收件；
-    # 库忙时改回原名下一轮再收，其他库错误标 .bad（平台路线图 P0-6）。
+    # 库忙或整库出错时改回原名下一轮再收，汇报本身写不进的（约束冲突）标 .bad（平台路线图 P0-6）。
     try:
         dfd = os.open(str(spool_dir), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     except OSError:
@@ -406,14 +406,18 @@ def ingest_spool(con: sqlite3.Connection, ticket_id: str, spool_dir: str, limit:
             except (OSError, ValueError, KeyError, TypeError, TicketError):
                 mark_bad(name, claimed)
                 continue
+            except (sqlite3.IntegrityError, sqlite3.DataError) as e:
+                # 和这份汇报的内容有关的错（约束冲突、数据不合法）：重收也不会好，留着会挡住这张单后面所有汇报（含结果）。
+                # 写库在事务里已回滚；标 .bad 留证据，接着收后面的（平台路线图 P0-6）
+                _spool_alert(ticket_id, name, "汇报写库失败，已标 .bad：%s" % e)
+                mark_bad(name, claimed)
+                continue
             except sqlite3.Error as e:
+                # 库忙（SQLITE_BUSY / LOCKED），或者和这份汇报无关、换下一份也一样的库错误（磁盘满、I/O 错误、只读、
+                # 缺表、库损坏）：写库在一个事务里，已经回滚。改回原名留到下一轮；后面的也先不收，免得越过它
+                # （顺序有意义），也免得把这一轮的汇报一份份标坏。库忙是常态不记；其余记 alerts.log
                 if not db.is_busy(e):
-                    # 完整性错误、缺表、库损坏这类永久性错误：重试也不会好，留着会挡住这张单后面所有汇报（含结果）。
-                    # 写库在事务里已回滚；标 .bad 留证据，接着收后面的
-                    mark_bad(name, claimed)
-                    continue
-                # 库忙（SQLITE_BUSY / LOCKED）：写库在一个事务里，已经回滚。改回原名留到下一轮；
-                # 后面的也先不收，免得越过它（顺序有意义）
+                    _spool_alert(ticket_id, name, "汇报写库失败，留到下一轮再收：%s" % e)
                 try:
                     os.rename(claimed, name, src_dir_fd=dfd, dst_dir_fd=dfd)
                 except OSError:
@@ -427,6 +431,23 @@ def ingest_spool(con: sqlite3.Connection, ticket_id: str, spool_dir: str, limit:
     finally:
         os.close(dfd)
     return n
+
+
+_spool_alerted: set = set()
+
+
+def _spool_alert(ticket_id: str, name: str, message: str) -> None:
+    """收汇报写库出错，记 alerts.log。同一份汇报同一种错一个进程只记一次：留到下一轮的会每个 tick 再碰一次。
+    不写库（库正出错），永不抛异常。"""
+    key = (ticket_id, name, message.split("：", 1)[-1][:200])
+    if key in _spool_alerted:
+        return
+    _spool_alerted.add(key)
+    try:
+        from . import outbox
+        outbox.alert("%s 收汇报 %s：%s" % (ticket_id, name, message))
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def _drop_claimed(dfd: int, claimed: str, name: str) -> None:
