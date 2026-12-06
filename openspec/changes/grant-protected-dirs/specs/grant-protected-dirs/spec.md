@@ -30,4 +30,4 @@ Claude worker 的设置 SHALL 把禁写目录写进 `sandbox.filesystem.denyWrit
 
 #### Scenario: 工作区控制文件禁写
 - **WHEN** 库里这张单的授权是主会话工作区本身（旧版本授权的）
-- **THEN** 工作区的 `.claude/`、`CLAUDE.md`、`CLAUDE.local.md`、`AGENTS.md`、`.mcp.json` 在 denyWrite 里，工作区下的项目目录不在
+- **THEN** 工作区的 `.claude/`、`CLAUDE.md`、`CLAUDE.local.md`、`AGENTS.md`、`AGENTS.override.md`、`.mcp.json` 在 denyWrite 里，工作区下的项目目录不在

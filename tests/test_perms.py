@@ -251,7 +251,7 @@ class ProtectedDirTest(TicketdTestCase):
             self.assertTrue(self.denied(s, str(d)), str(d))
         # 工作区只禁控制文件，工作区下面的项目照常可写
         fs = s["sandbox"]["filesystem"]
-        for name in ("CLAUDE.md", "CLAUDE.local.md", "AGENTS.md", ".mcp.json"):
+        for name in ("CLAUDE.md", "CLAUDE.local.md", "AGENTS.md", "AGENTS.override.md", ".mcp.json"):
             f = str(self.tmp / "ws" / name)
             self.assertIn(f, fs["denyWrite"])
             self.assertIn("Write(/%s)" % f, s["permissions"]["deny"])

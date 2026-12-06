@@ -82,7 +82,7 @@ def readonly_dirs() -> List[str]:
 
 # 主会话工作区里会被主会话（Claude Code / Codex）当成指令或配置读取、在沙箱外生效的文件（平台路线图 P0-5）。
 # .claude/ 是目录，单独列进 protected_dirs()
-WORKSPACE_CONTROL_FILES = ("CLAUDE.md", "CLAUDE.local.md", "AGENTS.md", ".mcp.json")
+WORKSPACE_CONTROL_FILES = ("CLAUDE.md", "CLAUDE.local.md", "AGENTS.md", "AGENTS.override.md", ".mcp.json")
 
 
 def _workspace_roots() -> List[str]:
