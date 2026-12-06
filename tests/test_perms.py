@@ -222,3 +222,58 @@ class CallbackKeyTest(TicketdTestCase):
     def test_no_profiles_dir(self):
         from ticketd import perms
         self.assertEqual(perms.secret_files(), [])
+
+
+class ProtectedDirTest(TicketdTestCase):
+    """平台路线图 P0-5：worker 写进去就会在沙箱外执行的目录，授权目录再宽也不能写（旧版本已经授权过的单也一样）。"""
+
+    def setUp(self):
+        super().setUp()
+        self.user = self.tmp / "user"
+        os.environ["HOME"] = str(self.user)
+        os.environ["TICKETD_WORKSPACE"] = str(self.tmp / "ws")
+        self.work = self.tmp / "work" / "T0001-x"
+        self.work.mkdir(parents=True)
+
+    def denied(self, s, d):
+        fs = s["sandbox"]["filesystem"]
+        deny = s["permissions"]["deny"]
+        tools = ["%s(/%s/**)" % (t, d) for t in ("Edit", "Write", "NotebookEdit")]
+        return d in fs["denyWrite"] and all(t in deny for t in tools)
+
+    @on("darwin")
+    def test_denied_on_macos_even_if_granted(self):
+        from ticketd import config, perms
+        (self.tmp / "ws").mkdir()
+        s = perms.build_settings(str(self.work), [str(self.user)])  # 旧版本授权过整个家目录
+        for d in (config.REPO, self.user / ".claude", self.user / "Library" / "LaunchAgents",
+                  self.tmp / "ws", config.home()):
+            self.assertTrue(self.denied(s, str(d)), str(d))
+        # 读不受影响：只进 denyWrite，不进 denyRead
+        self.assertNotIn(str(self.user / ".claude"), s["sandbox"]["filesystem"]["denyRead"])
+        self.assertNotIn("Read(/%s/**)" % (self.user / ".claude"), s["permissions"]["deny"])
+
+    def test_linux_lists_only_existing_dirs(self):
+        # bubblewrap 绑定不存在的路径会让命令起不来
+        from ticketd import perms
+        (self.user / ".config" / "systemd").mkdir(parents=True)
+        with on("linux"):
+            s = perms.build_settings(str(self.work), [])
+        self.assertTrue(self.denied(s, str(self.user / ".config" / "systemd")))
+        self.assertFalse(self.denied(s, str(self.user / ".claude")))
+        self.assertFalse(self.denied(s, str(self.user / "Library" / "LaunchAgents")))
+
+    @on("darwin")
+    def test_dirs_holding_needed_write_paths_are_not_denied(self):
+        # lark-cli 的配置目录在 ~/.lark-channel 下面，要刷新令牌；整个禁写会让 worker 里的 lark-cli 不能用。
+        # 这类目录只靠「不能授权」挡住
+        from ticketd import bridge, perms
+        cfg = bridge.lc_home() / "profiles" / "p" / "lark-cli"
+        cfg.mkdir(parents=True)
+        os.environ["LARKSUITE_CLI_CONFIG_DIR"] = str(cfg)
+        s = perms.build_settings(str(self.work), [])
+        self.assertIn(str(cfg.resolve()), s["sandbox"]["filesystem"]["allowWrite"])
+        self.assertFalse(self.denied(s, str(bridge.lc_home())))
+        del os.environ["LARKSUITE_CLI_CONFIG_DIR"]
+        s = perms.build_settings(str(self.work), [])
+        self.assertTrue(self.denied(s, str(bridge.lc_home())))

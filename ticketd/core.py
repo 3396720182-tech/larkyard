@@ -62,6 +62,13 @@ def _norm_grant(path: str) -> str:
         n = min(len(p.parts), len(banned.parts))
         if p.parts[:n] == banned.parts[:n]:  # 相等、祖先或后代
             raise TicketError("授权目录不能覆盖工单区或 ticketd 数据目录：%s" % p)
+    from . import perms
+    for d in perms.protected_dirs():  # 平台路线图 P0-5：写进去会在沙箱外执行的目录
+        banned = Path(d)
+        n = min(len(p.parts), len(banned.parts))
+        if p.parts[:n] == banned.parts[:n]:
+            raise TicketError("授权目录不能覆盖 %s：worker 写进去的东西会在沙箱外执行（Claude Code 配置、开机自启服务、"
+                              "bridge 和主会话的配置、Larkyard 自己的代码）。请授权具体的项目目录：%s" % (banned, p))
     return str(p)
 
 

@@ -80,6 +80,38 @@ def readonly_dirs() -> List[str]:
     return out
 
 
+def protected_dirs() -> List[str]:
+    """worker 写进去的东西会在沙箱外执行的目录（平台路线图 P0-5，spec §6「禁写目录」）：ticketd 自己的数据和代码
+    （$TICKETD_HOME 含 app / bin / bridge / runtime / settings、本仓库）、Claude Code 的用户配置（钩子、设置、技能）、
+    开机自启的服务定义（macOS 的 LaunchAgents、Linux 的 systemd 用户单元，两个平台都列：只是路径，不分平台）、
+    bridge 的配置和主会话的工作区、ticketd 专用的 CODEX_HOME。
+    core._norm_grant 拒绝授权它们（相等、祖先或后代），build_settings 把它们写进 denyWrite（挡住旧版本已经授权过的单）。
+    家目录本身或它的上级（比如工作区配成了 ~）不列：列了就什么都不能授权了。真实路径和字面路径不同时两个都写。"""
+    from . import bridge, workspace
+    user = Path.home()
+    cands = [config.home(), config.REPO, user / ".claude", user / "Library" / "LaunchAgents",
+             user / ".config" / "systemd", bridge.lc_home()]
+    for extra in (workspace.bridge_workspace(), config.codex_home()):
+        if extra:
+            cands.append(Path(extra).expanduser())
+    user_parts = user.resolve().parts
+    out: List[str] = []
+    for c in cands:
+        if not c.is_absolute():
+            continue
+        for p in (str(c.absolute()), str(c.resolve())):
+            if Path(p).parts == user_parts[:len(Path(p).parts)]:  # 家目录本身或它的上级
+                continue
+            if p not in out:
+                out.append(p)
+    return out
+
+
+def _under(path: str, root: str) -> bool:
+    parts, rparts = Path(path).parts, Path(root).parts
+    return parts[:len(rparts)] == rparts
+
+
 def ensure_secret_dirs() -> None:
     """先把控制台目录建好（700、空目录，不算入网）：Linux 的 bubblewrap 只能遮住已经存在的路径，
     这一轮中途才入网时，令牌也落在已被遮住的目录里。下发技能的目录同理（空目录 = 没装技能）。
@@ -116,6 +148,14 @@ def build_settings(workdir: str, grant_paths: List[str], net: Optional[dict] = N
     lark_cfg = os.environ.get("LARKSUITE_CLI_CONFIG_DIR")
     if lark_cfg:
         sandbox_write.append(str(Path(lark_cfg).resolve()))
+    # 禁写目录：装着工单目录或必须能写的附带路径（如 ~/.lark-channel 下的 lark-cli 配置）的不写进来，只靠不能授权挡住；
+    # 旧版本授权过的目录不算，照样禁写。Linux 上只写存在的（bubblewrap 绑定不存在的路径会让命令起不来）
+    needed = [paths[0]] + sandbox_write[len(paths):]
+    protected = [d for d in protected_dirs() if not any(_under(w, d) for w in needed)]
+    if host.is_linux():
+        protected = [d for d in protected if os.path.isdir(d)]
+    for s in protected:
+        deny += ["%s(/%s/**)" % (tool, s) for tool in ("Edit", "Write", "NotebookEdit")]
     sandbox_write = _existing_on_linux(sandbox_write, len(paths))
     network = {"allowedDomains": ["*"]}
     if not host.is_linux():
@@ -136,7 +176,7 @@ def build_settings(workdir: str, grant_paths: List[str], net: Optional[dict] = N
             # Linux / WSL2 上沙箱靠 bubblewrap + socat：没装时宁可让 worker 起不来，也不裸跑
             "failIfUnavailable": True,
             "filesystem": {"allowWrite": sandbox_write, "denyRead": list(secrets) + secret_f,
-                           "denyWrite": list(secrets) + secret_f + readonly},
+                           "denyWrite": list(secrets) + secret_f + readonly + protected},
             "network": network,
         },
     }

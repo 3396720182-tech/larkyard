@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import time
 import os
+from pathlib import Path
 
 from helpers import TicketdTestCase
 
@@ -446,6 +447,28 @@ class GrantOverlapTest(TicketdTestCase):
         for p in (self.tmp / "work", self.tmp, self.tmp / "home"):
             with self.assertRaises(core.TicketError, msg=str(p)):
                 self.new_ticket(grant_paths=[str(p)])
+
+    def test_protected_dirs_rejected(self):
+        # 平台路线图 P0-5：授权了这些目录，worker 写进去的东西会在沙箱外执行（Claude Code 的钩子 / 设置、
+        # 开机自启的服务、bridge 和主会话的配置、ticketd 自己的代码）
+        from ticketd import config, core
+        user = self.tmp / "user"
+        os.environ["HOME"] = str(user)
+        os.environ["TICKETD_WORKSPACE"] = str(self.tmp / "ws")
+        lc = Path(os.environ["LARK_CHANNEL_HOME"])
+        dirs = [user / ".claude", user / "Library" / "LaunchAgents", user / ".config" / "systemd",
+                lc, self.tmp / "ws"]
+        for d in dirs:
+            (d / "sub").mkdir(parents=True)
+        for p in [config.REPO] + dirs + [d / "sub" for d in dirs] + [user / "Library", user / ".config"]:
+            with self.assertRaises(core.TicketError, msg=str(p)):
+                self.new_ticket(grant_paths=[str(p)])
+        ok = user / "Documents" / "proj"
+        ok.mkdir(parents=True)
+        self.new_ticket(grant_paths=[str(ok)])
+        # 工作区配成了家目录本身：不能因此什么都不能授权
+        os.environ["TICKETD_WORKSPACE"] = str(user)
+        self.new_ticket(grant_paths=[str(ok)], message="om_2")
 
 
 class NetGrantTest(TicketdTestCase):
