@@ -276,6 +276,15 @@ class Scheduler:
                 _wait_exited(t["pid"])
             _sweep_orphans(_spool_of(t["workdir"]), signal.SIGKILL)
             core.ingest_spool(self.con, t["id"], str(Path(t["workdir"]) / ".reports"))
+            # 这一轮已经交了终态汇报（结果卡已排进发件箱）：照正常结束收尾。原来一律补恢复输入，worker 会再跑一轮、
+            # 再发一张结果卡（平台路线图 P0-7）。按 started_at 分轮，和状态卡、结果卡一致
+            final = self.con.execute(
+                "SELECT status FROM reports WHERE ticket_id=? AND status<>'progress' AND created_at>=?"
+                " ORDER BY id DESC LIMIT 1", (t["id"], t["started_at"])).fetchone() if t["started_at"] else None
+            if final:
+                self._close_round(t["id"], final["status"])
+                self.log(t["workdir"], "服务重启，这一轮已经交了汇报，不再续做")
+                continue
             with db.tx(self.con):
                 core.touch(self.con, t["id"], state="idle", pid=None, bg_wait=None)
                 core.add_input(self.con, t["id"], "recovery", RECOVERY_TEXT)
@@ -1021,6 +1030,16 @@ class Scheduler:
         self.log(r.workdir, "未交汇报就结束了本轮，但本轮的 %d 个后台任务已经结束：交给下一轮接着做" % len(r.bg_done))
         return True
 
+    def _close_round(self, tid: str, last_status: str) -> None:
+        """交上终态汇报的一轮正常收尾（_settle 和重启恢复共用）。记「已恢复」和改状态在一个事务里，
+        中间崩了不会留下半截（平台路线图 P0-7）。"""
+        with db.tx(self.con):
+            # 交上汇报了：模型接口是通的。之前在故障等待里的，记一条「已恢复」（控制台出错记录：持续多久、已恢复，T0109）
+            metrics.end_outage(self.con, tid, "recovered")
+            core.touch_if(self.con, tid, ("running",),
+                          state="failed" if last_status == "failed" else "idle",
+                          pid=None, retries=0, retry_at=0, outage_since=None, bg_wait=None)
+
     def _settle(self, r: Running) -> None:
         tid = r.ticket_id
         if r.compact:
@@ -1065,11 +1084,7 @@ class Scheduler:
             core.touch_if(self.con, tid, ("running",), state="idle", pid=None, retries=0, retry_at=0, outage_since=None)
             return
         if reports:
-            # 交上汇报了：模型接口是通的。之前在故障等待里的，记一条「已恢复」（控制台出错记录：持续多久、已恢复，T0109）
-            metrics.end_outage(self.con, tid, "recovered")
-            core.touch_if(self.con, tid, ("running",),
-                          state="failed" if reports[-1]["status"] == "failed" else "idle",
-                          pid=None, retries=0, retry_at=0, outage_since=None)
+            self._close_round(tid, reports[-1]["status"])
             return
         stderr_text = _read_from(Path(r.workdir) / ".stderr.log", r.stderr_offset)
         err = worker.result_error_text(r.result)

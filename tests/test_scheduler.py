@@ -563,6 +563,49 @@ class SchedulerTest(TicketdTestCase):
         self.assertIn("服务重启打断了上一轮", card)
         self.assertIn("# 工单 T0001", card)  # 会话从未建立过，所以要带上原始任务
 
+    # ---------- 平台路线图 P0-7：本轮已交终态汇报的，重启后不再多跑一轮 ----------
+    def _recovery_inputs(self, tid):
+        return self.con.execute("SELECT COUNT(*) FROM inputs WHERE ticket_id=? AND kind='recovery'",
+                                (tid,)).fetchone()[0]
+
+    def _running_round(self, tid):
+        from ticketd import db
+        self.core.touch(self.con, tid, state="running", pid=None, started_at=db.now() - 5)
+        self.con.execute("UPDATE inputs SET status='delivered' WHERE ticket_id=?", (tid,))  # 这一轮已经领走了输入
+
+    def test_recover_after_final_report_in_db(self):
+        tid = self.new_ticket()
+        self._running_round(tid)
+        self.core.add_report(self.con, tid, "ready", "做好了")
+        self.sched.recover()
+        self.assertEqual(self.state(tid), "idle")
+        self.assertEqual(self._recovery_inputs(tid), 0)
+        for _ in range(3):
+            self.sched.tick()
+        self.assertNotIn(tid, self.sched.running)
+        self.assertEqual(self.con.execute("SELECT COUNT(*) FROM reports WHERE ticket_id=?", (tid,)).fetchone()[0], 1)
+
+    def test_recover_after_final_report_in_spool(self):
+        from pathlib import Path
+        tid = self.new_ticket()
+        self._running_round(tid)
+        t = self.core.get(self.con, tid)
+        self.core.write_spool(str(Path(t["workdir"]) / ".reports"), "failed", "没做成")
+        self.sched.recover()
+        self.assertEqual(self.state(tid), "failed")
+        self.assertEqual(self._recovery_inputs(tid), 0)
+
+    def test_recover_ignores_final_report_of_earlier_round(self):
+        from ticketd import db
+        tid = self.new_ticket()
+        self.core.add_report(self.con, tid, "ready", "上一轮的结果")
+        self.con.execute("UPDATE reports SET created_at=created_at-100 WHERE ticket_id=?", (tid,))
+        self._running_round(tid)
+        self.core.add_report(self.con, tid, "progress", "这一轮做到一半")
+        self.sched.recover()
+        self.assertEqual(self.state(tid), "idle")
+        self.assertEqual(self._recovery_inputs(tid), 1)
+
     # ---------- 偏差 D2：停止/暂停不能被调度器覆盖 ----------
     def test_stop_during_launch_is_not_overwritten(self):
         import subprocess
