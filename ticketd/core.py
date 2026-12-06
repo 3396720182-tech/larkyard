@@ -345,7 +345,7 @@ def _read_spool_file(dfd: int, name: str) -> dict:
 def ingest_spool(con: sqlite3.Connection, ticket_id: str, spool_dir: str, limit: int = SPOOL_MAX_FILES) -> int:
     # spool 目录由 worker 控制：一律当作敌对输入（不跟随符号链接、不读大文件、不按路径字符串改名/删除）。
     # 运行中每个 tick 都会调用：先把文件改名为点文件「认领」再入库；收完删掉，删不掉改名 .done-* 也不会被重复收件；
-    # 库忙时改回原名下一轮再收（平台路线图 P0-6）。
+    # 库忙时改回原名下一轮再收，其他库错误标 .bad（平台路线图 P0-6）。
     try:
         dfd = os.open(str(spool_dir), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     except OSError:
@@ -406,8 +406,14 @@ def ingest_spool(con: sqlite3.Connection, ticket_id: str, spool_dir: str, limit:
             except (OSError, ValueError, KeyError, TypeError, TicketError):
                 mark_bad(name, claimed)
                 continue
-            except sqlite3.Error:
-                # 库忙或库出错：写库在一个事务里，已经回滚。改回原名留到下一轮；后面的也先不收，免得越过它（顺序有意义）
+            except sqlite3.Error as e:
+                if not db.is_busy(e):
+                    # 完整性错误、缺表、库损坏这类永久性错误：重试也不会好，留着会挡住这张单后面所有汇报（含结果）。
+                    # 写库在事务里已回滚；标 .bad 留证据，接着收后面的
+                    mark_bad(name, claimed)
+                    continue
+                # 库忙（SQLITE_BUSY / LOCKED）：写库在一个事务里，已经回滚。改回原名留到下一轮；
+                # 后面的也先不收，免得越过它（顺序有意义）
                 try:
                     os.rename(claimed, name, src_dir_fd=dfd, dst_dir_fd=dfd)
                 except OSError:

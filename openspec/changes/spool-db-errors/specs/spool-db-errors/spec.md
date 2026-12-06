@@ -2,11 +2,19 @@
 
 ### Requirement: 库忙时汇报不丢
 
-收汇报写库出 `sqlite3.Error` 时，ticketd SHALL 把文件改回原名留到下一轮，并且本轮 MUST NOT 越过它收同一目录后面的文件。
+收汇报写库遇到库忙（`db.is_busy`：SQLITE_BUSY / SQLITE_LOCKED）时，ticketd SHALL 把文件改回原名留到下一轮，并且本轮 MUST NOT 越过它收同一目录后面的文件。
 
 #### Scenario: 库被占着
 - **WHEN** 待收件里有 `01.json`（progress）、`02.json`（ready），写库报 `database is locked`
 - **THEN** 两个文件原样留着，库里没有新汇报；下一轮按 01、02 的顺序收进
+
+### Requirement: 永久性库错误不挡后面的汇报
+
+写库出其他 `sqlite3.Error`（完整性错误、缺表、库损坏等）时，ticketd SHALL 把这份汇报标 `.bad`，接着收后面的文件。
+
+#### Scenario: 完整性错误
+- **WHEN** `01.json` 写库报 `IntegrityError`，`02.json` 正常
+- **THEN** `01.json` 改名 `01.json.bad`，`02.json` 收进库
 
 ### Requirement: 孤儿认领文件被找回
 

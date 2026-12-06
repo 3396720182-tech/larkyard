@@ -398,6 +398,33 @@ class SpoolDbErrorTest(TicketdTestCase):
         self.assertEqual(self.reports(), ["一", "二"])
         self.assertEqual(self.names(), [])
 
+    def test_permanent_db_error_marks_bad_and_continues(self):
+        # 审核发现：完整性错误这类永久性错误也当库忙重试，这份汇报会永远挡在前面，后面的结果都收不进
+        import sqlite3
+        from unittest import mock
+        (self.spool / "01.json").write_text('{"status": "progress", "summary": "一"}', encoding="utf-8")
+        (self.spool / "02.json").write_text('{"status": "ready", "summary": "二"}', encoding="utf-8")
+        real = self.core._add_report
+        calls = []
+
+        def broken_first(*a, **k):
+            calls.append(1)
+            if len(calls) == 1:
+                raise sqlite3.IntegrityError("UNIQUE constraint failed: reports.id")
+            return real(*a, **k)
+        with mock.patch.object(self.core, "_add_report", side_effect=broken_first):
+            self.assertEqual(self.core.ingest_spool(self.con, self.tid, str(self.spool)), 1)
+        self.assertEqual(self.names(), ["01.json.bad"])
+        self.assertEqual(self.reports(), ["二"])
+
+    def test_non_busy_operational_error_marks_bad(self):
+        import sqlite3
+        from unittest import mock
+        (self.spool / "01.json").write_text(GOOD, encoding="utf-8")
+        with mock.patch.object(self.core, "_add_report", side_effect=sqlite3.OperationalError("no such table: reports")):
+            self.assertEqual(self.core.ingest_spool(self.con, self.tid, str(self.spool)), 0)
+        self.assertEqual(self.names(), ["01.json.bad"])
+
     def test_orphan_claimed_file_is_recovered(self):
         # 守护进程在认领之后、入库之前被杀：下一次收件把它找回来
         (self.spool / ".claimed-01.json").write_text(GOOD, encoding="utf-8")
