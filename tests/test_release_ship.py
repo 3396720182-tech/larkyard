@@ -119,6 +119,8 @@ class ShipTest(unittest.TestCase):
         self.addCleanup(shutil.rmtree, str(self.tmp), True)
         self.saved = dict(os.environ)
         self.addCleanup(lambda: (os.environ.clear(), os.environ.update(self.saved)))
+        # release.py 自己起的 git（rev-parse、fetch）也不读用户的全局 / 系统配置（平台路线图 P0-11）
+        os.environ.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
         self.rh = self.tmp / "rh"
         os.environ["LARKYARD_RELEASE_HOME"] = str(self.rh)
         self.out = self.rh / "out"

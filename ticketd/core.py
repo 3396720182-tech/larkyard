@@ -62,6 +62,13 @@ def _norm_grant(path: str) -> str:
         n = min(len(p.parts), len(banned.parts))
         if p.parts[:n] == banned.parts[:n]:  # 相等、祖先或后代
             raise TicketError("授权目录不能覆盖工单区或 ticketd 数据目录：%s" % p)
+    from . import perms
+    for d in perms.protected_dirs():  # 平台路线图 P0-5：写进去会在沙箱外执行的目录
+        banned = Path(d)
+        n = min(len(p.parts), len(banned.parts))
+        if p.parts[:n] == banned.parts[:n]:
+            raise TicketError("授权目录不能覆盖 %s：worker 写进去的东西会在沙箱外执行（Claude Code 配置、开机自启服务、"
+                              "bridge 和主会话工作区的配置、正在运行的 Larkyard 代码）。请授权具体的项目目录：%s" % (banned, p))
     return str(p)
 
 
@@ -213,13 +220,24 @@ def check_media_artifacts(workdir: str, artifacts: Iterable[str]) -> None:
                           "再用工单目录里的路径重新执行这条 ticket report" % ("；".join(bad), workdir))
 
 
-def _validate_report(status: str, summary: str, run: Optional[dict] = None) -> None:
+AUTH_ERR_MAX = 2000
+
+
+def _validate_report(status: str, summary: str, run: Optional[dict] = None,
+                     auth_error: Optional[str] = None) -> None:
     if status not in STATUSES:
         raise TicketError("未知状态：%s" % status)
     if not summary.strip():
         raise TicketError("summary 不能为空")
     if run is not None and status != "blocked":
         raise TicketError("--run 只能和 --status blocked 一起用（要等用户批准）")
+    if auth_error is not None:
+        if status != "blocked":
+            raise TicketError("--need-user-auth 只能和 --status blocked 一起用")
+        if not auth_error.strip():
+            raise TicketError("--need-user-auth 的报错原文是空的")
+        if len(auth_error) > AUTH_ERR_MAX:
+            raise TicketError("--need-user-auth 的报错原文超过 %d 字，只贴 lark-cli 那段报错" % AUTH_ERR_MAX)
 
 
 RUN_MAX_BYTES = 8 * 1024
@@ -247,14 +265,16 @@ def read_run_script(workdir: str, path: str) -> dict:
 
 
 def write_spool(spool_dir: str, status: str, summary: str, artifacts: Iterable[str] = (),
-                ask: Optional[str] = None, run: Optional[dict] = None) -> Path:
-    _validate_report(status, summary, run)
+                ask: Optional[str] = None, run: Optional[dict] = None,
+                auth_error: Optional[str] = None) -> Path:
+    _validate_report(status, summary, run, auth_error)
     d = Path(spool_dir)
     d.mkdir(parents=True, exist_ok=True)
     name = "%020d-%d.json" % (time.time_ns(), os.getpid())
     tmp = d / (".tmp-" + name)
     tmp.write_text(json.dumps({"status": status, "summary": summary, "artifacts": list(artifacts),
-                               "ask": ask, "run": run}, ensure_ascii=False), encoding="utf-8")
+                               "ask": ask, "run": run, "auth_error": auth_error}, ensure_ascii=False),
+                   encoding="utf-8")
     final = d / name
     os.replace(str(tmp), str(final))
     return final
@@ -305,6 +325,9 @@ def _check_spool_schema(d) -> None:
                 or not isinstance(run.get("script"), str) or not run["script"].strip()
                 or len(run["script"].encode("utf-8")) > RUN_MAX_BYTES):
             raise TypeError("bad run")
+    auth = d.get("auth_error")
+    if auth is not None and (not isinstance(auth, str) or len(auth) > AUTH_ERR_MAX):
+        raise TypeError("bad auth_error")
 
 
 def _read_spool_file(dfd: int, name: str) -> dict:
@@ -321,7 +344,8 @@ def _read_spool_file(dfd: int, name: str) -> dict:
 
 def ingest_spool(con: sqlite3.Connection, ticket_id: str, spool_dir: str, limit: int = SPOOL_MAX_FILES) -> int:
     # spool 目录由 worker 控制：一律当作敌对输入（不跟随符号链接、不读大文件、不按路径字符串改名/删除）。
-    # 运行中每个 tick 都会调用：先把文件改名为点文件「认领」再入库，删不掉也不会被重复收件。
+    # 运行中每个 tick 都会调用：先把文件改名为点文件「认领」再入库；收完删掉，删不掉改名 .done-* 也不会被重复收件；
+    # 库忙或整库出错时改回原名下一轮再收，汇报本身写不进的（约束冲突）标 .bad（平台路线图 P0-6）。
     try:
         dfd = os.open(str(spool_dir), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     except OSError:
@@ -334,6 +358,17 @@ def ingest_spool(con: sqlite3.Connection, ticket_id: str, spool_dir: str, limit:
             except OSError:
                 pass
 
+        # 认领了却没收完的（守护进程在中间被杀，或者改回原名失败）：改回原名重收。只有守护进程的调度线程调这里，
+        # 所以此刻存在的 .claimed-* 都是孤儿（平台路线图 P0-6）
+        present = set(os.listdir(dfd))
+        for x in sorted(present):
+            if x.startswith(".claimed-") and x.endswith(".json"):
+                orig = x[len(".claimed-"):]
+                if not orig.startswith(".") and orig not in present:
+                    try:
+                        os.rename(x, orig, src_dir_fd=dfd, dst_dir_fd=dfd)
+                    except OSError:
+                        pass
         names = sorted(x for x in os.listdir(dfd) if x.endswith(".json") and not x.startswith("."))
         for name in names:
             if n >= limit:
@@ -362,25 +397,69 @@ def ingest_spool(con: sqlite3.Connection, ticket_id: str, spool_dir: str, limit:
                             pass
                         mark_bad(name, claimed)
                         continue
-                    try:
-                        os.unlink(claimed, dir_fd=dfd)
-                    except OSError:
-                        pass
+                    _drop_claimed(dfd, claimed, name)
                     n += 1
                     continue
                 add_report(con, ticket_id, data["status"], data["summary"],
-                           data.get("artifacts") or [], data.get("ask"), run=data.get("run"))
+                           data.get("artifacts") or [], data.get("ask"), run=data.get("run"),
+                           auth_error=data.get("auth_error"))
             except (OSError, ValueError, KeyError, TypeError, TicketError):
                 mark_bad(name, claimed)
                 continue
-            try:
-                os.unlink(claimed, dir_fd=dfd)
-            except OSError:
-                pass
+            except (sqlite3.IntegrityError, sqlite3.DataError) as e:
+                # 和这份汇报的内容有关的错（约束冲突、数据不合法）：重收也不会好，留着会挡住这张单后面所有汇报（含结果）。
+                # 写库在事务里已回滚；标 .bad 留证据，接着收后面的（平台路线图 P0-6）
+                _spool_alert(ticket_id, name, "汇报写库失败，已标 .bad：%s" % e)
+                mark_bad(name, claimed)
+                continue
+            except sqlite3.Error as e:
+                # 库忙（SQLITE_BUSY / LOCKED），或者和这份汇报无关、换下一份也一样的库错误（磁盘满、I/O 错误、只读、
+                # 缺表、库损坏）：写库在一个事务里，已经回滚。改回原名留到下一轮；后面的也先不收，免得越过它
+                # （顺序有意义），也免得把这一轮的汇报一份份标坏。库忙是常态不记；其余记 alerts.log
+                if not db.is_busy(e):
+                    _spool_alert(ticket_id, name, "汇报写库失败，留到下一轮再收：%s" % e)
+                try:
+                    os.rename(claimed, name, src_dir_fd=dfd, dst_dir_fd=dfd)
+                except OSError:
+                    pass  # 下一次收件按孤儿找回
+                break
+            except Exception:  # noqa: BLE001  意料之外的错：标 .bad 留证据，不让一份汇报挡住整个调度
+                mark_bad(name, claimed)
+                continue
+            _drop_claimed(dfd, claimed, name)
             n += 1
     finally:
         os.close(dfd)
     return n
+
+
+_spool_alerted: set = set()
+
+
+def _spool_alert(ticket_id: str, name: str, message: str) -> None:
+    """收汇报写库出错，记 alerts.log。同一份汇报同一种错一个进程只记一次：留到下一轮的会每个 tick 再碰一次。
+    不写库（库正出错），永不抛异常。"""
+    key = (ticket_id, name, message.split("：", 1)[-1][:200])
+    if key in _spool_alerted:
+        return
+    _spool_alerted.add(key)
+    try:
+        from . import outbox
+        outbox.alert("%s 收汇报 %s：%s" % (ticket_id, name, message))
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _drop_claimed(dfd: int, claimed: str, name: str) -> None:
+    """收完了：删掉。删不掉就改名成 .done-*，和孤儿 .claimed-* 分开，下一次收件不会再收一遍。
+    认领那一步已经在这个目录里改过名，这一步一般也能成功。"""
+    try:
+        os.unlink(claimed, dir_fd=dfd)
+    except OSError:
+        try:
+            os.rename(claimed, ".done-" + name, src_dir_fd=dfd, dst_dir_fd=dfd)
+        except OSError:
+            pass
 
 
 def _prior_run(con: sqlite3.Connection, ticket_id: str, run_id: int, run: dict) -> Optional[dict]:
@@ -395,15 +474,25 @@ def _prior_run(con: sqlite3.Connection, ticket_id: str, run_id: int, run: dict) 
 
 
 def add_report(con: sqlite3.Connection, ticket_id: str, status: str, summary: str,
-               artifacts: Iterable[str] = (), ask: Optional[str] = None, run: Optional[dict] = None) -> None:
-    _validate_report(status, summary, run)
+               artifacts: Iterable[str] = (), ask: Optional[str] = None, run: Optional[dict] = None,
+               auth_error: Optional[str] = None) -> None:
+    _validate_report(status, summary, run, auth_error)
     arts = list(artifacts)
     if run is not None and not ask:
         ask = RUN_DEFAULT_ASK
+    if auth_error is not None:
+        # worker 缺飞书用户授权（T0143）：记成没授权、要求马上发链接、把这张单记进等授权的列表。
+        # 不是授权类报错时按普通 blocked 处理（ask 保持 worker 自己写的）
+        from . import userauth
+        if userauth.mark_worker_blocked(con, ticket_id, auth_error):
+            ask = userauth.worker_blocked_reason(auth_error)
     _add_report(con, ticket_id, status, summary, arts, ask, run)
     if status in ("ready", "failed", "dropped"):
         from . import projects  # 事务已结束；projects 在模块顶部导入 core，这里只能延迟导入
-        projects.on_final_report(con, ticket_id, status)
+        try:
+            projects.on_final_report(con, ticket_id, status)
+        except Exception:  # noqa: BLE001  汇报已经落库：档案合并是附带的，这里抛出去收件会把同一份汇报再收一遍
+            pass
 
 
 def _add_report(con, ticket_id, status, summary, arts, ask, run) -> None:
@@ -543,8 +632,8 @@ LOST_TEXT = ("这一轮换了新会话：ticketd 记下的会话在 Claude Code 
              "用户追问里如果有「执行」「批准」，多半是想批准你之前的沙箱外执行申请，但那时已经没有待批准的申请，"
              "才转成了追问：核对脚本和现状后重新用 --run 申请。")
 # 用户发起的输入（派单、追问、放开、授权、换会话、沙箱外执行结果）。ticketd 自己补的通知（重试、恢复、漏看后台任务、
-# 会话丢失后换会话）不算：它们不代表新情况
-USER_INPUT_KINDS = ("assignment", "followup", "release", "fresh", "run_result", "grant")
+# 会话丢失后换会话）不算：它们不代表新情况。auth_ok 是用户点完授权链接带来的，算用户发起（T0143）
+USER_INPUT_KINDS = ("assignment", "followup", "release", "fresh", "run_result", "grant", "auth_ok")
 
 
 def discard_spool(spool_dir: str) -> int:

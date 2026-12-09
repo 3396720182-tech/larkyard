@@ -65,6 +65,10 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--artifact", action="append", default=[])
     r.add_argument("--ask")
     r.add_argument("--run", help="申请在沙箱外执行的脚本（工单目录里，≤8KB）；只能和 --status blocked 一起用")
+    r.add_argument("--need-user-auth", metavar="报错原文",
+                   help="lark-cli 报 need_user_authorization / missing_scope / user_unauthorized 时，"
+                        "把报错原文原样传进来：ticketd 会私信授权链接，用户点完后这张单自动接着做。"
+                        "只能和 --status blocked 一起用")
 
     for name in ("stop", "hold", "release", "restart", "approve", "show"):
         x = sub.add_parser(name)
@@ -243,7 +247,8 @@ def cmd_report(con, a) -> str:
     if not a.ticket:
         raise core.TicketError("缺少 --ticket（或环境变量 TICKETD_TICKET）")
     run = core.read_run_script(core.get(con, a.ticket)["workdir"], a.run) if a.run else None
-    core.add_report(con, a.ticket, a.status, a.summary, a.artifact, a.ask, run=run)
+    core.add_report(con, a.ticket, a.status, a.summary, a.artifact, a.ask, run=run,
+                    auth_error=a.need_user_auth)
     return "已记录 %s 的汇报：%s" % (a.ticket, a.status)
 
 
@@ -706,8 +711,12 @@ def main(argv=None) -> int:
             if args.status == "ready" and archive:
                 _check_project_result(workdir, archive)
             run = core.read_run_script(workdir, args.run) if args.run else None
-            core.write_spool(spool, args.status, args.summary, args.artifact, args.ask, run)
+            core.write_spool(spool, args.status, args.summary, args.artifact, args.ask, run,
+                             auth_error=args.need_user_auth)
             print("已记录汇报：%s" % args.status)
+            if args.need_user_auth:
+                print("缺飞书用户授权的情况已登记：ticketd 会私信用户授权链接，用户点完后这张单会自动接着做，"
+                      "你现在结束本轮即可，不用让用户回复。")
             if run:
                 print("沙箱外执行的申请已登记（%s）。现在结束本轮：用户批准后 ticketd 会执行它，"
                       "退出码和输出会作为下一轮的输入交给你。" % run["path"])

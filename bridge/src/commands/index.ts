@@ -220,6 +220,39 @@ function isAdminCommand(cmd: string): boolean {
 }
 
 /**
+ * Whether a handled command should drop the scope's not-yet-run messages.
+ * Only commands that switch the session / workspace or stop the current run
+ * do: messages queued before them were meant for the old context. Read-only
+ * and listing commands (/status, /help, /ws list …) leave the queue alone —
+ * previously every command cleared it and follow-ups were silently lost
+ * (平台路线图 P0-8). An admin-only switch the sender may not run clears nothing.
+ */
+export function commandClearsPending(msg: NormalizedMessage, controls: Controls): boolean {
+  const [cmd = '', sub = '', ...rest] = msg.content.trim().split(/\s+/);
+  let clears: boolean;
+  switch (cmd) {
+    case '/new':
+    case '/reset':
+      clears = true;
+      break;
+    case '/stop':
+      clears = sub === ''; // `/stop <scope>` stops another scope (admin), not this one
+      break;
+    case '/cd':
+      clears = sub !== '';
+      break;
+    case '/ws':
+    case '/resume':
+      clears = sub === 'use' && rest.length > 0;
+      break;
+    default:
+      clears = false;
+  }
+  if (!clears || !isAdminCommand(cmd)) return clears;
+  return canRunAdminCommand(controls.profileConfig, controls, msg.senderId).ok;
+}
+
+/**
  * A forwarded Feishu meeting card arrives as
  * `<meeting>\n📹 <topic>\n🔢 <meeting no>\n🕙 <time>\n</meeting>`. In a DM from
  * an admin, treat it as `/meeting join <no>` instead of handing it to the

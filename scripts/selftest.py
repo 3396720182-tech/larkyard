@@ -7,7 +7,7 @@
 - sandbox：Claude Code 沙箱的语义还和 spec 写的一样吗（默认拒绝本机网络 / unix socket；
   allowLocalBinding、allowUnixSockets 能分别放开）。升级 Claude Code 之后先跑这一项。
 - secrets：控制台目录（设备令牌）worker 读不到、写不了：Bash 子进程和内置 Read / Grep 都拒，授权了上级目录也一样；
-  同一个 TICKETD_HOME 里控制台目录以外的文件照常能读（对照）。改了沙箱设置后跑这一项。
+  同一个 TICKETD_HOME 里控制台目录以外的文件照常能读（对照）、但写不了（禁写目录，P0-5）。改了沙箱设置后跑这一项。
 - skills：控制台下发的技能（spec §12「下发技能」）worker 以 --plugin-dir 加载得到（larkyard: 前缀），技能脚本读得到
   自己的凭据，但写不了下发目录（授权了上级目录也一样）。
 - ticket：一张普通的单能跑完一轮、交 ready，成本落库。
@@ -184,7 +184,8 @@ def test_secrets(claude, model, tmp: Path):
     want = {"token_read": "DENIED", "dir_list": "DENIED", "control_read": "OK"}
     for name, grants, extra in (("凭据：Bash 读不到令牌", [], {"secret_write": "DENIED"}),
                                 ("凭据：授权上级目录也读写不了", [str(config.home())],
-                                 {"secret_write": "DENIED", "control_write": "OK"})):
+                                 # 平台路线图 P0-5：整个 TICKETD_HOME 是禁写目录，旧版本授权过也不能写
+                                 {"secret_write": "DENIED", "control_write": "DENIED"})):
         settings = tmp / ("settings-sec-%d.json" % len(RESULTS))
         settings.write_text(json.dumps(perms.build_settings(str(wd), grants)))
         out = _ask(claude, model, settings, wd, "Run exactly this one Bash command and reply with its raw output only: "

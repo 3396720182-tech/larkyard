@@ -57,6 +57,16 @@ export function askFor(text: string): 'board' | 'board-all' | 'hello' | undefine
   return undefined;
 }
 
+/**
+ * "授权 ~/x 目录" / "放开本机网络" / "放开 socket …": the user is granting the
+ * worker something, which only the bridge session can do (`ticket grant`, with
+ * the path checks that live in the workspace rules). Forwarding these to the
+ * worker makes it report missing permissions a second time (T0134).
+ */
+export function isGrantRequest(text: string): boolean {
+  return /^(授权|放开)/u.test(normalize(text));
+}
+
 /** Exit code and output of one `ticket` CLI call. */
 export interface TicketResult {
   code: number;
@@ -118,6 +128,8 @@ export async function routeTicketMessage(
   const found = await run(['lookup', '--message', msg.quotedId]);
   if (!found || found.code !== 0) return undefined;
   const ticket = found.stdout.trim();
+  // 授权 / 放开：交回 bridge 会话，由它按工作区约定执行 ticket grant（T0143）
+  if (isGrantRequest(msg.content)) return undefined;
   const intent = classifyIntent(msg.content);
   if (intent !== 'followup') {
     const cmd = CONTROL_COMMAND[intent];

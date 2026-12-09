@@ -60,6 +60,37 @@ export type CallbackVerifyResult =
     };
 
 const PREFIX = 'bridge_cb.v1';
+const COMMAND_PREFIX = 'bridge_cmd.v1';
+/** Command buttons stay on cards in the chat; after this they stop working. */
+export const COMMAND_SIG_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+
+/**
+ * What a command-button signature covers: the button's `cmd` and the two
+ * fields the dispatcher turns into arguments (`arg`, `name`). Not bound to a
+ * run, chat or clicker — the same card may be clicked by anyone allowed in
+ * the chat, any number of times; access and admin checks still apply on click.
+ */
+export interface CommandSigFields {
+  cmd: string;
+  arg?: string;
+  name?: string;
+}
+
+export type CommandVerifyResult =
+  | 'ok'
+  | 'malformed'
+  | 'unknown-key'
+  | 'bad-signature'
+  | 'expired'
+  | 'context-mismatch';
+
+interface CommandPayload {
+  m: string;
+  a: string;
+  nm: string;
+  exp: number;
+  kv: number;
+}
 
 export class CallbackAuth {
   private readonly keys: CallbackKey[];
@@ -122,6 +153,45 @@ export class CallbackAuth {
     return { ok: true, payload };
   }
 
+  /**
+   * Sign a command button the bridge itself renders (平台路线图 P0-4). Unlike
+   * run callbacks there is no nonce: help / status cards are clicked again.
+   * The HMAC covers the prefix too, so a run-callback token never verifies
+   * as a command signature or the other way round.
+   */
+  signCommand(fields: CommandSigFields, ttlMs: number = COMMAND_SIG_TTL_MS): string {
+    const key = this.signingKey();
+    const payload: CommandPayload = {
+      m: fields.cmd,
+      a: fields.arg ?? '',
+      nm: fields.name ?? '',
+      exp: this.now() + ttlMs,
+      kv: key.version,
+    };
+    const encoded = encodeJson(payload);
+    return `${COMMAND_PREFIX}.${encoded}.${sign(`${COMMAND_PREFIX}.${encoded}`, key.secret)}`;
+  }
+
+  verifyCommand(token: string, fields: CommandSigFields): CommandVerifyResult {
+    const parts = token.split('.');
+    if (parts.length !== 4 || `${parts[0]}.${parts[1]}` !== COMMAND_PREFIX) return 'malformed';
+    const encoded = parts[2];
+    const signature = parts[3];
+    if (!encoded || !signature) return 'malformed';
+    const payload = decodeCommandPayload(encoded);
+    if (!payload) return 'malformed';
+    const key = this.keys.find((candidate) => candidate.version === payload.kv);
+    if (!key) return 'unknown-key';
+    if (!signatureMatches(signature, sign(`${COMMAND_PREFIX}.${encoded}`, key.secret))) {
+      return 'bad-signature';
+    }
+    if (payload.exp <= this.now()) return 'expired';
+    if (payload.m !== fields.cmd || payload.a !== (fields.arg ?? '') || payload.nm !== (fields.name ?? '')) {
+      return 'context-mismatch';
+    }
+    return 'ok';
+  }
+
   private signingKey(): CallbackKey {
     const active = this.keys.filter((key) => !key.retired);
     const key = active.at(-1);
@@ -144,7 +214,25 @@ function matchesExpected(
   );
 }
 
-function encodeJson(payload: CallbackPayload): string {
+function decodeCommandPayload(encoded: string): CommandPayload | undefined {
+  try {
+    const raw = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8')) as Partial<CommandPayload>;
+    if (
+      typeof raw.m !== 'string' ||
+      typeof raw.a !== 'string' ||
+      typeof raw.nm !== 'string' ||
+      typeof raw.exp !== 'number' ||
+      typeof raw.kv !== 'number'
+    ) {
+      return undefined;
+    }
+    return { m: raw.m, a: raw.a, nm: raw.nm, exp: raw.exp, kv: raw.kv };
+  } catch {
+    return undefined;
+  }
+}
+
+function encodeJson(payload: CallbackPayload | CommandPayload): string {
   return Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
 }
 

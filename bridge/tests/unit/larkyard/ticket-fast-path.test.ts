@@ -126,6 +126,44 @@ describe('routeTicketMessage: control words on a quoted ticket message', () => {
   });
 });
 
+describe('routeTicketMessage: 授权 / 放开 go back to the bridge session (T0143)', () => {
+  const quoted = (content: string) => ({ messageId: 'om_2', content, quotedId: 'om_1', hasResources: false });
+
+  it.each([
+    '授权 /Users/x/dir',
+    '授权 ~/Projects/larkyard 目录',
+    '放开本机网络',
+    '放开 socket /var/run/docker.sock',
+    '放开本机网络，让它连数据库',
+  ])('%s is handed back instead of sent to the worker', async (content) => {
+    const t = fakeTicket({ lookup: ok('T0005\n'), send: ok('📨 已转给 T0005\n') });
+    const out = await routeTicketMessage(quoted(content), t.run);
+    // 主会话按约定执行 ticket grant：worker 不能给自己授权，转给它只会再报一次没权限
+    expect(out).toBeUndefined();
+    expect(t.calls).toEqual([['lookup', '--message', 'om_1']]);
+  });
+
+  it('ignores a leading @mention and still hands back', async () => {
+    const t = fakeTicket({ lookup: ok('T0005\n'), send: ok('📨 已转给 T0005\n') });
+    const out = await routeTicketMessage(quoted('@Larkyard 授权 /Users/x/dir'), t.run);
+    expect(out).toBeUndefined();
+  });
+
+  it('keeps forwarding ordinary follow-ups that only mention the words', async () => {
+    const t = fakeTicket({ lookup: ok('T0005\n'), send: ok('📨 已转给 T0005\n') });
+    for (const content of ['这个要先授权吗', '我已经放开了，接着做', '第二张改成竖版']) {
+      const out = await routeTicketMessage(quoted(content), t.run);
+      expect(out?.action).toBe('send');
+    }
+  });
+
+  it('still runs control words on the quoted ticket', async () => {
+    const t = fakeTicket({ lookup: ok('T0005\n'), stop: ok('⏹️ 已停止 T0005\n') });
+    const out = await routeTicketMessage(quoted('停'), t.run);
+    expect(out?.action).toBe('stop');
+  });
+});
+
 describe('routeTicketMessage: control word with an explicit ticket id', () => {
   const plain = (content: string) => ({ messageId: 'om_2', content, hasResources: false });
 

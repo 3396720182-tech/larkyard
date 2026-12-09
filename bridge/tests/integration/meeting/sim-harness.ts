@@ -7,6 +7,9 @@ import { ActiveRuns } from '../../../src/bot/active-runs';
 import type { ChatModeCache } from '../../../src/bot/chat-mode-cache';
 import { PendingQueue } from '../../../src/bot/pending-queue';
 import { ProcessPool } from '../../../src/bot/process-pool';
+import { CallbackAuth } from '../../../src/card/callback-auth';
+import { CallbackNonceStore } from '../../../src/card/callback-store';
+import { withSignedCommandCards } from '../../../src/card/command-signing';
 import { handleCardAction } from '../../../src/card/dispatcher';
 import { tryHandleCommand, type CommandContext, type Controls } from '../../../src/commands/index';
 import { createDefaultProfileConfig, type MeetingConfig, type ProfileConfig } from '../../../src/config/profile-schema';
@@ -269,7 +272,13 @@ export async function createSim(opts: SimOptions): Promise<Sim> {
   const base = createFakeChannel();
   const handlers = new Map<string, Set<(p: unknown) => void | Promise<void>>>();
   let msgSeq = 0;
-  const channel = {
+  // Same exit as bot/channel.ts: cards leave with their command buttons signed,
+  // and clicks are verified (平台路线图 P0-4).
+  const callbackAuth = new CallbackAuth({
+    keys: [{ version: 1, secret: 'sim-secret' }],
+    nonceStore: new CallbackNonceStore(join(tmpdir(), 'sim-callback-nonces.json')),
+  });
+  const unsigned = {
     ...base,
     botIdentity: { openId: BOT.openId, name: BOT.name },
     rawClient: { ...base.rawClient, request: request as VcRequestClient['request'] },
@@ -284,6 +293,7 @@ export async function createSim(opts: SimOptions): Promise<Sim> {
       return () => set.delete(handler);
     },
   };
+  const channel = withSignedCommandCards(unsigned, callbackAuth);
   const emit = (type: string, payload: unknown) => {
     for (const h of handlers.get(type) ?? []) void h(payload);
   };
@@ -445,6 +455,7 @@ export async function createSim(opts: SimOptions): Promise<Sim> {
         controls,
         pending: new PendingQueue(60_000, () => {}),
         chatModeCache: { resolve: async () => 'p2p' } as unknown as ChatModeCache,
+        callbackAuth,
       });
     },
     async waitFor(cond, ms = 15_000, what = 'condition') {

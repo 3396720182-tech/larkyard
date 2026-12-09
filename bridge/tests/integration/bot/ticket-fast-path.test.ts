@@ -78,7 +78,9 @@ afterEach(async () => {
  * word naming a ticket) goes straight to the `ticket` CLI named by
  * LARKYARD_TICKET_BIN, without starting the bridge session.
  */
-async function fakeTicketCli(): Promise<{ bin: string; calls: () => Promise<string[][]> }> {
+async function fakeTicketCli(
+  opts: { slowLookupMs?: number } = {},
+): Promise<{ bin: string; calls: () => Promise<string[][]> }> {
   const dir = await mkdtemp(join(tmpdir(), 'fake-ticket-'));
   const log = join(dir, 'calls.jsonl');
   const bin = join(dir, 'ticket');
@@ -88,7 +90,7 @@ async function fakeTicketCli(): Promise<{ bin: string; calls: () => Promise<stri
 const fs = require('node:fs');
 const a = process.argv.slice(2);
 fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify(a) + '\\n');
-if (a[0] === 'lookup') { if (a[2] === 'om_ticket_card') { console.log('T0005'); process.exit(0); } process.exit(1); }
+if (a[0] === 'lookup') { if (a[2] === 'om_ticket_card') { console.log('T0005'); process.exit(0); } setTimeout(() => process.exit(1), ${opts.slowLookupMs ?? 0}); return; }
 if (a[0] === 'send') { console.log('📨 已转给 T0005'); process.exit(0); }
 process.exit(2);
 `,
@@ -158,6 +160,32 @@ describe('larkyard ticket fast path', () => {
     await waitFor(() => h.agent.runOptions.length === 1, 5000);
     expect(await t.calls()).toEqual([['lookup', '--message', 'om_other']]);
   });
+
+  // 平台路线图 P0-9：SDK 不等上一条处理完就交下一条；引用回复要先跑一次 `ticket lookup`，
+  // 原来紧跟着的普通消息会抢先入队，主会话读到的顺序和用户发的相反。
+  it('keeps arrival order when an earlier quoted reply is still being looked up', async () => {
+    const t = await fakeTicketCli({ slowLookupMs: 300 });
+    withTicketEnv(t.bin);
+    const h = await createHarness({ chatMode: 'group' });
+    await startTestBridge(h);
+
+    const first = quoteReply('@Bridge 第一句：看这张图', 'om_other');
+    const second = {
+      ...message({ messageId: 'om_second', rootId: '', parentId: '', content: '@Bridge 第二句：改成竖版' }),
+      rootId: undefined,
+      parentId: undefined,
+      replyToMessageId: undefined,
+    } as unknown as NormalizedMessage;
+    // Like the SDK with chatQueue disabled: fire both without waiting.
+    const done = [h.channel.handlers.message?.(first), h.channel.handlers.message?.(second)];
+    await Promise.all(done);
+    await waitFor(() => h.agent.runOptions.length >= 1, 5000);
+
+    const prompt = h.agent.runOptions[0]!.prompt;
+    expect(prompt).toContain('第一句');
+    expect(prompt).toContain('第二句');
+    expect(prompt.indexOf('第一句')).toBeLessThan(prompt.indexOf('第二句'));
+  }, 15000);
 });
 
 async function createHarness(options: {
