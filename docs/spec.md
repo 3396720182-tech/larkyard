@@ -606,6 +606,8 @@ worker 判断靠环境变量，worker 去掉变量再用伪终端可以发起 `e
 - **c2 → c3 自动升级**：管理员决定 c3 只比 c2 多了用量统计（写死的代号和数字，不收文字），算小迭代，不再逐人确认。本机是 c2、还没自动升过（kv `console.consent_auto` 不是当前最新版）时，守护进程每次心跳前走和 `accept` 相同的换清单流程换成 c3，静默更新、不私信（管理员要求；事件里记一条，`ticket console show` 看内容、`ticket console accept c2` 退回）；这一次心跳就按 c3 报。只升一次：任何一次换清单（自动或本人 `accept`）都记下 `console.consent_auto`，本人退回 c2 后不再动。控制台还不认识 c3（ConsentUnknown）就留在 c2、记事件（一天一条），下一次心跳再试，不挡心跳。c1 不自动升（出错记录要本人在终端确认）。先前设计的「机器人私信清单全文、引用回复同意、守护进程去飞书核对」整套不做了。
 - **上线顺序**：控制台先上线认识 c3 和 `usage` 的版本（控制台仓库 add-oversight），再发客户端；反过来新同事入网会被拒（控制台不认识 c3）。
 
+**调整（2026-12-09，平台路线图 P1-3，openspec heartbeat-caps；控制台 heartbeat-accepts）：心跳能力协商。** 以前控制台按严格白名单校验心跳，多一个字段 `UnknownField`、枚举值不认识 `BadValue`，整包拒收；所以每加一块可选部分，客户端就要多写一层回退（先整包发，被拒去掉 `usage` 再发，还不行去掉 `problems`），而且上面几次都要求「控制台先上线、再发客户端」。现在：控制台在心跳响应里回 `accepts`（它认识的可选部分，`problems`、`usage`），客户端记在 kv `console.accepts`；有这条记录时心跳带 `caps`（客户端能报的可选部分），只带两边都认识的部分，一次就成；没有记录时和以前一样，靠 `400 UnknownField` 回退（连没升级的控制台）。带了 `caps` 却被 `UnknownField` 拒，说明控制台退回了旧版本：忘掉记录、照旧发。控制台对 `update.last_code`、`problems.items[].step`、`usage.cats[].cat` 只校验格式，不认识的值改成 `other` 存下，在设备上记一条 `client_newer`（同一个值一天一次），心跳照常收；未知字段照旧拒。`update.CODES` 加了 `other`（客户端自己不报）。契约 `contracts/heartbeat.json` 升到 v2。`ticket console status` 多一行「心跳可选部分」。**以后加枚举值、加可选部分不再要求上线顺序。**
+
 ## 13. bridge 内化与一行安装（2026-11-20，T0052）
 
 行为以 `openspec/changes/vendor-bridge-one-line-install/specs/`（`vendored-bridge`、`one-line-install`、`bridge-adopt`）为准，设计取舍见同目录的 `design.md`。架构不变：bridge 仍驱动主会话；这一节只管 bridge 怎么来、怎么装、怎么换。

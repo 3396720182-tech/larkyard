@@ -1,7 +1,22 @@
 {
-  "version": 1,
+  "version": 2,
   "comment": "心跳（ticketd/console.py 发，控制台 console/validate.py 校验）的枚举和版本规则。运行时不读这个文件：两边的常量照旧写在代码里，由各自的测试对照（开源 tests/test_contracts.py，控制台 tests/test_contracts.py）。改这里要同时改两边的常量，见 contracts/README.md。",
   "heartbeat_schema": 1,
+  "optional_parts": [
+    "problems",
+    "usage"
+  ],
+  "negotiation": "请求带 caps（客户端这一版能报的可选部分），响应回 accepts（控制台认识的）。客户端记下 accepts，下一次只带两边都认识的；没收到 accepts 时不带 caps，按 400 UnknownField 回退。",
+  "unknown_enum": {
+    "value": "other",
+    "fields": [
+      "update.last_code",
+      "problems.items[].step",
+      "usage.cats[].cat"
+    ],
+    "format": "[a-z0-9_]{1,32}",
+    "rule": "格式对、不在名单里的值，控制台改成 other 存下并记 client_newer，不整包拒；格式不对照旧拒。未知字段照旧拒"
+  },
   "update_codes": [
     "check_failed",
     "bad_signature",
@@ -24,7 +39,8 @@
     "pause_invalid",
     "install_failed",
     "withdrawn",
-    "stale_code"
+    "stale_code",
+    "other"
   ],
   "problem_steps": [
     "round",

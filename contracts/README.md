@@ -29,3 +29,4 @@ ticketd、bridge、控制台之间靠这些约定通信。这里写下来，两�
 ## 历史
 
 - v1（2026-12-09）：初版，照当时两边代码的实际值写下。同时删掉了 ticketd 噪音名单里不存在的 `meeting/poll-page`。
+- `heartbeat.json` v2（2026-12-09，平台路线图 P1-3，openspec heartbeat-caps）：心跳能力协商。加 `optional_parts`、`negotiation`（请求 `caps` / 响应 `accepts`）、`unknown_enum`（三处枚举遇到不认识的值降成 `other`，不整包拒）；`update_codes` 加 `other`（客户端自己不报，只为两边一致）。升版本是因为含义变了：控制台不再整包拒不认识的枚举值。过渡：新客户端没收到 `accepts` 时和 v1 一样；旧客户端不带 `caps`，新控制台照常收。
