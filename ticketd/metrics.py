@@ -311,7 +311,8 @@ def stats(con, days: float = 7, now: Optional[float] = None) -> str:
         lines.append("失败 %d 次，最近：%s" % (len(fails), "；".join(
             "%s %s" % (f["ticket_id"], templates.short(f["summary"], 40)) for f in fails[:3])))
     ev = q("SELECT kind, COUNT(*) n FROM events WHERE created_at>=? GROUP BY kind ORDER BY n DESC, kind", since)
-    ev = [e for e in ev if e["kind"] not in ("run_requested", "run_approved") + DETAIL_KINDS + PROJECT_LINE_KINDS]
+    # state：每轮两条的状态变化（states.move），留给时间线和诊断，统计里列出来只会刷屏（P1-7）
+    ev = [e for e in ev if e["kind"] not in ("run_requested", "run_approved", "state") + DETAIL_KINDS + PROJECT_LINE_KINDS]
     if ev:
         lines.append("事件：" + "，".join("%s %d" % (EVENT_LABELS.get(e["kind"], e["kind"]), e["n"]) for e in ev))
     bridge = bridge_costs(since)

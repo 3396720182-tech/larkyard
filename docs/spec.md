@@ -154,6 +154,8 @@ ticket new --chat <chat_id> --message <om_id> --title <标题> --slug <短名> \
 - **重启恢复的 pid 校验**：Codex 认「工单目录」或「thread_id」任一出现在命令行里（首轮进程拿到 thread_id 后命令行里仍只有 `-C <工单目录>`）。
 - 配置：`TICKETD_CODEX`（codex 路径；launchd 的 PATH 里没有 nvm，要写绝对路径）、`TICKETD_CODEX_MODEL`、`TICKETD_CODEX_HOME`（ticketd 专用 CODEX_HOME，放 execpolicy 规则；空则沿用 `~/.codex` 且不写规则）、`TICKETD_CODEX_GIT_WRITABLE`（默认 1）。
 
+**调整（2026-12-09，平台路线图 P1-7，openspec explicit-ticket-states）：状态迁移集中定义。** 工单状态只有 `queued` / `running` / `idle` / `failed` / `held` / `stopped` 六种（`waiting`、`blocked` 等是汇报状态）。以前 26 处代码各自写 `state`，其中 7 处不看当前状态直接覆盖。现在迁移表在 `ticketd/states.py`（9 条有名字的迁移：`start`、`start_run`、`finish`、`fail`、`user_stop`、`user_hold`、`user_release`、`user_restart`、`recover`），改状态只能经过 `states.move(con, id, <迁移名>, …)`：当前状态不在这条迁移的起点里就什么都不改、返回 False；迁移名不存在抛 `IllegalTransition`；`core.touch` / `touch_if` 收到 `state` 报错，单测扫 `ticketd/` 守住这一条。起点照抄改造前每处实际认的状态，行为不变。每次改成功在同一个事务里记一条事件 `kind='state'`（`detail` 如 `running→idle`，`code` 为迁移名；换新会话的 idle→idle 也记），写不进去时状态一起回滚；`ticket stats` 不列这类事件，匿名统计不报。
+
 ### 5.3 汇报（worker 收尾）
 
 ```
@@ -262,6 +264,8 @@ ticket report --status ready|blocked|failed|dropped|waiting \
 - 停止 / 暂停有交代：`ticket stop` / `ticket hold` 的输出（主会话原样回复给用户）多几行——停在哪个阶段、最近一步和多久前（运行中才有）、这一轮在工单目录里写了哪些文件（跳过隐藏文件和 `过程.log`，最多列 6 个）、怎么接着做、终端接管命令。信息都是 ticketd 已有的，不问 worker。原来停掉之后什么都不说，用户不知道能捡回什么。
 - stopped 不再是绝对终态：`ticket release` 也能恢复已停止的单（回到 `idle`，加一条 `release` 输入，内容提醒 worker 上一轮是被停掉的、先核对做到哪一步），沿用同一个会话。引用追问仍然会被拒绝（提示先恢复），所以「停」的语义不变，只是多了一条显式的回头路。原来卡住时用户只能用 stop 救场，同一件事被迫开两张单、丢会话。
 - worker 因不可恢复的 4xx（`API Error: 400/404/413/422`，如网关不支持 PDF 类型的 tool_result）失败时，失败卡带 `--ask` 提示可以说「换新会话重来」。
+
+**调整（2026-12-09，平台路线图 P1-7）：重启恢复不覆盖用户的停止和暂停。** 服务重启时 `Scheduler.recover()` 先读出所有 `running` 的单，再逐个杀进程、收汇报（每张可能几秒），最后原来不看当前状态直接改成 `idle` 并加恢复输入：用户在这几秒里 `ticket stop` / `hold`，状态会被改回 `idle`，worker 又跑起来。现在用迁移 `recover`（起点只有 `running`），只有改成功才加恢复输入；用户已经停了或暂停的，保持原样，过程日志记一行。
 
 ### 5.6 查询
 

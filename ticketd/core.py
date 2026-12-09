@@ -9,7 +9,7 @@ import uuid
 from pathlib import Path
 from typing import Iterable, List, Optional
 
-from . import config, db, templates
+from . import config, db, states, templates
 
 STATUSES = ("ready", "blocked", "failed", "dropped", "waiting", "progress")
 
@@ -24,18 +24,23 @@ def _next_id(con: sqlite3.Connection) -> str:
 
 
 def touch(con: sqlite3.Connection, ticket_id: str, **fields) -> None:
+    """改工单的其他列。改状态一律走 states.move（迁移表、状态事件），这里收到 state 直接报错。"""
+    if "state" in fields:
+        raise ValueError("改工单状态用 states.move，不要用 touch(state=…)")
     fields["updated_at"] = db.now()
     cols = ", ".join("%s=?" % k for k in fields)
     con.execute("UPDATE tickets SET %s WHERE id=?" % cols, list(fields.values()) + [ticket_id])
 
 
 def touch_if(con: sqlite3.Connection, ticket_id: str, expected_states: Iterable[str], **fields) -> bool:
-    """仅当工单当前状态在 expected_states 里时才更新；返回是否更新成功。"""
-    states = list(expected_states)
+    """仅当工单当前状态在 expected_states 里时才更新其他列；返回是否更新成功。改状态用 states.move。"""
+    if "state" in fields:
+        raise ValueError("改工单状态用 states.move，不要用 touch_if(state=…)")
+    expected = list(expected_states)
     fields["updated_at"] = db.now()
     cols = ", ".join("%s=?" % k for k in fields)
-    cur = con.execute("UPDATE tickets SET %s WHERE id=? AND state IN (%s)" % (cols, ",".join("?" * len(states))),
-                      list(fields.values()) + [ticket_id] + states)
+    cur = con.execute("UPDATE tickets SET %s WHERE id=? AND state IN (%s)" % (cols, ",".join("?" * len(expected))),
+                      list(fields.values()) + [ticket_id] + expected)
     return cur.rowcount == 1
 
 
@@ -160,7 +165,7 @@ def create_ticket(con: sqlite3.Connection, *, chat_id: str, message_id: str, tit
             " ack_text, workdir, session_id, state, card_wanted, created_at, updated_at, executor, cat, project)"
             " VALUES(?,?,?,?,?,?,?,?,?,?,?,1,?,?,?,?,?)",
             (tid, slug, title, chat_id, message_id, request_text, note, ack_text, workdir,
-             str(uuid.uuid4()), "queued", t, t, executor, cat, project or None))
+             str(uuid.uuid4()), states.INITIAL, t, t, executor, cat, project or None))
         for p in paths:
             con.execute("INSERT INTO grants VALUES(?,?,?)", (tid, p, t))
         con.execute("INSERT INTO bindings VALUES(?,?)", (message_id, tid))
@@ -608,7 +613,7 @@ def stop(con: sqlite3.Connection, ticket_id: str) -> None:
     with db.tx(con):
         if get(con, ticket_id)["state"] == "stopped":
             raise TicketError("%s 已经停止" % ticket_id)
-        touch(con, ticket_id, state="stopped")
+        states.move(con, ticket_id, "user_stop")
 
 
 def hold(con: sqlite3.Connection, ticket_id: str) -> None:
@@ -616,7 +621,7 @@ def hold(con: sqlite3.Connection, ticket_id: str) -> None:
         st = get(con, ticket_id)["state"]
         if st in ("stopped", "held"):
             raise TicketError("%s 当前状态为 %s，不能暂停" % (ticket_id, st))
-        touch(con, ticket_id, state="held")
+        states.move(con, ticket_id, "user_hold")
 
 
 RESUME_TEXT = ("用户恢复了这张已停止的工单。上一轮是被用户停掉的，进程已经结束，后台进程也被清理了。"
@@ -631,7 +636,7 @@ def release(con: sqlite3.Connection, ticket_id: str) -> str:
         st = get(con, ticket_id)["state"]
         if st not in ("held", "stopped"):
             raise TicketError("%s 不在暂停中，也没有停止" % ticket_id)
-        touch(con, ticket_id, state="idle", retries=0, retry_at=0, outage_since=None, auto_halted=0)
+        states.move(con, ticket_id, "user_release", retries=0, retry_at=0, outage_since=None, auto_halted=0)
         add_input(con, ticket_id, "release", "用户已放开暂停，可以继续。" if st == "held" else RESUME_TEXT)
     return st
 
@@ -646,8 +651,8 @@ def restart(con: sqlite3.Connection, ticket_id: str) -> None:
         text = _fresh_text(con, ticket_id, FRESH_TEXT, delivered_only=False)
         # 之前没投递的输入已经包含在上面的追问里，标掉，免得新会话里重复
         con.execute("UPDATE inputs SET status='delivered' WHERE ticket_id=? AND status='pending'", (ticket_id,))
-        touch(con, ticket_id, session_id=str(uuid.uuid4()), session_started=0, state="idle",
-              retries=0, retry_at=0, outage_since=None, session_cost=0, auto_halted=0)
+        states.move(con, ticket_id, "user_restart", session_id=str(uuid.uuid4()), session_started=0,
+                    retries=0, retry_at=0, outage_since=None, session_cost=0, auto_halted=0)
         add_input(con, ticket_id, "fresh", text)
 
 
@@ -706,7 +711,7 @@ def session_lost(con: sqlite3.Connection, ticket_id: str, input_ids: Iterable[in
         text = _fresh_text(con, ticket_id, LOST_TEXT, delivered_only=True)
         touch(con, ticket_id, session_id=str(uuid.uuid4()), session_started=0, session_cost=0,
               retries=0, retry_at=0, outage_since=None)
-        touch_if(con, ticket_id, ("running",), state="idle", pid=None)
+        states.move(con, ticket_id, "finish", pid=None)
         add_input(con, ticket_id, "session_lost", text)
 
 

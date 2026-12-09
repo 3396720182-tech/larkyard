@@ -188,10 +188,10 @@ class CoreTest(TicketdTestCase):
 
     def test_touch_if_only_updates_expected_states(self):
         tid = self.new_ticket()
-        self.assertTrue(self.core.touch_if(self.con, tid, ("queued",), state="running", pid=42))
+        self.assertTrue(self.core.touch_if(self.con, tid, ("queued",), pid=42))
         self.assertEqual(self.core.get(self.con, tid)["pid"], 42)
         self.core.stop(self.con, tid)
-        self.assertFalse(self.core.touch_if(self.con, tid, ("running",), state="idle", pid=None))
+        self.assertFalse(self.core.touch_if(self.con, tid, ("running",), pid=None))
         t = self.core.get(self.con, tid)
         self.assertEqual((t["state"], t["pid"]), ("stopped", 42))
 
