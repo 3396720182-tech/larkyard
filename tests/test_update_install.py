@@ -19,7 +19,7 @@ from unittest import mock
 from helpers import REPO, TicketdTestCase
 import signing
 
-from ticketd import config, launcher, metrics, update
+from ticketd import config, console, launcher, metrics, update
 
 
 def make_version(app: Path, version: str, ticketd_sh: str = None, init: str = None) -> Path:
@@ -793,6 +793,41 @@ class SwitchCommitTest(ManagedBase):
 
 
 class DaemonExitTest(TicketdTestCase):
+    def test_beat_file_refreshed_before_console_heartbeat(self):
+        """主循环每轮先刷新守护进程心跳文件、再起控制台心跳（T0144）：睡醒或上一轮卡住超过 1 分钟后，
+        这一轮的心跳读到的是刚刷新的文件时间，不会自报「守护进程没在运行」。"""
+        from ticketd import daemon
+        # 关掉空闲换 bridge：服务文件按真实的 ~/Library/LaunchAgents 找，本机装着受管 bridge 时会起换新线程，
+        # 这几轮不跑更新自检，主循环多转几拍，ages 就不止一条
+        os.environ["TICKETD_BRIDGE_IDLE_MINUTES"] = "0"
+        hb = config.heartbeat_path()
+        hb.parent.mkdir(parents=True, exist_ok=True)
+        hb.touch()
+        old = time.time() - 4 * 3600  # 睡了 4 小时
+        os.utime(str(hb), (old, old))
+        ages = []
+
+        class FakeBeat:
+            def tick(self):
+                ages.append(time.time() - hb.stat().st_mtime)
+
+        class FakeUpdater:
+            def __init__(self, con):
+                pass
+
+            def tick(self, sched, media, healthy=True):
+                return True
+
+        import gc
+        import warnings
+        with mock.patch.object(console, "Heartbeat", FakeBeat), mock.patch.object(update, "Updater", FakeUpdater), \
+                mock.patch.object(daemon.time, "sleep"), warnings.catch_warnings():
+            warnings.simplefilter("ignore", ResourceWarning)
+            self.assertEqual(daemon.main(), update.EXIT_RESTART)
+            gc.collect()
+        self.assertEqual(len(ages), 1)
+        self.assertLess(ages[0], 60)
+
     def test_daemon_exits_with_restart_code_after_switch(self):
         from ticketd import daemon
 

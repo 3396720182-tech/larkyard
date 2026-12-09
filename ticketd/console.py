@@ -869,8 +869,10 @@ def _costs_bad(con, now: float) -> bool:
 
 # 心跳里的自检不带控制台这一项（T0109）：它查的是「最近 30 分钟有没有成功上报」，电脑睡眠 / 断网超过 30 分钟后，
 # 醒来的第一次心跳自己报「控制台不通过」——能收到这条心跳就说明是通的，是误报；连没连上控制台本来就按心跳时间判断。
-# 本机 ticket doctor 照常显示这一项。
-HEARTBEAT_SKIP = ("console",)
+# 守护进程这一项同理（T0116）：心跳就是守护进程发的，能收到就说明它在运行；而主循环每轮先起心跳线程、后刷新守护进程
+# 心跳文件，睡醒后的第一次心跳读到几小时前的文件时间，自报「守护进程没在运行」。没在运行看控制台多久没收到心跳。
+# 本机 ticket doctor 照常显示这两项。
+HEARTBEAT_SKIP = ("console", "daemon")
 
 
 def _doctor_part(con, now: Optional[float] = None) -> dict:
