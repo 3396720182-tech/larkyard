@@ -497,6 +497,7 @@ def cmd_doctor(con, a) -> str:
     lines = [line for _, line in doctor_checks(con, dm=getattr(a, "dm", False))]
     bad = sum(1 for line in lines if line.startswith("❌"))
     lines.insert(0, "配置自检：%s" % ("没有发现问题" if not bad else "%d 个问题" % bad))
+    lines.append(db.version_line(con))  # 不进 doctor_checks：控制台心跳读那里的检查项 id
     return "\n".join(lines)
 
 
@@ -637,6 +638,10 @@ def cmd_stats(con, a) -> str:
     if a.backfill:
         out.append("补了 %d 张老工单的成本" % metrics.backfill_costs(con))
     out.append(metrics.stats(con, a.days))
+    keep = config.retention_days()
+    if keep and a.days > keep:
+        out.append("注：过程记录（事件、进度汇报、已发出的消息）只保留最近 %d 天（TICKETD_RETENTION_DAYS），"
+                   "更早的不在上面的统计里" % keep)
     return "\n".join(out)
 
 

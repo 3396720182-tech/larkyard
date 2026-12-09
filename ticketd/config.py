@@ -315,6 +315,21 @@ def bridge_idle_minutes() -> int:
         return 15
 
 
+def retention_days() -> int:
+    """过程记录保留多少天（平台路线图 P1-4，ticketd/prune.py）：守护进程每天清一次更早的、上一轮及以前的
+    已发出消息、进度汇报和事件。终态汇报和你说过的话（inputs）不删。0 = 不清理；小于 30 按 30（大于卡片能编辑的
+    14 天和各处 7 天的窗口）；写错或没设按 90。"""
+    try:
+        n = int(_env("TICKETD_RETENTION_DAYS", "90").strip())
+    except ValueError:
+        return 90
+    if n == 0:
+        return 0
+    if n < 0:
+        return 90
+    return max(30, n)
+
+
 def update_probation() -> int:
     """新版本的试用期（秒）：这之内没通过自检就由启动器切回上一个版本。"""
     try:

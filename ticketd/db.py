@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 import sqlite3
 import time
 from contextlib import contextmanager
@@ -8,6 +9,8 @@ from typing import Optional
 
 from . import config
 
+# 基线：冻结。每次打开库都跑一遍（建表 + 下面的补列），今天所有装机的库都靠它补齐，旧版本也跑同一份。
+# 新的表、列、索引一律写进后面的 STEPS，不再往这里和 MIGRATIONS 里加（openspec add-db-migrations）。
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS tickets(
   id TEXT PRIMARY KEY,
@@ -87,7 +90,7 @@ CREATE TABLE IF NOT EXISTS drive_links(
 );
 """
 
-# 上线后加的列：老库用 ALTER TABLE 补上（CLI 和守护进程都会跑，重复添加的报错忽略）
+# 上线后加的列：老库用 ALTER TABLE 补上（CLI 和守护进程都会跑，重复添加的报错忽略）。冻结，同上：新列写进 STEPS
 MIGRATIONS = [
     ("tickets", "card_wanted", "INTEGER NOT NULL DEFAULT 0"),   # 1 = 这张单要状态卡（上线前的老单为 0）
     ("tickets", "card_message_id", "TEXT"),
@@ -133,6 +136,126 @@ def _migrate(con: sqlite3.Connection) -> None:
                 raise
 
 
+# 结构版本（openspec add-db-migrations，spec §4「调整」）：PRAGMA user_version 记库迁到了第几步。
+# 第 i 步是 STEPS[i-1]，一组 SQL，在同一个事务里和版本号一起提交。只能加不能改（check_step，单测强制）：
+# 旧代码不读版本号，照常读写迁过的库——自动更新切回上一版、升级切换的那几秒都靠这一条。
+STEPS = [
+    # 第 1 步：按查询补索引（守护进程每秒选单、刷卡、取发件箱队头，按单查汇报和事件）
+    ("CREATE INDEX IF NOT EXISTS ix_inputs_ticket_status ON inputs(ticket_id, status)",
+     "CREATE INDEX IF NOT EXISTS ix_reports_ticket ON reports(ticket_id)",
+     "CREATE INDEX IF NOT EXISTS ix_outbox_status_ticket ON outbox(status, ticket_id)",
+     "CREATE INDEX IF NOT EXISTS ix_outbox_report ON outbox(report_id)",
+     "CREATE INDEX IF NOT EXISTS ix_outbox_ticket ON outbox(ticket_id)",
+     "CREATE INDEX IF NOT EXISTS ix_events_ticket_kind ON events(ticket_id, kind)",
+     "CREATE INDEX IF NOT EXISTS ix_events_kind ON events(kind)"),
+]
+
+# 「这份库至少要第几步的代码」，迁移时写进 kv['db.min_compatible']。钉死为 0：任何版本都能用这份库。
+# 抬高它等于宣布旧代码打不开新库，试用期切回之后服务就起不来——要抬先另开 change 做迁移前备份和切回时恢复。
+MIN_COMPATIBLE = 0
+
+
+class SchemaTooNew(RuntimeError):
+    """库明确声明本版代码太旧、不能用（kv['db.min_compatible'] 大于本版的步数）。"""
+
+
+def latest() -> int:
+    """本版代码认得的结构版本（STEPS 的步数）。"""
+    return len(STEPS)
+
+
+def schema_version(con: sqlite3.Connection) -> int:
+    return con.execute("PRAGMA user_version").fetchone()[0]
+
+
+_FORBIDDEN = re.compile(r"\b(DROP|RENAME|UNIQUE|CHECK|REFERENCES|TRIGGER|VIEW|UPDATE|DELETE|INSERT|REPLACE|"
+                        r"STRICT|GENERATED)\b", re.I)
+_STEP_INDEX = re.compile(r"CREATE INDEX IF NOT EXISTS \w+ ON \w+ ?\( ?\w+( ?, ?\w+)* ?\)", re.I)
+_STEP_TABLE = re.compile(r"CREATE TABLE IF NOT EXISTS \w+ ?\(.*\)", re.I)
+_STEP_COLUMN = re.compile(r"ALTER TABLE [\"`]?(\w+)[\"`]? ADD COLUMN \w+(.*)", re.I)
+_SQL_COMMENT = re.compile(r"/\*.*?(\*/|$)|--[^\n]*", re.S)
+
+# 代码里写 INSERT … VALUES(?,?) 不带列名的表（单测从 ticketd/ 源码找出来对上）：给它们加列后，
+# 还没升级的旧代码一插入就报「has N columns but M values」，所以这些表不能 ADD COLUMN。要加列先把所有
+# INSERT 改成带列名、发一版，等旧版不会再被切回后才能从这里拿掉。
+POSITIONAL_INSERT_TABLES = frozenset({
+    "auth_backfill", "bindings", "doc_failures", "doc_shares", "doc_targets", "drive_links", "grants",
+    "kv", "locks", "net_grants", "published",
+})
+
+
+def check_step(sql: str) -> Optional[str]:
+    """一条迁移语句合不合规：合规返回 None，否则返回原因。只允许三种只加不改的语句——
+    CREATE INDEX IF NOT EXISTS（普通列，不带 UNIQUE / WHERE / 表达式）、CREATE TABLE IF NOT EXISTS、
+    ALTER TABLE … ADD COLUMN（可空，或 NOT NULL 带 DEFAULT，不是生成列；表不在 POSITIONAL_INSERT_TABLES 里）。
+    先去掉注释再查：`NOT/**/NULL` 这类写法 SQLite 照样认，不能绕过。"""
+    s = " ".join(_SQL_COMMENT.sub(" ", sql).split())
+    if ";" in s:
+        return "一条只能放一个语句"
+    m = _FORBIDDEN.search(s)
+    if m:
+        return "不能用 %s：旧代码原本合法的读写会受影响" % m.group(1).upper()
+    if _STEP_INDEX.fullmatch(s) or _STEP_TABLE.fullmatch(s):
+        return None
+    m = _STEP_COLUMN.fullmatch(s)
+    if m:
+        if m.group(1).lower() in POSITIONAL_INSERT_TABLES:
+            return "%s 表的 INSERT 不带列名：加列后旧代码写不进去" % m.group(1)
+        decl = m.group(2)
+        if re.search(r"\bAS ?\(", decl, re.I):
+            return "不能加生成列"
+        if re.search(r"\bNOT NULL\b", decl, re.I) and not re.search(r"\bDEFAULT\b", decl, re.I):
+            return "NOT NULL 的新列要带 DEFAULT：旧代码的 INSERT 不写这一列"
+        return None
+    return "只允许 CREATE INDEX IF NOT EXISTS、CREATE TABLE IF NOT EXISTS、ALTER TABLE … ADD COLUMN"
+
+
+def _min_compatible(con: sqlite3.Connection) -> int:
+    row = con.execute("SELECT value FROM kv WHERE key='db.min_compatible'").fetchone()
+    try:
+        return int(row[0]) if row else 0
+    except ValueError:
+        return 0
+
+
+def _check_newer(con: sqlite3.Connection, top: int) -> None:
+    """库比代码新（回滚后，或升级切换时新的 ticket 命令先迁了库）：照常运行，不动版本号；
+    只有库明确声明需要更新的代码时才拒绝。"""
+    need = _min_compatible(con)
+    if need > top:
+        raise SchemaTooNew("这份库至少要结构版本 %d 的代码，本版是 %d：升级 Larkyard 后再试" % (need, top))
+
+
+def _upgrade(con: sqlite3.Connection) -> None:
+    steps = STEPS
+    top = len(steps)
+    v = schema_version(con)
+    if v == top:
+        return  # 已是最新：不拿写锁
+    if v > top:
+        _check_newer(con, top)
+        return
+    with tx(con):
+        v = schema_version(con)  # 拿到写锁后重读：别的进程可能刚迁完
+        if v > top:
+            _check_newer(con, top)
+        elif v < top:
+            for step in steps[v:]:
+                for sql in step:
+                    con.execute(sql)  # 不用 executescript：它会先 COMMIT，步骤就不在这个事务里了
+            con.execute("PRAGMA user_version=%d" % top)
+            con.execute("INSERT OR REPLACE INTO kv(key, value) VALUES('db.min_compatible', ?)", (str(MIN_COMPATIBLE),))
+
+
+def version_line(con: sqlite3.Connection) -> str:
+    """ticket doctor 末尾的一行（不进 doctor_checks：控制台心跳读那里的检查项 id）。"""
+    v, top = schema_version(con), latest()
+    line = "数据库：结构版本 %d（本版 %d）" % (v, top)
+    if v > top:
+        line += "：库是更新的版本迁过的（回滚后的状态），照常运行"
+    return line
+
+
 def connect(path: Optional[Path] = None) -> sqlite3.Connection:
     p = path or config.db_path()
     p.parent.mkdir(parents=True, exist_ok=True)
@@ -142,6 +265,11 @@ def connect(path: Optional[Path] = None) -> sqlite3.Connection:
     con.execute("PRAGMA busy_timeout=10000")
     con.executescript(SCHEMA)
     _migrate(con)
+    try:
+        _upgrade(con)
+    except BaseException:
+        con.close()
+        raise
     return con
 
 
