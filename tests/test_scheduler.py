@@ -583,7 +583,7 @@ class SchedulerTest(TicketdTestCase):
 
     def test_recover_running_ticket(self):
         tid = self.new_ticket()
-        self.core.touch(self.con, tid, state="running", pid=None)
+        self.con.execute("UPDATE tickets SET state='running', pid=NULL WHERE id=?", (tid,))
         self.sched.recover()
         self.assertEqual(self.state(tid), "idle")
         self.wait(lambda: self.core.last_report(self.con, tid) is not None, self.sched)
@@ -598,7 +598,7 @@ class SchedulerTest(TicketdTestCase):
 
     def _running_round(self, tid):
         from ticketd import db
-        self.core.touch(self.con, tid, state="running", pid=None, started_at=db.now() - 5)
+        self.con.execute("UPDATE tickets SET state='running', pid=NULL, started_at=? WHERE id=?", (db.now() - 5, tid))
         self.con.execute("UPDATE inputs SET status='delivered' WHERE ticket_id=?", (tid,))  # 这一轮已经领走了输入
 
     def test_recover_after_final_report_in_db(self):
@@ -780,7 +780,7 @@ class SchedulerTest(TicketdTestCase):
 
     def test_grant_or_restart_clears_auto_halt(self):
         tid = self.new_ticket()
-        self.core.touch(self.con, tid, state="failed", auto_halted=1)
+        self.con.execute("UPDATE tickets SET state='failed', auto_halted=1 WHERE id=?", (tid,))
         self.sched.tick()
         self.assertNotIn(tid, self.sched.running)
         proj = self.tmp / "proj"

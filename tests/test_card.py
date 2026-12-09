@@ -454,7 +454,7 @@ class CardTest(TicketdTestCase):
         self.refresh()
         self.run_state(tid, time.time())
         self.core.add_report(self.con, tid, "dropped", "复现不了")  # 不带 --ask：不推消息
-        self.core.touch(self.con, tid, state="idle")
+        self.con.execute("UPDATE tickets SET state='idle', updated_at=? WHERE id=?", (time.time(), tid))
         self.refresh(time.time() + 20)
         c = self.lark.patched[-1][1]
         self.assertEqual(c["header"]["template"], "grey")
@@ -797,7 +797,7 @@ class CardTest(TicketdTestCase):
         tid = self.new_ticket()
         t0 = time.time()
         self.refresh(t0)
-        self.core.touch(self.con, tid, state="stopped")
+        self.con.execute("UPDATE tickets SET state='stopped', updated_at=? WHERE id=?", (time.time(), tid))
         self.refresh(t0 + 20)
         n = len(self.lark.patched)
         self.con.execute("UPDATE tickets SET updated_at=? WHERE id=?", (t0 + 30, tid))  # 只是 pid 之类变了
