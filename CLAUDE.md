@@ -29,7 +29,7 @@
 发版包里的 bridge 由本仓库 `bridge/` 下的源码构建（TypeScript，pnpm；T0112 起，spec §13「源码并入仓库」）。原来的 fork 和上游都不再跟进。
 - bridge 的改动直接改 `bridge/`，测试先行：`cd bridge && pnpm install && pnpm test && pnpm typecheck`（CI 的 `bridge` 任务在 ubuntu 和 macOS 上跑）。沙箱里 `tests/integration/ui/server.test.ts` 的 12 个用例要在本机监听端口，会失败，属环境限制；在 bridge 驱动的会话里跑时先清掉 `LARK_CHANNEL*`、`LARKSUITE_CLI_CONFIG_DIR`，否则 2 个用例会读到本机的 profile。
 - 不改编译产物；发版时 `scripts/build_bridge.py --ref <tag> --out <目录>` 从这个 tag 已提交的 `bridge/` 构建，`release.py release --bridge <目录>` 核对它的 `commit` 就是 `<tag>:bridge` 的树对象号。`bridge/` 源码本身不进发版包。
-- ticketd 读 bridge 日志里的几类事件判断它在线和空闲（`ticketd/bridge.py` 的 `ONLINE_EVENTS`、`STARTED_EVENT`、`ACTIVITY_PHASES`；并发池的 `pool acquired/released` 带 `active`）。改 bridge 的日志时别改掉这些。
+- ticketd 读 bridge 日志里的几类事件判断它在线和空闲、统计快速通道和主会话成本、认主人，全部列在 `contracts/bridge-log.json`（P1-1）。改 bridge 的日志时先看这份：`bridge/tests/unit/contracts/` 会查契约里的事件和字段还在不在，`tests/test_contracts.py` 查 ticketd 的常量。心跳的枚举和清单版本在 `contracts/heartbeat.json`，控制台按它校验。
 - `bridge/LICENSE`（上游 MIT 版权声明）和 `NOTICE.md` 要留着。
 - 上游以后的修复不会自动过来；需要时手工挑着搬，提交说明里写清来源。
 

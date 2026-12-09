@@ -395,7 +395,8 @@ def fast_path_counts(since: float) -> tuple:
                     continue
             except ValueError:
                 pass  # 没有能读的时间：按日志文件的日期算
-            mid = d.get("msgId") or line
+            # 顶层 msgId 来自 bridge 的 trace 上下文；调用处自己传的那份撞了保留键，被改名成 _msgId（contracts/bridge-log.json）
+            mid = d.get("msgId") or d.get("_msgId") or line
             if d.get("event") == "larkyard-fast-path":
                 fast.add(mid)
             elif d.get("event") == "queued":
@@ -423,9 +424,10 @@ def bridge_costs(since: float) -> List[tuple]:
             chat = d.get("chatId")
             if not chat:
                 continue
-            if d.get("event") == "enter":
+            key = (d.get("phase"), d.get("event"))  # 只认契约里的两种（comment/enter 是文档评论，不是聊天）
+            if key == ("intake", "enter"):
                 kinds[chat] = d.get("chatType")
-            elif d.get("event") == "usage" and isinstance(d.get("costUsd"), (int, float)):
+            elif key == ("agent", "usage") and isinstance(d.get("costUsd"), (int, float)):
                 last[chat] = float(d["costUsd"])
     out, groups = [], 0
     for chat, cost in sorted(last.items(), key=lambda x: -x[1]):

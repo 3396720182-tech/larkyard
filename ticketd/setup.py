@@ -176,7 +176,7 @@ def sender_with_code(profile: str, code: str, since: float) -> Optional[str]:
                 d = json.loads(line)
             except ValueError:
                 continue
-            if d.get("event") != "enter":
+            if (d.get("phase"), d.get("event")) != ("intake", "enter"):  # comment/enter 是文档评论（contracts/bridge-log.json）
                 continue
             ts = bridge._parse_ts(d.get("ts", ""))
             if ts is None or ts < since:

@@ -1,0 +1,97 @@
+{
+  "version": 1,
+  "comment": "ticketd 读的 bridge 日志（bridge/src/core/logger.ts 写的 JSONL：{ts, level, phase, event, ...trace 上下文, ...字段}）。运行时不读这个文件：ticketd 的常量（ticketd/bridge.py 等）由 tests/test_contracts.py 对照，bridge 的发出处由 bridge/tests/unit/contracts/bridge-log.test.ts 对照。见 contracts/README.md。",
+  "online": [
+    [
+      "ws",
+      "connected"
+    ],
+    [
+      "supervisor",
+      "profile-online"
+    ]
+  ],
+  "started": [
+    "supervisor",
+    "profile-online"
+  ],
+  "activity_phases": [
+    "intake",
+    "queue",
+    "pool",
+    "run",
+    "agent",
+    "flush",
+    "prompt",
+    "session",
+    "card",
+    "outbound",
+    "reaction",
+    "command",
+    "stream",
+    "quote",
+    "media",
+    "attachment",
+    "meeting"
+  ],
+  "noise": [
+    [
+      "meeting",
+      "poll-failed"
+    ]
+  ],
+  "pool": {
+    "phase": "pool",
+    "events": [
+      "acquired",
+      "released",
+      "wait",
+      "full"
+    ],
+    "int_fields": [
+      "active"
+    ]
+  },
+  "fast_path": {
+    "phase": "intake",
+    "events": [
+      "larkyard-fast-path",
+      "queued"
+    ],
+    "message_id": [
+      "msgId",
+      "_msgId"
+    ]
+  },
+  "session_cost": {
+    "enter": [
+      "intake",
+      "enter"
+    ],
+    "usage": [
+      "agent",
+      "usage"
+    ],
+    "fields": {
+      "enter": [
+        "chatType"
+      ],
+      "usage": [
+        "costUsd"
+      ]
+    },
+    "chat_key": "chatId"
+  },
+  "owner_claim": {
+    "event": [
+      "intake",
+      "enter"
+    ],
+    "fields": [
+      "chatType",
+      "preview",
+      "sender"
+    ],
+    "preview_max": 80
+  }
+}

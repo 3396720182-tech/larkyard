@@ -36,7 +36,8 @@ STARTED_EVENT = ("supervisor", "profile-online")   # bridge 进程起来、profi
 # 「有人在用」的日志事件（空闲换新，T0112）：收消息、排队、并发池、会话、回复卡片、斜杠命令、会议里的动作
 ACTIVITY_PHASES = frozenset(("intake", "queue", "pool", "run", "agent", "flush", "prompt", "session", "card",
                              "outbound", "reaction", "command", "stream", "quote", "media", "attachment", "meeting"))
-ACTIVITY_NOISE = frozenset((("meeting", "poll-failed"), ("meeting", "poll-page")))  # 卡住的会议轮询会一直刷
+ACTIVITY_NOISE = frozenset((("meeting", "poll-failed"),))  # 卡住的会议轮询会一直刷
+# 以上四个常量和 contracts/bridge-log.json 逐项一致（tests/test_contracts.py 对照；bridge 侧由 bridge/tests/unit/contracts/ 对照）
 _UNSAFE_UNIT = re.compile(r'[\s%$"\\]')
 
 

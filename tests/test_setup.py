@@ -91,7 +91,7 @@ class OwnerTest(BridgeTestBase):
             out = w.t.out.getvalue()
             code = out.split("认主人 ")[-1].split()[0]
             ts = time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime(time.time() + 5))
-            log.write_text(json.dumps({"ts": ts, "event": "enter", "sender": "ou_real_me_999999",
+            log.write_text(json.dumps({"ts": ts, "phase": "intake", "event": "enter", "sender": "ou_real_me_999999",
                                        "preview": "认主人 %s" % code}) + "\n", encoding="utf-8")
             real_sleep(s)
         w.sleep = sleep
@@ -112,11 +112,11 @@ class OwnerTest(BridgeTestBase):
         old = time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime(now - 600))
         new = time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime(now + 1))
         log.write_text("\n".join(json.dumps(d) for d in (
-            {"ts": old, "event": "enter", "sender": "ou_old", "preview": "认主人 1234"},
-            {"ts": new, "event": "enter", "sender": "ou_long", "preview": "认主人 12345"},
+            {"ts": old, "phase": "intake", "event": "enter", "sender": "ou_old", "preview": "认主人 1234"},
+            {"ts": new, "phase": "intake", "event": "enter", "sender": "ou_long", "preview": "认主人 12345"},
             {"ts": new, "event": "queued", "sender": "ou_x", "preview": "1234"},
-            {"ts": new, "event": "enter", "sender": "ou_group", "chatType": "group", "preview": "认主人 1234"},
-            {"ts": new, "event": "enter", "sender": "ou_stranger", "chatType": "p2p", "preview": "1234年的预算表发一下"},
+            {"ts": new, "phase": "intake", "event": "enter", "sender": "ou_group", "chatType": "group", "preview": "认主人 1234"},
+            {"ts": new, "phase": "intake", "event": "enter", "sender": "ou_stranger", "chatType": "p2p", "preview": "1234年的预算表发一下"},
         )) + "\n", encoding="utf-8")
         self.assertIsNone(setup.sender_with_code("claude", "1234", now - 1))
 
