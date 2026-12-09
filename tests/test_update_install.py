@@ -797,6 +797,9 @@ class DaemonExitTest(TicketdTestCase):
         """主循环每轮先刷新守护进程心跳文件、再起控制台心跳（T0144）：睡醒或上一轮卡住超过 1 分钟后，
         这一轮的心跳读到的是刚刷新的文件时间，不会自报「守护进程没在运行」。"""
         from ticketd import daemon
+        # 关掉空闲换 bridge：服务文件按真实的 ~/Library/LaunchAgents 找，本机装着受管 bridge 时会起换新线程，
+        # 这几轮不跑更新自检，主循环多转几拍，ages 就不止一条
+        os.environ["TICKETD_BRIDGE_IDLE_MINUTES"] = "0"
         hb = config.heartbeat_path()
         hb.parent.mkdir(parents=True, exist_ok=True)
         hb.touch()
