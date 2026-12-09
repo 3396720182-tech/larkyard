@@ -1,0 +1,61 @@
+{
+  "version": 1,
+  "comment": "心跳（ticketd/console.py 发，控制台 console/validate.py 校验）的枚举和版本规则。运行时不读这个文件：两边的常量照旧写在代码里，由各自的测试对照（开源 tests/test_contracts.py，控制台 tests/test_contracts.py）。改这里要同时改两边的常量，见 contracts/README.md。",
+  "heartbeat_schema": 1,
+  "update_codes": [
+    "check_failed",
+    "bad_signature",
+    "bad_format",
+    "bad_hash",
+    "wrong_channel",
+    "stale",
+    "downgrade",
+    "rollback_expired",
+    "too_old",
+    "blocked",
+    "downloaded",
+    "installed",
+    "confirmed",
+    "rolled_back",
+    "rollback_failed",
+    "manual_rollback",
+    "rekey",
+    "rekey_invalid",
+    "pause_invalid",
+    "install_failed",
+    "withdrawn",
+    "stale_code"
+  ],
+  "problem_steps": [
+    "round",
+    "model",
+    "stall",
+    "outage",
+    "feishu",
+    "media",
+    "skills",
+    "other"
+  ],
+  "problem_code_re": "[a-z0-9_]{1,32}",
+  "ticket_re": "T[0-9]{1,8}",
+  "usage_cats": [
+    "media",
+    "asset",
+    "doc",
+    "research",
+    "sheet",
+    "code",
+    "other"
+  ],
+  "consent": {
+    "versions": [
+      "c1",
+      "c2",
+      "c3"
+    ],
+    "latest": "c3",
+    "problems_from": "c2",
+    "usage_from": "c3",
+    "compare": "c 后面的十进制整数（c10 比 c9 新），不按字符串比"
+  }
+}

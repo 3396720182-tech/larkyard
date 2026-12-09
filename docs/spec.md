@@ -652,6 +652,12 @@ worker 判断靠环境变量，worker 去掉变量再用伪终端可以发起 `e
 **没实测的**（单测和临时 HOME 全流程只用了替身）：真实租户上的扫码建应用、bot 身份查应用所有者、真实 launchd 下的 bridge 重启和在线确认、Linux 上的整套服务。
 
 
+### 13.w 共享契约（2026-12-09，平台路线图 P1-1，openspec add-shared-contracts）
+
+ticketd 读 bridge 日志、控制台校验 ticketd 的心跳，以前两边各写一份常量，没有测试对照：bridge 改了事件名，ticketd 的单测照样过（用的是自己造的日志行）；心跳枚举只有更新代号有对照，而且在控制台没设 `LARKYARD_SRC` 时跳过。现在仓库根目录 `contracts/` 放两份 JSON：`bridge-log.json`（在线、启动、算活动的 phase、噪音、并发池、快速通道、主会话成本、认主人读的事件和字段）和 `heartbeat.json`（心跳 schema、更新代号、出错记录环节和代号格式、用量类别、采集清单版本和比较规则）。运行时不读它们，常量照旧在代码里；`tests/test_contracts.py` 对照 ticketd 的常量，`bridge/tests/unit/contracts/bridge-log.test.ts` 扫 `bridge/src` 确认契约里的事件有人发、字段带着，控制台按 `heartbeat.json` 对照自己的校验。`ticketd/telemetry_schema.json` 本来就是两边共用一份，留在原处，`contracts/README.md` 里列出。
+
+顺手修了对照时发现的几处：噪音名单里的 `meeting/poll-page` 在 bridge 里不存在，删掉；主会话成本和认主人读日志原来只看 event，bridge 的文档评论也发 `comment/enter`，现在都只认 `intake/enter`（以及 `agent/usage`）；快速通道按消息 id 去重时先读顶层 `msgId`（trace 上下文），没有再读 `_msgId`（调用处传的那份撞了保留键被改名），原来读不到就按整行去重、会多算。
+
 ### 13.x 工单快速通道（2026-11-27，fork 提交 804f150）
 
 起因：主会话 9 天 $78.7 里约 $27 花在纯派单 / 转发 / 查询上；其中「引用工单卡片回复」「停 T0005」这类消息结构是确定的，不需要模型判断。fork 是我们自己的，所以在 bridge 里加了一条确定性的快速通道（`src/larkyard/ticket-fast-path.ts`，只在 `larkyard/vendor` 分支上；对上游代码只改了 `intakeMessage` 里斜杠命令之后的一行调用和一个 import）。
@@ -683,7 +689,7 @@ worker 判断靠环境变量，worker 去掉变量再用伪终端可以发起 `e
 **空闲换新**（`ticketd/bridgeidle.py`，守护进程主循环每拍调 `Lane.tick`）
 - 节奏：每 5 分钟看一次（和控制台心跳同一节奏），只读文件、不发请求；真正的重启在后台线程里做，调的就是 `bridge.restart(if_stale=True, how="idle")`（同样的 `ensure_runtime`、切链接、90 秒在线确认、连不上切回并私信主用户）。
 - 什么时候换（`bridgeidle.due`）：`TICKETD_BRIDGE_IDLE_MINUTES`（默认 15，0 = 关掉）大于 0；调度器没有在装 Larkyard 更新（`update_hold`）；bridge 服务是 Larkyard 写的；Larkyard 不在试用期；有要换的东西——当前版本带的 bridge 和在用的不同、服务文件缺现在模板的环境（`service_outdated`，目前是 `LARKYARD_TICKET_BIN`）、或上次换到一半（见下）；同一个目标上次空闲换新失败还不到 24 小时的不再试（每天的窗口照旧）；bridge 空闲。
-- 空闲怎么看（`bridge.activity`，读 bridge 日志目录里日期最新的两份 `bridge-<日期>.jsonl`，各最后 8MB；安静的日子 bridge 一行都不写，所以不按今天昨天找）：按时间顺序走，`pool acquired / released` 带的 `active` 是当前在跑的主会话数，最后的 `active` 大于 0 算忙；`supervisor/profile-online`（进程起来）把计数清零——但它记在长连接连上之后，重启后补投的消息可能先开了会话，所以它之前 120 秒内的并发池计数留着。「有人在用」的事件：`intake`、`queue`、`pool`、`run`、`agent`、`flush`、`prompt`、`session`、`card`、`outbound`、`reaction`、`command`、`stream`、`quote`、`media`、`attachment`、`meeting`（不含一直在刷的 `poll-failed` / `poll-page`）；SDK 报错、长连接保活、`lark-info` 这些一直在刷的不算。最近一条「有人在用」早于 15 分钟（或读到的范围里没有）才算空闲；日志读不到不换；读的范围被截断、里面又没有任何并发池或启动事件（一次很长的会话的开头被噪声挤出去了）算「看不出」，不换。这些事件旧 bridge（0.3.13 及以前）就有，所以 0.3.13 待生效的机器升级到带这个功能的版本后，空闲时就会换上快速通道。
+- 空闲怎么看（`bridge.activity`，读 bridge 日志目录里日期最新的两份 `bridge-<日期>.jsonl`，各最后 8MB；安静的日子 bridge 一行都不写，所以不按今天昨天找）：按时间顺序走，`pool acquired / released` 带的 `active` 是当前在跑的主会话数，最后的 `active` 大于 0 算忙；`supervisor/profile-online`（进程起来）把计数清零——但它记在长连接连上之后，重启后补投的消息可能先开了会话，所以它之前 120 秒内的并发池计数留着。「有人在用」的事件：`intake`、`queue`、`pool`、`run`、`agent`、`flush`、`prompt`、`session`、`card`、`outbound`、`reaction`、`command`、`stream`、`quote`、`media`、`attachment`、`meeting`（不含一直在刷的 `poll-failed`）；SDK 报错、长连接保活、`lark-info` 这些一直在刷的不算。最近一条「有人在用」早于 15 分钟（或读到的范围里没有）才算空闲；日志读不到不换；读的范围被截断、里面又没有任何并发池或启动事件（一次很长的会话的开头被噪声挤出去了）算「看不出」，不换。这些事件旧 bridge（0.3.13 及以前）就有，所以 0.3.13 待生效的机器升级到带这个功能的版本后，空闲时就会换上快速通道。
 - 动手前再看一眼：`ensure_runtime` 可能要下载几分钟，`restart` 的 `guard` 在运行时准备好、改任何东西之前再判断一次空闲，这时有人在用就抛 `NotIdle`、什么都不改、不算失败。
 - 守护进程里能重启：ticketd 服务的环境里本来就有 `LARK_CHANNEL=1`（launchd / systemd 模板），`restart` 原来见到它就拒绝（防主会话把自己杀掉）。守护进程不是 bridge 的子进程，空闲换新传 `in_daemon=True` 跳过这一条；worker 照样拒绝，命令行和主会话照旧拒绝。
 - 和别的重启互斥：`bridge.restart` 在 `~/.ticketd/bridge/restart.lock` 上拿非阻塞的 flock，拿不到抛 `RestartBusy`（每天的任务、手动 restart、空闲换新同一时间只有一个在做）；空闲换新遇到它直接让出、不记失败。守护进程在换 bridge 期间不调 `Updater.tick`（不装更新、不切回；最多几分钟），免得按退出码 75 退出时把换到一半的重启打断。

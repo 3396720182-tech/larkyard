@@ -381,11 +381,11 @@ class BridgeCostTest(TicketdTestCase):
         logs.mkdir(parents=True)
         (home / "config.json").write_text(json.dumps({"activeProfile": "p1"}))
         day = time.strftime("%Y%m%d")
-        evs = [{"event": "enter", "chatId": "oc_a", "chatType": "p2p"},
-               {"event": "usage", "chatId": "oc_a", "costUsd": 3.0},
-               {"event": "usage", "chatId": "oc_a", "costUsd": 35.0},
-               {"event": "enter", "chatId": "oc_b", "chatType": "group"},
-               {"event": "usage", "chatId": "oc_b", "costUsd": 0.5}]
+        evs = [{"phase": "intake", "event": "enter", "chatId": "oc_a", "chatType": "p2p"},
+               {"phase": "agent", "event": "usage", "chatId": "oc_a", "costUsd": 3.0},
+               {"phase": "agent", "event": "usage", "chatId": "oc_a", "costUsd": 35.0},
+               {"phase": "intake", "event": "enter", "chatId": "oc_b", "chatType": "group"},
+               {"phase": "agent", "event": "usage", "chatId": "oc_b", "costUsd": 0.5}]
         (logs / ("bridge-%s.jsonl" % day)).write_text("\n".join(json.dumps(e) for e in evs) + "\nnot json\n")
 
     def test_latest_cost_per_chat(self):
