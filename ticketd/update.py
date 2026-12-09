@@ -41,6 +41,8 @@ CODES = {
     "manual_rollback": "手工切回", "rekey": "已换钥", "rekey_invalid": "换钥清单无效", "pause_invalid": "暂停标记无效",
     "install_failed": "安装失败", "withdrawn": "待装版本被撤回",
     "stale_code": "已切换但还在跑旧代码",
+    # 控制台遇到不认识的代号时降成 other 存（心跳能力协商，P1-3）；客户端自己不记、不报，只为两边枚举一致
+    "other": "其他",
 }
 MANIFEST_LIMIT = 64 * 1024
 PACKAGE_LIMIT = 200 * 1024 * 1024

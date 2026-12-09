@@ -133,6 +133,17 @@ class HeartbeatContractTest(TicketdTestCase):
             self.assertTrue(console.reports_problems("c10"))
             self.assertTrue(console.reports_usage("c10"))
 
+    def test_negotiation_v2(self):
+        from ticketd import console
+        self.assertGreaterEqual(self.c["version"], 2)
+        self.assertEqual(list(console.OPTIONAL_PARTS), self.c["optional_parts"])
+        ue = self.c["unknown_enum"]
+        self.assertEqual(ue["value"], "other")
+        self.assertIn("other", self.c["update_codes"])
+        self.assertIn("other", self.c["problem_steps"])
+        self.assertIn("other", self.c["usage_cats"])
+        self.assertEqual(ue["format"], self.c["problem_code_re"])
+
     def test_heartbeat_schema_version(self):
         from ticketd import console
         self.assertEqual(console.build_heartbeat(self.con)["schema"], self.c["heartbeat_schema"])
