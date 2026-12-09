@@ -172,14 +172,24 @@ _FORBIDDEN = re.compile(r"\b(DROP|RENAME|UNIQUE|CHECK|REFERENCES|TRIGGER|VIEW|UP
                         r"STRICT|GENERATED)\b", re.I)
 _STEP_INDEX = re.compile(r"CREATE INDEX IF NOT EXISTS \w+ ON \w+ ?\( ?\w+( ?, ?\w+)* ?\)", re.I)
 _STEP_TABLE = re.compile(r"CREATE TABLE IF NOT EXISTS \w+ ?\(.*\)", re.I)
-_STEP_COLUMN = re.compile(r"ALTER TABLE \w+ ADD COLUMN \w+(.*)", re.I)
+_STEP_COLUMN = re.compile(r"ALTER TABLE [\"`]?(\w+)[\"`]? ADD COLUMN \w+(.*)", re.I)
+_SQL_COMMENT = re.compile(r"/\*.*?(\*/|$)|--[^\n]*", re.S)
+
+# 代码里写 INSERT … VALUES(?,?) 不带列名的表（单测从 ticketd/ 源码找出来对上）：给它们加列后，
+# 还没升级的旧代码一插入就报「has N columns but M values」，所以这些表不能 ADD COLUMN。要加列先把所有
+# INSERT 改成带列名、发一版，等旧版不会再被切回后才能从这里拿掉。
+POSITIONAL_INSERT_TABLES = frozenset({
+    "auth_backfill", "bindings", "doc_failures", "doc_shares", "doc_targets", "drive_links", "grants",
+    "kv", "locks", "net_grants", "published",
+})
 
 
 def check_step(sql: str) -> Optional[str]:
     """一条迁移语句合不合规：合规返回 None，否则返回原因。只允许三种只加不改的语句——
     CREATE INDEX IF NOT EXISTS（普通列，不带 UNIQUE / WHERE / 表达式）、CREATE TABLE IF NOT EXISTS、
-    ALTER TABLE … ADD COLUMN（可空，或 NOT NULL 带 DEFAULT，不是生成列）。"""
-    s = " ".join(sql.split())
+    ALTER TABLE … ADD COLUMN（可空，或 NOT NULL 带 DEFAULT，不是生成列；表不在 POSITIONAL_INSERT_TABLES 里）。
+    先去掉注释再查：`NOT/**/NULL` 这类写法 SQLite 照样认，不能绕过。"""
+    s = " ".join(_SQL_COMMENT.sub(" ", sql).split())
     if ";" in s:
         return "一条只能放一个语句"
     m = _FORBIDDEN.search(s)
@@ -189,7 +199,9 @@ def check_step(sql: str) -> Optional[str]:
         return None
     m = _STEP_COLUMN.fullmatch(s)
     if m:
-        decl = m.group(1)
+        if m.group(1).lower() in POSITIONAL_INSERT_TABLES:
+            return "%s 表的 INSERT 不带列名：加列后旧代码写不进去" % m.group(1)
+        decl = m.group(2)
         if re.search(r"\bAS ?\(", decl, re.I):
             return "不能加生成列"
         if re.search(r"\bNOT NULL\b", decl, re.I) and not re.search(r"\bDEFAULT\b", decl, re.I):

@@ -7,6 +7,7 @@ from __future__ import annotations
 import contextlib
 import importlib.util
 import io
+import re
 import sqlite3
 import threading
 import time
@@ -248,8 +249,34 @@ class StepRulesTest(TicketdTestCase):
                     "UPDATE tickets SET state='idle'",
                     "DELETE FROM events",
                     "INSERT INTO kv VALUES('a','b')",
-                    "CREATE INDEX IF NOT EXISTS a ON t(x); DROP TABLE kv"):
+                    "CREATE INDEX IF NOT EXISTS a ON t(x); DROP TABLE kv",
+                    # 注释不能用来绕过检查
+                    "ALTER TABLE tickets ADD COLUMN x TEXT NOT/**/NULL",
+                    "ALTER TABLE tickets ADD COLUMN x TEXT NOT -- c\nNULL",
+                    "ALTER TABLE tickets ADD COLUMN x TEXT /* DEFAULT 1 */ NOT NULL",
+                    "ALTER TABLE tickets ADD COLUMN x TEXT NOT NULL -- DEFAULT 1"):
             self.assertIsNotNone(self.db.check_step(sql), sql)
+
+    def test_comments_do_not_change_an_allowed_statement(self):
+        self.assertIsNone(self.db.check_step("CREATE INDEX IF NOT EXISTS ix_a /* 选单 */ ON tickets(state) -- 每秒"))
+
+    def test_no_add_column_on_tables_with_positional_inserts(self):
+        """旧代码对这些表写 INSERT … VALUES(?,?) 不带列名：加一列后旧代码插入就报列数不对，切回上一版就坏了。"""
+        for t in sorted(self.db.POSITIONAL_INSERT_TABLES):
+            for decl in ("x TEXT", "x INTEGER NOT NULL DEFAULT 0"):
+                sql = "ALTER TABLE %s ADD COLUMN %s" % (t, decl)
+                self.assertIsNotNone(self.db.check_step(sql), sql)
+        self.assertIsNotNone(self.db.check_step('ALTER TABLE "kv" ADD COLUMN x TEXT'))
+
+    def test_positional_insert_tables_match_the_source(self):
+        """名单从源码里找出来对上：以后谁在 ticketd/ 里新写了不带列名的 INSERT，这里就会报。"""
+        pat = re.compile(r"INSERT(?:\s+OR\s+\w+)?\s+INTO\s+[\"`]?(\w+)[\"`]?\s*(VALUES|SELECT)\b", re.I)
+        found = set()
+        for p in sorted((REPO / "ticketd").rglob("*.py")):
+            for m in pat.finditer(p.read_text(encoding="utf-8")):
+                found.add(m.group(1).lower())
+        self.assertTrue(found)
+        self.assertEqual(found, set(self.db.POSITIONAL_INSERT_TABLES))
 
 
 class QueryPlanTest(TicketdTestCase):
@@ -258,27 +285,34 @@ class QueryPlanTest(TicketdTestCase):
 
     QUERIES = [
         # 调度器选单（scheduler._launch）
-        ("SELECT * FROM tickets t WHERE t.state IN ('queued','idle','waiting') AND t.retry_at<=1"
-         " AND EXISTS(SELECT 1 FROM inputs i WHERE i.ticket_id=t.id AND i.status='pending')"
+        ("SELECT * FROM tickets t WHERE t.state IN ('queued','idle','failed') AND t.retry_at<=1 AND t.auto_halted=0"
+         " AND EXISTS(SELECT 1 FROM inputs i WHERE i.ticket_id=t.id AND i.status='pending'"
+         "   AND (i.kind NOT IN ('project_brief','project_set_failed') OR COALESCE((SELECT r.status FROM reports r"
+         "        WHERE r.ticket_id=t.id ORDER BY r.id DESC LIMIT 1), 'progress')='progress'))"
          " ORDER BY t.created_at"),
-        # 取待投递输入（scheduler）、状态卡有没有待投递（card）
+        # 取待投递输入（scheduler._start）、状态卡有没有待投递（card）
         "SELECT * FROM inputs WHERE ticket_id='T1' AND status='pending' ORDER BY id",
         "SELECT 1 FROM inputs WHERE ticket_id='T1' AND status='pending' LIMIT 1",
-        # 回复目标（core）
+        # 回复目标（core._reply_target）
         ("SELECT source_message_id FROM inputs WHERE ticket_id='T1' AND kind IN ('assignment','followup')"
          " AND status='delivered' AND source_message_id IS NOT NULL ORDER BY id DESC LIMIT 1"),
         # 按单查最近汇报 / 最近终态汇报（core、metrics、scheduler 重启收尾）
         "SELECT * FROM reports WHERE ticket_id='T1' ORDER BY id DESC LIMIT 1",
-        ("SELECT status FROM reports WHERE ticket_id='T1' AND status<>'progress' AND created_at>=1"
+        ("SELECT * FROM reports WHERE ticket_id='T1' AND status<>'progress' AND created_at>=1"
          " ORDER BY id DESC LIMIT 1"),
+        "SELECT COALESCE(MAX(id),0) FROM reports WHERE ticket_id='T1'",
         # 发件箱取队头（outbox._heads）
         "SELECT * FROM outbox WHERE id IN (SELECT MIN(id) FROM outbox WHERE status='pending' GROUP BY ticket_id)",
         # 按汇报查推送消息（card._delivery）
         "SELECT status, sent_message_id FROM outbox WHERE report_id=1 ORDER BY id DESC LIMIT 1",
-        # 按单查发件箱（outbox 改回复目标）
-        "SELECT id FROM outbox WHERE ticket_id='T1' AND reply_to='om_1' AND status='pending'",
-        # 按单和种类查事件（core 成本提示、控制台故障分段）
-        "SELECT created_at FROM events WHERE ticket_id='T1' AND kind='outage'",
+        # 回复目标撤回后改发到会话（outbox._redirect_to_chat）
+        "UPDATE outbox SET reply_to='oc_1' WHERE ticket_id='T1' AND reply_to='om_1' AND status='pending'",
+        # 成本提示看最近一次压缩（core._cost_hint）
+        ("SELECT kind FROM events WHERE ticket_id='T1' AND kind IN ('compact','compact_failed')"
+         " ORDER BY id DESC LIMIT 1"),
+        # 故障起止配对（metrics.open_outage_since）
+        "SELECT COALESCE(MAX(id), 0) FROM events WHERE ticket_id='T1' AND kind='outage_end'",
+        "SELECT MIN(created_at) FROM events WHERE ticket_id='T1' AND kind='outage_start' AND id>1",
         # 按种类取最近事件（update、控制台心跳）
         "SELECT code, detail, created_at FROM events WHERE kind='update' ORDER BY id DESC LIMIT 1",
     ]
@@ -325,8 +359,8 @@ class DoctorVersionLineTest(TicketdTestCase):
 
 
 class StatsEventOrderTest(TicketdTestCase):
-    """12-07 拿真实库副本对出来的：加 events(kind) 索引前，ticket stats 里同数的事件谁先谁后看临时排序，
-    加索引后 GROUP BY 按种类名走索引，同数的按种类名排、输出稳定。守住这一点，查询计划再变时这里会报出来。"""
+    """12-07 拿真实库副本对出来的：加 events(kind) 索引前后，ticket stats 里同数的事件先后不一样（看查询计划）。
+    现在 SQL 里写明同数按种类名排，不靠索引；这里守住输出顺序。"""
 
     def test_ties_sorted_by_kind(self):
         from ticketd import db, metrics
