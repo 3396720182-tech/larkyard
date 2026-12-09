@@ -832,11 +832,13 @@ def _listed_in(name: str, ticket_id: str) -> bool:
     return _has_ticket_line(a, ticket_id)
 
 
-def reassign(con, ticket_id: str, name: Optional[str]) -> str:
+def reassign(con, ticket_id: str, name: Optional[str], by_worker: bool = False) -> str:
     """把一张单改到别的项目（name 为 None = 移出项目）：先从旧档案撤回，再改 tickets.project，已报过 ready 的再并进新档案。
     三步各自一个事务（write_archive 自带 db.tx，不能嵌套）。UPDATE 之后新档案没写成不抛异常：记 project_merge_failed 并在返回文案里说明；
-    再执行一次同样的命令，发现已报 ready 的单在新档案里没有相关工单行，就补写。"""
+    再执行一次同样的命令，发现已报 ready 的单在新档案里没有相关工单行，就补写。
+    by_worker：worker 在沙箱里申请的（core.ingest_spool），事件记 code=worker，用来给 worker 自己改归属的次数封顶。"""
     from . import core, db, metrics
+    code = "worker" if by_worker else ""
     t = core.get(con, ticket_id)
     old = t["project"] if "project" in t.keys() else None
     if name is not None:
@@ -852,7 +854,7 @@ def reassign(con, ticket_id: str, name: Optional[str]) -> str:
             except Exception as e:
                 metrics.record(con, ticket_id, "project_merge_failed", str(e))
                 return "补写失败（%s）；再执行一次同样的命令会重试" % e
-            metrics.record(con, ticket_id, "project_set", "补写 %s" % name)
+            metrics.record(con, ticket_id, "project_set", "补写 %s" % name, code=code)
             return "已补写进项目「%s」的档案" % name
         return "%s 已经在项目「%s」里" % (ticket_id, name)
     if old:
@@ -867,7 +869,7 @@ def reassign(con, ticket_id: str, name: Optional[str]) -> str:
                        "本单已从「%s」改到项目「%s」。下面是新项目的档案摘要：之后按它做，报 ready 前的三个小节对着新档案写。"
                        % (old or "无", name) if name else
                        "本单已移出项目「%s」，不再属于任何项目：之后不用写项目档案的三个小节。" % old)
-    metrics.record(con, ticket_id, "project_set", "%s → %s" % (old or "无", name or "无"))
+    metrics.record(con, ticket_id, "project_set", "%s → %s" % (old or "无", name or "无"), code=code)
     if name and _has_ready(con, ticket_id):
         try:
             _merge_ready(con, t, name)

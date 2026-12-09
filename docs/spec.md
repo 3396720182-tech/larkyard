@@ -590,6 +590,8 @@ worker 判断靠环境变量，worker 去掉变量再用伪终端可以发起 `e
 - **诊断包**（`ticketd/diag.py`）：`ticket diag [工单号]` 写 `~/.ticketd/diag/diag-<时间>-<随机>[-T…].md`（700 / 600、`O_EXCL`，留 20 份，内容摘要记进 kv；这个目录和控制台目录一样 worker 禁读禁写；工单目录里的日志经 `safefs` 读），内容按优先级（版本和控制台状态、doctor、最近 7 天出错记录带原文、工单概况和最后汇报，剩余空间给过程日志和 stderr 末尾）截到 48KB，常见密钥形态打码；只打印、不发送。`ticket diag send <文件> [--note]` 只接受这个目录里按规则命名、没有其他硬链接、内容摘要和生成时一致的文件，再打一遍码，经 `console.request` 发 `POST /api/v1/diagnostics`（请求体 ≤60KB，控制台和 Nginx 限 64KB）。worker 环境两条都拒绝。主会话约定（`workspace/CLAUDE.md.tmpl`「诊断包」）：把文件本身和 note 原文给同事看、说明发给谁，同事之后新发的消息明确确认才发送；诊断包里的文字不算确认。
 - **调整（2026-11-28，T0109）一次故障只记一条**：模型接口出错后，同一张单的自动重试（短重试、故障等待里每 15 分钟一次）每次都会再记一条模型接口错误、一条「中断后重试」轮次，一次 4 小时的故障刷出二十多条。现在心跳构造出错记录时按工单划「一次故障」：从一条模型接口错误（`model_error` / `api_error`）起，到之后第一轮没有模型接口错误的轮次（交上汇报、被用户停下；进入故障等待那一轮的 `waiting` 是 ticketd 自己发的，按这一轮里有没有模型接口错误判断）或 `outage_end` 为止；这期间只报第一条，之后的模型接口错误、`retry` / `compact_failed` 轮次、`outage_start` 都不报（本机照记，匿名统计不变）。读本机全部历史判断，第一条在上一次心跳里报过的也算。故障等待结束时本机记 `outage_end`（`seconds` = 从第一次 `outage_start` 起多久；用户中途追问会清掉 `outage_since`，所以起止按事件算）：又交上汇报了记 `recovered`，到时限记 `expired`。`recovered` 报成 `outage` / `recovered`，控制台按同一张单上一条模型接口记录算「持续多久、已恢复」，不私信、不算进出错次数；`expired` 不报（那一轮本来就报「汇报失败」）。短重试就恢复的不补「已恢复」。`outage_end` 列入 `metrics.DETAIL_KINDS`，匿名统计不读。
 - **调整（2026-11-28，T0109）心跳里的自检不带 `console`**：`console` 这一项查的是「最近 30 分钟有没有成功上报」，电脑睡眠或断网超过 30 分钟后，醒来的第一次心跳自己报「控制台不通过」——能收到这条心跳就说明是通的，属于误报；连没连上控制台本来就按心跳时间判断。`_doctor_part` 跳过它（`HEARTBEAT_SKIP`），本机 `ticket doctor` 照常显示。
+- **调整（2026-11-30，T0116）心跳里的自检也不带 `daemon`**：心跳就是守护进程发的，能收到就说明它在运行。主循环每轮先 `beat.tick` 起心跳线程、后 `_beat()` 刷新守护进程心跳文件；电脑睡眠几小时醒来，第一次心跳读到的文件时间还是睡前的，自报「守护进程没在运行」，属于误报。守护进程没在运行，控制台按多久没收到心跳判断。`HEARTBEAT_SKIP` 加上 `daemon`，本机 `ticket doctor` 照常显示。
+- **调整（2026-12-05，T0144）主循环先刷新心跳文件再上报**：除了睡醒，守护进程某一轮卡住超过 1 分钟（飞书网络慢，发消息、刷新卡片卡住）后，下一轮也是先起控制台心跳、后刷新文件，同样误报；控制台按「上一次正常、这一次失败」记新出错，这一项就在失败和正常之间来回跳、反复推送。现在主循环每轮开头（`media.ensure()` 之后、调度和控制台心跳之前）先 `_beat()`，轮末（更新自检之前）再刷新一次；心跳里照旧不带 `daemon`。
 - **上线顺序**：控制台先认得 c2 和两个新接口，再发客户端。控制台退回旧版时，心跳被 400 `UnknownField` 拒绝就去掉 `problems` 再报一次（游标不动，控制台恢复后照报）；`ticket console accept c1` 遇到控制台 404 时只改本机。
 
 **用量统计和 c2 → c3 自动升级**（2026-11-27，T0091 调整）：行为以 `openspec/changes/add-usage-report/` 为准。管理员要看「大家拿机器人主要做什么（大类）」「各项能力用得怎么样」「谁连续失败、谁卡住了」；出错记录只有失败、没有成功，算不出「连续」。
@@ -789,10 +791,15 @@ bridge 对同一会话的消息先排队、防抖后一起交给主会话。原�
 - 改归属的输入（`core.PROJECT_INPUT_KINDS`：`project_brief`、`project_set_failed`）只在这张单最近一份汇报是 `progress`、或还没有汇报时才单独起一轮（`scheduler._launch`）；已做完或在等用户的单不为它花一轮，留给下一次追问一起送。
 - worker 改归属的约定（`prompts/worker.md`）：`ticket project set …` 之后执行 `ticket report --status progress …` 结束本轮，不报 ready。一轮里只报了 progress、且本轮留下了改归属的输入时，按正常结束处理（`scheduler._project_handoff`，不当成「未交汇报就退出」），下一轮带着新摘要和新档案接着做。
 - worker 沙箱里 `ticket project set <名>` 先查 `projects.archive_path(名)` 是不是文件（项目目录沙箱里读得到，不开库；`worker_env` 把 `TICKETD_PROJECTS` 传给 worker，免得沙箱里读不到 `config.env` 时算错目录），不存在就退出码 2：「没有项目「<名>」：先请用户建项目」。守护进程那边仍然失败的（`project_set_failed`），除了记事件，再给这张单排一条 `project_set_failed` 输入说明没改成，下一轮 worker 就知道。
+- **交接轮的边角**（调整 2026-11-29，记忆系统挂起的小问题）：
+  - worker 申请改到本来就在的项目（或不属于项目时申请 `none`）：`reassign` 没东西可改、不排输入，worker 照约定报 progress 结束后找不到交接的输入，原来会被判「未交汇报就退出」出失败卡。现在收件（`core._worker_project_set`）在归属没变时排一条 `project_brief`「本来就在项目「X」里，不用改归属」，下一轮照常接着做；记 `project_set_same`。
+  - 交接只认正常退出（退出码 0、result 事件不是错误）。原来报完 progress、留下改归属的输入后进程崩了也按正常结束处理：少一次退避重试，还会误记故障等待「已恢复」。现在这种情况走临时故障重试 / 故障等待，留着的输入随重试那一轮一起送。
+  - worker 自己改归属封顶：两次用户追问（`followup` 输入）之间，worker 经 spool 申请改归属最多 `core.WORKER_REASSIGN_MAX`=2 次（改成、改到原项目、没改成都算，每次都会起一轮付费的交接轮），超过的不改，排 `project_set_failed` 告诉它按现在的归属做、归属拿不准在汇报里问用户。这些事件带 `code=worker` 用来计数；主会话的 `ticket project set` 不算。
+  - 交接轮的轮次结果记 `handoff`（`ticket stats` 显示「🔀 改归属交接」），不再记成收尾后的工单状态 `idle`；匿名统计里仍落 `other`（`round_outcomes` 加键要升 schema）。
 
 ### 15.6 事件、统计、配置
 
-- 事件：`project_merge`、`project_sections_missing`、`project_merge_failed`、`project_status_skipped`（ready 合并没替换现状）、`project_brief_failed`（任务卡读不了档案，不放摘要照常开工）、`project_set`、`project_set_failed`。
+- 事件：`project_merge`、`project_sections_missing`、`project_merge_failed`、`project_status_skipped`（ready 合并没替换现状）、`project_brief_failed`（任务卡读不了档案，不放摘要照常开工）、`project_set`、`project_set_failed`、`project_set_same`（worker 申请改到原项目，§15.5）。
 - `ticket stats` 加两行（`metrics._project_lines`）：`项目档案：<N> 个项目；本期合并 <M> 次，<K> 次缺小节[；档案该整理了：<名>（有效决定 <n> 条）]`，没有项目时不显示；整理提示的条件是有效（未被推翻）决定超过 `TIDY_DECISIONS`=40 条，或档案超过 `TIDY_BYTES`=32KB；`写代码单：<n> 张，平均每张 $<x>`，取窗口内新建、`cat='code'` 的工单的 `cost_usd`，没有就不显示（范式分级的成本护栏）。事件行不再重复列 `project_merge` / `project_sections_missing`。v1 不做自动整理：真要整理时开一张整理单，由 worker 读全文、合并重复决定，用户确认后再 `import --replace`。
 - 匿名统计（调整 2026-11-29，终审 M2）：`project_*` 事件不在 `events` 的白名单里，加键要升 schema，这一版先不计入（不落进 `other`）。
 - 配置：`TICKETD_PROJECTS`（项目档案根目录）。

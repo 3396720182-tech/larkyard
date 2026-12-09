@@ -108,6 +108,34 @@ class SchedulerTest(TicketdTestCase):
         self.assertEqual([r["status"] for r in self.con.execute(
             "SELECT status FROM reports WHERE ticket_id=? ORDER BY id", (tid2,))], ["progress", "ready"])
         self.assertEqual(self.core.get(self.con, tid2)["project"], "B")
+        # 交接轮的轮次结果记成「改归属交接」，不记成收尾后的工单状态 idle
+        self.assertEqual(self._outcomes(tid2), ["handoff", "ready"])
+
+    def _outcomes(self, tid):
+        return [r[0] for r in self.con.execute("SELECT outcome FROM rounds WHERE ticket_id=? ORDER BY id", (tid,))]
+
+    def test_reassign_to_same_project_is_a_handoff_not_a_failure(self):
+        from ticketd import projects
+        projects.create("A", ["甲甲"], [])
+        tid = self.new_ticket(project="A", request="改 [[fake:reassign_same]]")
+        log = os.path.join(self.core.get(self.con, tid)["workdir"], ".fake_argv.jsonl")
+        self.wait(lambda: os.path.exists(log) and len(self.argv_log(tid)) == 2 and self.state(tid) == "idle",
+                  self.sched)
+        self.assertEqual([r["status"] for r in self.con.execute(
+            "SELECT status FROM reports WHERE ticket_id=? ORDER BY id", (tid,))], ["progress", "ready"])
+        self.assertIn("本来就在项目「A」", self.argv_log(tid)[1]["card"])
+        self.assertEqual(self._outcomes(tid), ["handoff", "ready"])
+
+    def test_handoff_round_that_crashes_still_retries(self):
+        from ticketd import projects
+        projects.create("A", ["甲甲"], [])
+        projects.create("B", ["乙乙"], [])
+        tid = self.new_ticket(project="A", request="改 [[fake:reassign_b_crash]]")
+        self.wait(lambda: (self.core.last_report(self.con, tid) or {"status": ""})["status"] == "ready"
+                  and self.state(tid) == "idle", self.sched, timeout=30)
+        # 第一轮改了归属、报了 progress 却是崩溃退出：按临时故障退避重试，不当成正常结束的交接轮
+        self.assertEqual(self._outcomes(tid), ["retry", "ready"])
+        self.assertIn("改到项目「B」", self.argv_log(tid)[1]["card"])
 
     def test_ready_without_sections_records_missing(self):
         from ticketd import projects
