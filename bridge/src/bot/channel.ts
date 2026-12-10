@@ -73,6 +73,7 @@ import { PendingQueue } from './pending-queue';
 import { ProcessPool } from './process-pool';
 import { fetchQuotedContext, fetchTopicContext, type QuotedContext } from './quote';
 import { tryTicketFastPath } from '../larkyard/ticket-fast-path';
+import { tryDirectGen } from '../larkyard/direct-gen';
 import { lookupMessageThreadId } from './thread-id';
 import { addWorkingReaction, removeReaction } from './reaction';
 import { fetchKnownChats } from './lark-info';
@@ -383,6 +384,7 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
               logThreadModeOverride,
               executor,
               pool,
+              media,
             }),
           ),
         )
@@ -710,6 +712,8 @@ interface IntakeDeps {
   logThreadModeOverride: LogThreadModeOverride;
   executor: RunExecutor;
   pool: ProcessPool;
+  /** 直出要先把附件下到本机（openspec direct-gen）；测试里可以不给 */
+  media?: MediaCache;
 }
 
 type LogThreadModeOverride = (input: {
@@ -733,6 +737,7 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
     logThreadModeOverride,
     executor,
     pool,
+    media: directMedia,
   } = deps;
   const preview = msg.content.length > 80 ? `${msg.content.slice(0, 80)}…` : msg.content;
   // Resolve scope (and underlying chat mode) once at intake — every
@@ -868,6 +873,9 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
     log.info('intake', 'command', { scope, droppedPending: dropped.length });
     return;
   }
+
+  // Larkyard 直出：被标记的人带指令的生成请求（/图 /视频 /配音 …）原样交给网关，不进主会话（openspec direct-gen）
+  if (await tryDirectGen({ msg: emsg, media: directMedia, attachments: controls.profileConfig.attachments })) return;
 
   // Larkyard: replies on a ticket card and "停 T0005"-style controls go straight to ticketd.
   if (await tryTicketFastPath({ channel, msg: emsg, chatMode })) return;

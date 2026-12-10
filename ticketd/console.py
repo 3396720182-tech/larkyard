@@ -1139,6 +1139,12 @@ OPTIONAL_PARTS = ("problems", "usage")
 ACCEPTS_KEY = "console.accepts"
 
 
+def _remember_direct(con, resp: dict) -> None:
+    """心跳响应里的 direct（设备主人被管理员标记为直出，openspec direct-gen）：true 才开，别的都关（旧控制台没有这个字段）。"""
+    from . import direct
+    metrics.kv_set(con, direct.KV_ON, "1" if resp.get("direct") is True else "0")
+
+
 def accepts(con) -> Optional[list]:
     """控制台上一次回的 accepts（只留本版认识的可选部分）；没回过 / 读不懂是 None。"""
     try:
@@ -1259,6 +1265,7 @@ def send_heartbeat(con, now: Optional[float] = None) -> dict:
                     "恢复上报" if st == "failing" else "开始上报", dedupe=False)
         metrics.kv_set(con, "console.state", "ok")
         _remember_accepts(con, resp)
+        _remember_direct(con, resp)
         _sync_skills(con, resp.get("skills"), token)
         _sync_gateway(con, token, now)
     else:
