@@ -35,6 +35,12 @@ class SystemTest(TicketdTestCase):
                 with self.assertRaises(host.UnsupportedPlatform):
                     host.system()
 
+    def test_real_is_darwin_ignores_mocked_system(self):
+        with mock.patch.object(host, "system", lambda: host.DARWIN):
+            self.assertEqual(host.real_is_darwin(), sys.platform == "darwin")
+        with mock.patch.object(host, "system", lambda: host.LINUX):
+            self.assertEqual(host.real_is_darwin(), sys.platform == "darwin")
+
     def test_predicates(self):
         for name, d, l, w in (("darwin", 1, 0, 0), ("linux", 0, 1, 0), ("windows", 0, 0, 1)):
             with mock.patch.object(host, "system", lambda n=name: n):

@@ -165,7 +165,8 @@ def code_info(repo: Path) -> tuple:
     if not g or not (repo / ".git").exists():
         return lines, dirty
     from . import host
-    if host.is_darwin() and os.path.realpath(g) == "/usr/bin/git":
+    # 本机真实环境（不跟着测试 mock 的平台走）：macOS 上没装命令行工具时 /usr/bin/git 是弹安装窗的占位程序
+    if host.real_is_darwin() and os.path.realpath(g) == "/usr/bin/git":
         try:
             if subprocess.run(["/usr/bin/xcode-select", "-p"], capture_output=True, timeout=10).returncode != 0:
                 return lines, dirty

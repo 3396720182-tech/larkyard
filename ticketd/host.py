@@ -38,6 +38,12 @@ def is_darwin() -> bool:
     return system() == DARWIN
 
 
+def real_is_darwin() -> bool:
+    """这台机器真的是 macOS（不跟着测试 mock 的 system() 走）。只给探测本机真实环境的地方用，比如
+    /usr/bin/git 是不是 Xcode 命令行工具的占位程序；按平台走哪套逻辑一律用 system() / is_darwin()。"""
+    return sys.platform == "darwin"
+
+
 def is_linux() -> bool:
     return system() == LINUX
 
