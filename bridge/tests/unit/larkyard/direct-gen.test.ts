@@ -31,6 +31,17 @@ describe('looksLikeDirect', () => {
     expect(looksLikeDirect('```python\nprint(1)\n```')).toBe(false);
   });
 
+  it('accepts the strict natural form (user 12-10) and nothing looser', () => {
+    for (const t of ['帮我生成雨夜霓虹街道，一个人撑伞走过的视频', '生成一个雨夜霓虹街道的视频', '帮我生成一张橘猫趴在窗台上的图',
+      '帮我生成一段雨声的音频', '帮我做一个产品开箱的视频。']) {
+      expect(looksLikeDirect(t), t).toBe(true);
+    }
+    for (const t of ['帮我生成一份视频脚本', '帮我生成雨夜街道的视频脚本', '帮我生成一个视频的分镜', '帮我生成生图的提示词',
+      '怎么生成雨夜街道的视频', '帮我生成雨夜街道的视频？', '帮我看看这个视频', '雨夜街道的视频', '帮我生成的视频', '帮我生成视频']) {
+      expect(looksLikeDirect(t), t).toBe(false);
+    }
+  });
+
   it('rejects everything else', () => {
     for (const t of ['画一只猫', '/图', '/图   ', '帮我看看这张图', '我想生图 猫', '/视频没空格', '']) {
       expect(looksLikeDirect(t), t).toBe(false);

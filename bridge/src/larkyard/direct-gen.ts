@@ -27,9 +27,22 @@ function stripMention(text: string): string {
   return t;
 }
 
-/** 正文像不像直出指令（只看句首；后面有没有内容、这个人能不能直出都交给 ticketd）。 */
+// 自然说法（用户 12-10）：整句是「[帮我|给我|请]? 生成|做|画|来 [一个…]? <内容> 的 视频|图|…」，问句、带脚本 / 方案 /
+// 分镜 / 提示词 / 文案的不算。和 ticketd/direct.py 的 _NATURAL 一致
+const NATURAL = /^(?:帮我|给我|请)?(?:生成|做|画|来)(?:一个|一张|一段|一条|个|张|段|条)?(.+?)的(?:视频|短片|图片|图|照片|海报|音频|配乐|音效)[。！!]?$/u;
+const NATURAL_NOT = /脚本|方案|分镜|提示词|文案|大纲|剧本|稿|[?？]/u;
+
+function looksNatural(t: string): boolean {
+  if (NATURAL_NOT.test(t) || t.includes('\n')) return false;
+  const m = NATURAL.exec(t);
+  const body = m?.[1]?.trim() ?? '';
+  return !!body && !['个', '张', '段', '条'].includes(body);
+}
+
+/** 正文像不像直出请求（句首指令，或者形状很严的自然说法；这个人能不能直出交给 ticketd）。 */
 export function looksLikeDirect(text: string): boolean {
   const t = stripMention(text);
+  if (looksNatural(t)) return true;
   for (const w of COMMANDS) {
     if (t.startsWith(w)) {
       const next = t.slice(w.length, w.length + 1);
