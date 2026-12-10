@@ -14,8 +14,17 @@ const COMMANDS = ['/生图', '/图', '生成图片', '生图', '/生视频', '/�
   '/配音', '/音频', '/音效', '/配乐', '生成音频', '配音'];
 const COLON_ONLY = ['画'];
 
+const WHOLE_FENCE = /^```[^\n`]*\n([\s\S]*?)\n?```$/u;
+
+/**
+ * 去掉开头的 @；整条消息就是一个代码块时取里面的文字（飞书里粘贴成代码块的消息是 post 的 code_block，
+ * SDK 转成文字时包一层 ```<语言>\n…\n```，12-10 真机）。提示词中间的代码块不动。和 ticketd/direct.py 一致。
+ */
 function stripMention(text: string): string {
-  return text.replace(/^(?:@\S+\s*)+/u, '').trim();
+  let t = text.replace(/^(?:@\S+\s*)+/u, '').trim();
+  const m = WHOLE_FENCE.exec(t);
+  if (m && m[1] !== undefined && !m[1].includes('```')) t = m[1].trim();
+  return t;
 }
 
 /** 正文像不像直出指令（只看句首；后面有没有内容、这个人能不能直出都交给 ticketd）。 */

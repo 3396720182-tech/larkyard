@@ -25,6 +25,12 @@ describe('looksLikeDirect', () => {
     }
   });
 
+  it('sees through a message that is one code block (Feishu post code_block, 12-10 on a real phone)', () => {
+    expect(looksLikeDirect('```PLAIN_TEXT\n/图 一只橘猫趴在窗台上，逆光，35mm 胶片质感\n\n```')).toBe(true);
+    expect(looksLikeDirect('\n```\n/视频 雨夜\n```\n')).toBe(true);
+    expect(looksLikeDirect('```python\nprint(1)\n```')).toBe(false);
+  });
+
   it('rejects everything else', () => {
     for (const t of ['画一只猫', '/图', '/图   ', '帮我看看这张图', '我想生图 猫', '/视频没空格', '']) {
       expect(looksLikeDirect(t), t).toBe(false);
@@ -39,6 +45,12 @@ describe('tryDirectGen', () => {
     expect(taken).toBe(true);
     expect(r.calls[0]).toEqual(['direct', '--message', 'om_1', '--chat', 'oc_1', '--sender', 'ou_owner',
       '--text', '/图 一只猫']);
+  });
+
+  it('passes the unwrapped text when the message is one code block', async () => {
+    const r = runner(0);
+    await tryDirectGen({ msg: msg('```PLAIN_TEXT\n/图 一只猫\n```'), bin: '/x/ticket', run: r.run });
+    expect(r.calls[0]?.at(-1)).toBe('/图 一只猫');
   });
 
   it('falls back to the session when ticketd refuses, fails to start, or there is no ticket bin', async () => {
