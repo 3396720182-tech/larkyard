@@ -29,9 +29,9 @@ def writable_paths(workdir: str, grant_paths: List[str]) -> List[str]:
 def _existing_on_linux(paths: List[str], keep: int) -> List[str]:
     """Linux 上沙箱是 bubblewrap，给它一个不存在的绑定路径会整条命令起不来；前 keep 个（工单目录和授权目录）
     原样保留，其余的（lark-cli、临时目录这类附带路径）不存在就不写。macOS 不过滤，生成的设置保持不变。"""
-    if not host.is_linux():
-        return paths
-    return paths[:keep] + [p for p in paths[keep:] if os.path.isdir(p)]
+    if host.is_linux():  # 只有 bubblewrap 会因为不存在的绑定路径起不来；其他平台原样
+        return paths[:keep] + [p for p in paths[keep:] if os.path.isdir(p)]
+    return paths
 
 
 def secret_dirs() -> List[str]:
@@ -201,7 +201,7 @@ def build_settings(workdir: str, grant_paths: List[str], net: Optional[dict] = N
     protected = protected + control
     sandbox_write = _existing_on_linux(sandbox_write, len(paths))
     network = {"allowedDomains": ["*"]}
-    if not host.is_linux():
+    if host.is_darwin():
         network["allowMachLookup"] = list(MACH_LOOKUP)
     # 用户逐单授权的本机网络 / unix socket（issue #20）。字段名和语义按 Claude Code 2.1.316 内置的沙箱规则核对过：
     # allowLocalBinding 一次放开本机 bind/listen 和连 localhost 的所有端口（不能按端口细分）；

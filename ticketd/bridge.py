@@ -414,8 +414,10 @@ def service_id(profile: str) -> str:
 
 
 def bridge_label(profile: str) -> str:
-    if host.system() == "darwin":
+    if host.is_darwin():
         return "ai.lark-channel-bridge.bot.%s" % service_id(profile)
+    if not host.is_linux():
+        raise host.unsupported('bridge 服务名')
     return "lark-channel-bridge.bot.%s" % service_id(profile)
 
 
@@ -425,14 +427,18 @@ def _user_unit_dir() -> Path:
 
 
 def bridge_service_file(profile: str) -> Path:
-    if host.system() == "darwin":
+    if host.is_darwin():
         return Path.home() / "Library" / "LaunchAgents" / ("%s.plist" % bridge_label(profile))
+    if not host.is_linux():
+        raise host.unsupported('bridge 服务文件')
     return _user_unit_dir() / ("%s.service" % bridge_label(profile))
 
 
 def restart_service_file(label: str = RESTART_LABEL) -> Path:
-    if host.system() == "darwin":
+    if host.is_darwin():
         return Path.home() / "Library" / "LaunchAgents" / ("%s.plist" % label)
+    if not host.is_linux():
+        raise host.unsupported('每日重启任务文件')
     return _user_unit_dir() / ("%s.service" % label)
 
 
@@ -476,11 +482,13 @@ def render_bridge_service(profile: str, path: str, home: Optional[Path] = None,
     env = {"PATH": path, "LARK_CHANNEL_HOME": str(home), "HOME": str(Path.home()), MANAGED_MARK: "1",
            # 会议纪要卡片的「派成工单」按钮由 bridge 调 ticket new；跟着版本走的 current，不是某个版本目录
            TICKET_BIN_ENV: str(update.app_dir() / "current" / "bin" / "ticket")}
-    if host.system() == "darwin":
+    if host.is_darwin():
         return plistlib.dumps({
             "Label": bridge_label(profile), "ProgramArguments": args, "RunAtLoad": True, "KeepAlive": True,
             "StandardOutPath": str(out), "StandardErrorPath": str(err), "EnvironmentVariables": env,
         }, sort_keys=False)
+    if not host.is_linux():
+        raise host.unsupported('生成 bridge 服务')
     for v in args + list(env.values()) + [str(out), str(err)]:
         if _UNSAFE_UNIT.search(v):
             raise BridgeError("Linux 上路径里不能有空白或 %% $ \" \\ 字符：%s" % v)
@@ -506,13 +514,15 @@ def render_restart_job(ticket_bin: Path, args: list, hour: int = 4, minute: int 
     env.setdefault("TICKETD_HOME", str(config.home()))
     log = config.home() / "logs" / "bridge-restart.log"
     cmd = [str(ticket_bin), "bridge"] + list(args)
-    if host.system() == "darwin":
+    if host.is_darwin():
         data = plistlib.dumps({
             "Label": label, "ProgramArguments": cmd, "RunAtLoad": False, "ProcessType": "Background",
             "StartCalendarInterval": {"Hour": hour, "Minute": minute},
             "StandardOutPath": str(log), "StandardErrorPath": str(log), "EnvironmentVariables": env,
         }, sort_keys=False)
         return {restart_service_file(label): data}
+    if not host.is_linux():
+        raise host.unsupported('生成每日重启任务')
     for v in cmd + list(env.values()) + [str(log)]:
         if _UNSAFE_UNIT.search(v):
             raise BridgeError("Linux 上路径里不能有空白或 %% $ \" \\ 字符：%s" % v)
@@ -618,7 +628,7 @@ class Services:
 
     def load(self, label: str, path: Path, timer: bool = False) -> None:
         """(重新)加载并启动：macOS bootout + bootstrap；Linux daemon-reload + enable + restart。"""
-        if host.system() == "darwin":
+        if host.is_darwin():
             dom = "gui/%d" % os.getuid()
             self._ok(["launchctl", "enable", "%s/%s" % (dom, label)])  # lark-channel-bridge stop 会 disable
             self._ok(["launchctl", "bootout", "%s/%s" % (dom, label)])
@@ -631,6 +641,8 @@ class Services:
                     return
                 time.sleep(1 + i)
             raise BridgeError("launchctl bootstrap %s 失败" % label)
+        if not host.is_linux():
+            raise host.unsupported('装载服务')
         unit = "%s.%s" % (label, "timer" if timer else "service")
         self._ok(["systemctl", "--user", "daemon-reload"])
         if not self._ok(["systemctl", "--user", "enable", unit]):
@@ -639,19 +651,23 @@ class Services:
             raise BridgeError("systemctl --user restart %s 失败" % unit)
 
     def restart(self, label: str) -> None:
-        if host.system() == "darwin":
+        if host.is_darwin():
             if not self._ok(["launchctl", "kickstart", "-k", "gui/%d/%s" % (os.getuid(), label)]):
                 raise BridgeError("launchctl kickstart %s 失败" % label)
             return
+        if not host.is_linux():
+            raise host.unsupported('重启服务')
         if not self._ok(["systemctl", "--user", "restart", "%s.service" % label]):
             raise BridgeError("systemctl --user restart %s 失败" % label)
 
     def unload(self, label: str, timer: bool = False) -> None:
-        if host.system() == "darwin":
+        if host.is_darwin():
             self._ok(["launchctl", "bootout", "gui/%d/%s" % (os.getuid(), label)])
-        else:
+        elif host.is_linux():
             self._ok(["systemctl", "--user", "disable", "--now", "%s.%s" % (label, "timer" if timer else "service")])
             self._ok(["systemctl", "--user", "daemon-reload"])
+        else:
+            raise host.unsupported("卸载服务")
 
 
 def _write(path: Path, data: bytes, mode: int = 0o644) -> None:
@@ -828,12 +844,13 @@ class RestartBusy(BridgeError):
 
 def _restart_lock():
     """拿到就返回打开的锁文件（关掉即释放），已被占用抛 RestartBusy。"""
-    import fcntl
     bridge_home().mkdir(parents=True, exist_ok=True)
     f = open(str(bridge_home() / "restart.lock"), "w")
     try:
-        fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        got = host.file_lock(f, blocking=False)
     except OSError:
+        got = False
+    if not got:
         f.close()
         raise RestartBusy("另一个 bridge 重启正在进行，稍后再试")
     return f
@@ -1058,7 +1075,7 @@ def find_restart_jobs(exclude: tuple = ()) -> list:
     """用户自己装的「每天重启 bridge」任务：定时运行、命令里有 lark-channel-bridge 和 restart。
     返回 [{label, path, timer, hour, minute}]。Larkyard 自己的任务不算。"""
     found = []
-    if host.system() == "darwin":
+    if host.is_darwin():
         d = Path.home() / "Library" / "LaunchAgents"
         for p in sorted(d.glob("*.plist")) if d.is_dir() else []:
             if p in exclude:
@@ -1075,6 +1092,8 @@ def find_restart_jobs(exclude: tuple = ()) -> list:
                               "hour": int(cal.get("Hour", 4)) if daily else -1,
                               "minute": int(cal.get("Minute", 0)) if daily else -1, "daily": daily})
         return found
+    if not host.is_linux():
+        raise host.unsupported('查找每日重启任务')
     d = _user_unit_dir()
     for p in sorted(d.glob("*.service")) if d.is_dir() else []:
         if p in exclude or p.stem == RESTART_LABEL:
@@ -1102,10 +1121,12 @@ def install_restart_job(args: list, label: str = RESTART_LABEL, hour: int = 4, m
         on_files([str(p) for p in files])
     for path, data in files.items():
         _write(path, data)
-    if host.system() == "darwin":
+    if host.is_darwin():
         services.load(label, next(iter(files)))
-    else:
+    elif host.is_linux():
         services.load(label, restart_service_file(label).with_suffix(".timer"), timer=True)
+    else:
+        raise host.unsupported("装载每日重启任务")
     return [str(p) for p in files]
 
 
@@ -1315,8 +1336,10 @@ def undo_adopt(services: Optional[Services] = None) -> list:
     done = set(ad.get("done") or ["restart-job", "ticketd", "bridge-load", "bridge-file"])
     if "restart-job" in done:
         for j in ad.get("restart_jobs", []):
-            if host.system() == "darwin":
+            if host.is_darwin():
                 services.load(j["label"], Path(j["path"]))
+            elif not host.is_linux():
+                raise host.unsupported("恢复每日重启任务")
             elif j.get("timer"):
                 services.load(j["label"], Path(j["timer"]), timer=True)
     td = ad.get("ticketd")

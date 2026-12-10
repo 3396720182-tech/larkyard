@@ -61,9 +61,8 @@ def root() -> str:
 
 
 def _windows() -> bool:
-    # main 上 host.system() 在 Windows 原样返回 sys.platform（win32）；原生 Windows 分支把它映射成 windows
     from . import host
-    return host.system() in ("windows", "win32")
+    return host.is_windows()
 
 
 def auto_sync() -> bool:

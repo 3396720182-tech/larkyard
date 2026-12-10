@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import fcntl
 import os
 import signal
 import sys
@@ -9,7 +8,7 @@ import time
 import traceback
 from typing import Optional
 
-from . import bridgeidle, card, config, console, db, metrics, outbox, prune, telemetry, update, userauth
+from . import bridgeidle, card, config, console, db, host, metrics, outbox, prune, telemetry, update, userauth
 from .scheduler import Scheduler
 
 ALERT_INTERVAL = 600.0
@@ -279,8 +278,10 @@ def main(argv=None) -> int:
     config.db_dir().mkdir(parents=True, exist_ok=True)
     lock_file = open(config.db_dir() / "daemon.lock", "w")  # 整个运行期间保持打开
     try:
-        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        got = host.file_lock(lock_file, blocking=False)
     except OSError:
+        got = False
+    if not got:
         print("ticketd already running", file=sys.stderr, flush=True)
         return 1
     config.logs_dir().mkdir(parents=True, exist_ok=True)

@@ -164,7 +164,9 @@ def code_info(repo: Path) -> tuple:
     g = shutil.which("git")
     if not g or not (repo / ".git").exists():
         return lines, dirty
-    if sys.platform == "darwin" and os.path.realpath(g) == "/usr/bin/git":
+    from . import host
+    # 本机真实环境（不跟着测试 mock 的平台走）：macOS 上没装命令行工具时 /usr/bin/git 是弹安装窗的占位程序
+    if host.real_is_darwin() and os.path.realpath(g) == "/usr/bin/git":
         try:
             if subprocess.run(["/usr/bin/xcode-select", "-p"], capture_output=True, timeout=10).returncode != 0:
                 return lines, dirty
@@ -487,7 +489,7 @@ def _config_set(key: str, value: Optional[str]) -> None:
 # ---------- 动手 ----------
 def _lock_free(timeout: float = STOP_WAIT, sleep=time.sleep) -> bool:
     """旧守护进程退出了没有：拿得到 daemon.lock 就是退出了（拿到马上放掉）。"""
-    import fcntl
+    from . import host
     lock = config.db_dir() / "daemon.lock"
     if not lock.exists():
         return True
@@ -495,8 +497,9 @@ def _lock_free(timeout: float = STOP_WAIT, sleep=time.sleep) -> bool:
     while True:
         try:
             with open(str(lock), "a") as f:
-                fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+                if not host.file_lock(f, blocking=False):
+                    raise BlockingIOError("daemon.lock 还被占着")
+                host.file_unlock(f)
             return True
         except OSError:
             if time.time() >= deadline:

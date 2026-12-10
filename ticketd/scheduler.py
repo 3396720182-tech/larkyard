@@ -7,7 +7,7 @@ import time
 from pathlib import Path
 from typing import Dict, List, Optional
 
-from . import card as status_card, config, core, db, executors, metrics, procs, safefs, states, templates, usage, worker
+from . import card as status_card, config, core, db, executors, host, metrics, procs, safefs, states, templates, usage, worker
 
 RECOVERY_TEXT = ("服务重启打断了上一轮。先检查工单目录和已发出的消息，确认哪些外部动作已经完成，"
                  "再决定是否重做；不要重复发送或重复创建。")
@@ -41,7 +41,7 @@ def _signal_group(proc_or_pid, sig: int, fallback: bool = True) -> None:
     （组里还有成员时组号不会被复用；没有成员时 killpg 报 ProcessLookupError，忽略即可）。"""
     pid = getattr(proc_or_pid, "pid", proc_or_pid)
     try:
-        os.killpg(pid, sig)
+        host.kill_group(pid, sig)
         return
     except (ProcessLookupError, PermissionError):
         pass
@@ -382,7 +382,7 @@ class Scheduler:
             fds.append(ferr)
             so, eo = os.fstat(fout).st_size, os.fstat(ferr).st_size
             proc = subprocess.Popen(worker.build_compact_command(t), cwd=str(workdir), stdin=subprocess.DEVNULL,
-                                    stdout=fout, stderr=ferr, env=worker.worker_env(t), start_new_session=True)
+                                    stdout=fout, stderr=ferr, env=worker.worker_env(t), **host.spawn_group_kwargs())
         except Exception as e:
             # 压缩起不来就不压了，照常续做（ctx_tokens 清零，不会每个 tick 都再试）
             core.touch(self.con, tid, ctx_tokens=0)
@@ -446,7 +446,7 @@ class Scheduler:
             fds.append(ferr)
             so, eo = os.fstat(fout).st_size, os.fstat(ferr).st_size
             proc = subprocess.Popen(cmd, cwd=str(workdir), stdin=fin, stdout=fout, stderr=ferr, env=env,
-                                    start_new_session=True)
+                                    **host.spawn_group_kwargs())
         except Exception as e:
             self._start_failed(tid, str(workdir), e)
             return False
@@ -734,7 +734,7 @@ class Scheduler:
                 pass
             proc = subprocess.Popen([_bash(), "-c", RUN_WRAPPER, "ticketd-run", str(script_path), str(exit_path)],
                                     cwd=workdir, stdin=subprocess.DEVNULL, stdout=fout, stderr=subprocess.STDOUT,
-                                    env=env, start_new_session=True)
+                                    env=env, **host.spawn_group_kwargs())
         except Exception as e:
             with db.tx(self.con):
                 self.con.execute("UPDATE runs SET status='done', exit_code=-1, finished_at=? WHERE id=?",

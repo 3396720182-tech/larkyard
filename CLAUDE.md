@@ -8,7 +8,7 @@
 - `ticketd/`：派单服务（Python 3.9 标准库，零依赖）。`config.py` 是所有配置的唯一来源。
 - `bin/ticket`、`bin/ticketd`：入口脚本，默认用 `/usr/bin/python3`（`TICKETD_PYTHON` 可改）。
 - `launchd/`、`systemd/`：macOS / Linux 的服务模板，由 `scripts/install.sh` 渲染。
-- 平台差异只放在 `ticketd/host.py`、`ticketd/procs.py`、`ticketd/perms.py`、`ticketd/bridge.py`（bridge 服务和重启窗口）和 `scripts/install.sh` / `uninstall.sh`（spec §3.1、§13）。改这些地方时两个平台的分支都要有单测：Python 里 mock `host.system()`，脚本用 `tests/test_install.py` 的假 `uname` / `launchctl` / `systemctl`。macOS 的行为不能顺带改掉。
+- 平台差异只放在 `ticketd/host.py`、`ticketd/procs.py`、`ticketd/perms.py`、`ticketd/bridge.py`（bridge 服务和重启窗口）和 `scripts/install.sh` / `uninstall.sh`（spec §3.1、§13）。每个平台分支都点名（`host.is_darwin()` / `is_linux()` / `is_windows()`），不写「不是 Linux 就当 Mac」，没实现的平台 `raise host.unsupported(...)`；文件锁、fd 路径、进程组这类 POSIX 调用只在 `host.py`（`launcher.py` 例外）。`tests/test_platform.py` 静态检查这两条（P2-2）。改这些地方时两个平台的分支都要有单测：Python 里 mock `host.system()`，脚本用 `tests/test_install.py` 的假 `uname` / `launchctl` / `systemctl`。macOS 的行为不能顺带改掉。
 - `prompts/worker.md`：worker 的系统提示；`ticketd/worker.py` 里的 `ASSIGNMENT` 是每轮的任务卡。
 - `workspace/`：bridge 工作区的 `CLAUDE.md` 模板和个人覆盖示例。
 - `docs/spec.md`：设计规格。行为以它为准；改了行为要在对应章节写「调整」，说明改了什么、为什么。

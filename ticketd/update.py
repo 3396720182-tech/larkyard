@@ -1228,8 +1228,10 @@ SERVICE_KEYS = ("TICKETD_HOME", "LARK_CHANNEL_HOME", "LARK_CHANNEL_PROFILE", "TI
 
 def service_file(label: str) -> Path:
     from . import host
-    if host.system() == "darwin":
+    if host.is_darwin():
         return Path.home() / "Library" / "LaunchAgents" / ("%s.plist" % label)
+    if not host.is_linux():
+        raise host.unsupported("ticketd 服务文件")
     xdg = os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
     return Path(xdg) / "systemd" / "user" / ("%s.service" % label)
 

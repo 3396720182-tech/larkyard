@@ -25,11 +25,6 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Optional
 
-try:
-    import fcntl
-except ImportError:  # 非 POSIX 平台；ticketd 只支持 macOS / Linux / WSL，这里只为了能导入
-    fcntl = None
-
 from . import __version__, config, db, host
 
 SCHEMA_PATH = Path(__file__).resolve().parent / "telemetry_schema.json"
@@ -126,8 +121,7 @@ def _send_lock():
     path.parent.mkdir(parents=True, exist_ok=True)
     f = open(str(path), "a")
     try:
-        if fcntl is not None:
-            fcntl.flock(f.fileno(), fcntl.LOCK_EX)
+        host.file_lock(f)
         yield
     finally:
         f.close()  # 关闭文件即放锁

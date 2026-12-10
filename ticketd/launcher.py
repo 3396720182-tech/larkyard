@@ -14,6 +14,8 @@ update-state.json（ticketd/update.py 写，这里读和改）：
 试用期内另起一个看门狗进程，按单调时钟（睡眠不计时）等到试用期满 + 宽限还没确认（守护进程活着但卡死、
 自检一直不过），就记下 timed_out 并结束守护进程，服务管理器重新拉起时这里按超时切回。
 """
+# 平台路线图 P2-2：其余代码的 POSIX 调用都收进了 host.py；启动器按设计不导入 ticketd 包，自己的 fcntl / fork /
+# sys.platform 留在这里（tests/test_platform.py 放行这个文件）
 import fcntl
 import json
 import os

@@ -175,16 +175,11 @@ def _read_workdir_image(path: str, workdir: Optional[str]) -> bytes:
 
 
 def _fd_path(fd: int) -> Optional[str]:
-    """已打开文件的真实路径（macOS F_GETPATH / Linux /proc）；拿不到返回 None。"""
+    """已打开文件的真实路径；拿不到返回 None（实现在 host.fd_path，平台路线图 P2-2）。"""
+    from . import host
     try:
-        import fcntl
-        if hasattr(fcntl, "F_GETPATH"):
-            return os.fsdecode(fcntl.fcntl(fd, fcntl.F_GETPATH, bytes(1024)).split(b"\0", 1)[0])
-    except OSError:
-        return None
-    try:
-        return os.readlink("/proc/self/fd/%d" % fd)
-    except OSError:
+        return host.fd_path(fd)
+    except host.UnsupportedPlatform:
         return None
 
 
