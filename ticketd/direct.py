@@ -71,8 +71,17 @@ class GatewayError(Exception):
         self.code, self.text = code, text
 
 
+_WHOLE_FENCE = re.compile(r"\A```[^\n`]*\n(.*?)\n?```\Z", re.S)
+
+
 def _strip_mention(text: str) -> str:
-    return re.sub(r"^(?:@\S+\s*)+", "", text or "").strip()
+    """去掉开头的 @；整条消息就是一个代码块时取里面的文字（飞书里粘贴成代码块的消息是 post 的 code_block，
+    SDK 转成文字时包一层 ```<语言>\n…\n```，12-10 真机）。提示词中间的代码块不动。和 bridge 的 direct-gen.ts 一致。"""
+    t = re.sub(r"^(?:@\S+\s*)+", "", text or "").strip()
+    m = _WHOLE_FENCE.match(t)
+    if m and "```" not in m.group(1):
+        t = m.group(1).strip()
+    return t
 
 
 def _command(text: str):

@@ -32,6 +32,24 @@ class ParseTest(TicketdTestCase):
                      "生图片 一只猫", "/视频没空格", "", "   "):
             self.assertIsNone(P(text), text)
 
+    def test_whole_message_in_a_code_block(self):
+        """飞书里粘贴成代码块的消息（post 的 code_block），SDK 转成文字时包一层 ```<语言>\n…\n```（12-10 真机）。"""
+        raw = "```PLAIN_TEXT\n/图 一只橘猫趴在窗台上，逆光，35mm 胶片质感\n\n```"
+        r = P(raw)
+        self.assertIsNotNone(r)
+        self.assertEqual((r["kind"], r["prompt"]), ("image", "一只橘猫趴在窗台上，逆光，35mm 胶片质感"))
+        self.assertEqual(P("```\n/视频 雨夜霓虹街道，一个人撑伞走过\n```")["prompt"], "雨夜霓虹街道，一个人撑伞走过")
+        self.assertEqual(P("\n```PLAIN_TEXT\n/配音 雨声\n```\n")["kind"], "audio")   # SDK 会在前后加换行
+        self.assertEqual(P("@机器人 ```PLAIN_TEXT\n/图 猫\n```")["prompt"], "猫")
+
+    def test_code_block_inside_prompt_is_kept(self):
+        r = P("/图 一张海报，上面写着：\n```\nHELLO\n```")
+        self.assertEqual(r["prompt"], "一张海报，上面写着：\n```\nHELLO\n```")
+
+    def test_code_block_without_command_is_not_direct(self):
+        self.assertIsNone(P("```python\nprint(1)\n```"))
+        self.assertIsNone(P("```PLAIN_TEXT\n帮我看看这段\n```"))
+
     def test_leading_mention_is_stripped(self):
         self.assertEqual(P("@机器人 /图 一只猫")["prompt"], "一只猫")
 
