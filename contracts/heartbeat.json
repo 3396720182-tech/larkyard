@@ -83,5 +83,21 @@
       "accepts": "控制台认识的可选部分（P1-3）",
       "direct": "主人是不是直出：true 才开，没有或不是 true 都关（direct-gen）"
     }
+  },
+  "model_ids": {
+    "comment": "别名 → 方舟带日期的模型 ID（网关只收带日期的 ID）。开源 ticketd/direct.py ARK_IDS、控制台 console/gateway/prices.py SEED_MODELS 都按这一份；只增不删不升版本",
+    "ids": {
+      "seed-audio-1.5": "doubao-seed-audio-1-5-261128",
+      "seedance-2.0": "doubao-seedance-2-0-260128",
+      "seedance-2.0-fast": "doubao-seedance-2-0-fast-260128",
+      "seedance-2.0-mini": "doubao-seedance-2-0-mini-260615",
+      "seedance-2.5": "doubao-seedance-2-5-260628",
+      "seedance-2.5-flash": "doubao-seedance-2-5-flash-261115",
+      "seedream-4.5": "doubao-seedream-4-5-251128",
+      "seedream-5.0-flash": "doubao-seedream-5-0-flash-260915",
+      "seedream-5.0-lite": "doubao-seedream-5-0-260128",
+      "seedream-5.0-pro": "doubao-seedream-5-0-pro-260628",
+      "seedream-5.5": "doubao-seedream-5-5-261028"
+    }
   }
 }

@@ -154,6 +154,11 @@ class HeartbeatContractTest(TicketdTestCase):
         read = set(re.findall(r"resp\.get\(\"([a-z_]+)\"\)", src))
         self.assertLessEqual(read, set(self.c["response"]["fields"]), read - set(self.c["response"]["fields"]))
 
+    def test_model_ids(self):
+        """直出发给网关的带日期模型 ID 和契约一致（控制台的价目表也对照这一份）。"""
+        from ticketd import direct
+        self.assertEqual(direct.ARK_IDS, self.c["model_ids"]["ids"])
+
     def test_heartbeat_schema_version(self):
         from ticketd import console
         self.assertEqual(console.build_heartbeat(self.con)["schema"], self.c["heartbeat_schema"])
