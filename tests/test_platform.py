@@ -2,6 +2,7 @@
 平台分支都点名，Windows 上没实现的抛 UnsupportedPlatform，不悄悄走 macOS / Linux 的路；POSIX 调用只在 host.py。"""
 from __future__ import annotations
 
+import json
 import os
 import re
 import signal
@@ -48,13 +49,13 @@ class SystemTest(TicketdTestCase):
 
 
 class WindowsNotImplementedTest(TicketdTestCase):
-    """Windows 上还没实现的地方：抛错，不返回 macOS / Linux 的结果。"""
+    """Windows 上不走 POSIX 那套的地方：要么有自己的实现，要么抛错，绝不返回 macOS / Linux 的结果。
+    （bridge 服务、进程扫描、进程组在 Windows 上分别由计划任务 winbridge / winsvc 和作业对象 procs.spawn 负责。）"""
 
     def test_host_paths(self):
         with WIN:
-            for fn in (host.shared_tmp, host.lark_cli_data_dir):
-                with self.assertRaises(host.UnsupportedPlatform, msg=fn.__name__):
-                    fn()
+            self.assertEqual(host.shared_tmp(), "")         # Windows 没有共享的 /tmp
+            self.assertNotIn("Library", host.lark_cli_data_dir())  # 凭据在注册表里，不是 macOS 的目录
 
     def test_bridge_service_files(self):
         from ticketd import bridge
@@ -71,21 +72,23 @@ class WindowsNotImplementedTest(TicketdTestCase):
 
     def test_process_table(self):
         from ticketd import procs
-        with WIN:
-            for fn in (procs.command_line, procs.is_gone):
-                with self.assertRaises(host.UnsupportedPlatform, msg=fn.__name__):
-                    fn(os.getpid())
+        from unittest import mock as _m
+        with WIN, _m.patch.object(procs.subprocess, "run", side_effect=AssertionError("Windows 不该跑 ps")):
+            procs.command_line(os.getpid())  # winapi 的实现；不在真 Windows 上时返回空串
             self.assertEqual(procs.tree(os.getpid()), [])  # tree 约定永不抛异常：拿不到进程表就是空
             with self.assertRaises(host.UnsupportedPlatform):
                 procs.scan(str(self.tmp))
             with self.assertRaises(host.UnsupportedPlatform):
                 procs.cwd_within([os.getpid()], str(self.tmp))
 
+    def test_file_lock_follows_the_real_host(self):
+        """锁用哪套系统接口看本机真实环境：在 macOS / Linux 上模拟 Windows 的测试照样能拿锁（不去 import msvcrt）。"""
+        with WIN, open(self.tmp / "lk", "w") as f:
+            self.assertTrue(host.file_lock(f, blocking=False))
+            host.file_unlock(f)
+
     def test_posix_helpers(self):
         with WIN:
-            with tempfile.TemporaryFile() as f:
-                with self.assertRaises(host.UnsupportedPlatform):
-                    host.file_lock(f)
             with self.assertRaises(host.UnsupportedPlatform):
                 host.kill_group(os.getpid(), 0)
             with self.assertRaises(host.UnsupportedPlatform):
@@ -95,10 +98,9 @@ class WindowsNotImplementedTest(TicketdTestCase):
         from ticketd import perms
         wd = str(self.tmp / "work")
         os.makedirs(wd)
-        with WIN, mock.patch.object(host, "shared_tmp", lambda: "/tmp"), \
-                mock.patch.object(host, "lark_cli_data_dir", lambda: str(self.tmp / "lark-cli")):
+        with WIN:
             s = perms.build_settings(wd, [])
-        self.assertNotIn("allowMachLookup", s["sandbox"]["network"])
+        self.assertNotIn("allowMachLookup", json.dumps(s))  # macOS 专有的规则不出现在 Windows 的设置里
 
 
 class PosixHelpersTest(TicketdTestCase):

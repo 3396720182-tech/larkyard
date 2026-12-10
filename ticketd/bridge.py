@@ -1044,7 +1044,16 @@ def status_lines(profile: str = "") -> list:
     return lines
 
 
+def bundled_supported() -> bool:
+    """打包的 bridge（受管服务、空闲换新、每天的重启窗口）只在 macOS / Linux 上有。原生 Windows 第一版还用 npm 装的
+    上游 lark-channel-bridge，它自己管服务（spec §3.2「调整（2026-11-29）」）。"""
+    return not host.is_windows()
+
+
 def doctor_line(profile: str = "") -> str:
+    if not bundled_supported():
+        return ("ℹ️ bridge：原生 Windows 用 npm 装的 lark-channel-bridge（自己管服务，lark-channel-bridge status 查看）；"
+                "Larkyard 打包的 bridge 还不支持 Windows")
     profile = profile_name(profile)
     sf = bridge_service_file(profile)
     if not sf.exists():

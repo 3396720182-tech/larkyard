@@ -8,7 +8,7 @@ import time
 import traceback
 from typing import Optional
 
-from . import bridgeidle, card, config, console, db, host, metrics, outbox, prune, telemetry, update, userauth
+from . import bridgeidle, card, config, console, db, host, metrics, outbox, prune, telemetry, update, userauth, winbridge
 from .scheduler import Scheduler
 
 ALERT_INTERVAL = 600.0
@@ -274,6 +274,11 @@ def _sync_workspace() -> None:
         print("ticketd: 主会话约定已换成本版模板（旧的备份在 %s）" % bak, flush=True)
 
 
+def stop_request_path():
+    """Windows 上请求守护进程正常停机的文件（见 main）。"""
+    return config.db_dir() / "daemon.stop"
+
+
 def main(argv=None) -> int:
     config.db_dir().mkdir(parents=True, exist_ok=True)
     lock_file = open(config.db_dir() / "daemon.lock", "w")  # 整个运行期间保持打开
@@ -295,17 +300,30 @@ def main(argv=None) -> int:
 
     signal.signal(signal.SIGTERM, handle)
     signal.signal(signal.SIGINT, handle)
+    if hasattr(signal, "SIGBREAK"):
+        signal.signal(signal.SIGBREAK, handle)  # Windows：控制台里按 Ctrl+Break
+    stop_file = stop_request_path()
+    if host.is_windows():
+        # Windows 没有可投递给别的进程的 SIGTERM：停服务（scripts/windows/*.ps1、winsvc）写这个文件，
+        # 守护进程每轮看一眼，按和收到停机信号一样的流程退出（spec §3.2）
+        try:
+            stop_file.unlink()
+        except OSError:
+            pass
     throttle = _ErrorThrottle()
     media = MediaLane()
     updater = update.Updater(con)  # 没配置更新源时不发请求；切回后的私信、试用期确认在这里
     beat = console.Heartbeat()  # 没入网时只看一眼 ~/.ticketd/console/，不发请求；入网后每 5 分钟在后台线程报一次
     auth = userauth.Lane()  # 飞书用户身份：定时查、缺授权时私信授权链接、授权后补发文档，都在后台线程里做
     swap = bridgeidle.Lane()  # 新版本带的 bridge 待生效时，bridge 空闲就在后台线程里换上（每 5 分钟看一次日志）
+    wintask = winbridge.Lane()  # 原生 Windows：bridge 的计划任务别被系统 72 小时后停掉（启动时、之后每 30 分钟查一次，T0119）
     pruner = prune.Pruner()  # 启动满 10 分钟后、之后每天一次清理旧的过程记录（TICKETD_RETENTION_DAYS，0 = 关）
     _sync_workspace()
     print("ticketd started", flush=True)
     code = 0
     while not stop["flag"]:
+        if host.is_windows() and stop_file.exists():
+            break
         media.ensure()
         # 每轮开头就刷新「活着」的标记（T0144）：睡醒、或上一轮卡在飞书网络上超过 1 分钟后，这一轮的控制台心跳、
         # 更新自检读到的都是刚刷新的时间，不会自报「守护进程没在运行」。轮末那次照留：这一轮本身走得慢时，
@@ -321,6 +339,7 @@ def main(argv=None) -> int:
         _guarded(throttle, "console", beat.tick)
         _guarded(throttle, "userauth", lambda: auth.tick(con))
         _guarded(throttle, "bridge", lambda: swap.tick(hold=sched.update_hold))
+        _guarded(throttle, "wintask", wintask.tick)  # 不是 Windows 时什么都不做
         _beat()
         restart = {"go": False}
 

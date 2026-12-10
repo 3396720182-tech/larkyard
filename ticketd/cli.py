@@ -6,7 +6,7 @@ import sys
 import time
 from pathlib import Path
 
-from . import card, config, core, db, executors, metrics, safefs, templates, usage, worker
+from . import card, config, core, db, executors, host, metrics, safefs, templates, usage, worker
 
 HEARTBEAT_STALE = 60
 
@@ -522,10 +522,20 @@ def _workspace_drift() -> list:
     if st == "old":
         if workspace.auto_sync():
             return ["⚠️ 主会话约定（%s）是没改过的旧版模板：守护进程下次启动时自动换成新版（先备份）" % live]
-        return ["⚠️ 主会话约定（%s）是没改过的旧版模板：执行 scripts/setup-workspace.sh %s --force 换成新版（会先备份）"
-                % (live, live.parent)]
+        return ["⚠️ 主会话约定（%s）是没改过的旧版模板：执行 %s 换成新版（会先备份）"
+                % (live, _sync_workspace_cmd(live.parent))]
     return ["❌ 主会话约定（%s）和本仓库的模板不一致，可能落后了：确认没有手改的内容后，执行 "
-            "scripts/setup-workspace.sh %s --force 同步（会先备份）" % (live, live.parent)]
+            "%s 同步（会先备份）" % (live, _sync_workspace_cmd(live.parent))]
+
+
+def _sync_workspace_cmd(ws: Path) -> str:
+    """重新生成主会话约定的命令。原生 Windows 上要能在 PowerShell 里直接粘贴执行：经 Git Bash 跑脚本。"""
+    from . import workspace
+    script = "%s/scripts/setup-workspace.sh" % workspace.root()
+    if host.is_windows():
+        bash = host.git_bash() or r"C:\Program Files\Git\bin\bash.exe"
+        return "& '%s' '%s' '%s' --force（在 PowerShell 里）" % (bash, script, Path(ws).as_posix())
+    return "%s %s --force" % ("scripts/setup-workspace.sh", ws)
 
 
 def _doctor_dm(con, timeout: float = 45.0):
@@ -565,11 +575,26 @@ def cmd_enroll(con, a) -> str:
             if a.url or a.code or a.release_key or a.backup_key or a.hostname:
                 raise core.TicketError("--leave 不带其他参数")
             return "\n".join(console.leave(con))
-        return "\n".join(console.enroll(con, a.url, a.code, a.release_key, a.backup_key, hostname=a.hostname))
+        lines = console.enroll(con, a.url, a.code, a.release_key, a.backup_key, hostname=a.hostname)
+        return "\n".join(lines + _windows_adopt_after_enroll(con, lines))
     except (PermissionError, ValueError, console.ConsoleError) as e:
         raise core.TicketError(e.text() if isinstance(e, console.ConsoleError) else str(e))
     except (KeyboardInterrupt, EOFError):
         raise core.TicketError("已取消")
+
+
+def _windows_adopt_after_enroll(con, lines: list) -> list:
+    """原生 Windows 的克隆装法入网成功后，接着切到受管安装（openspec windows-self-update D8）：控制台给的「先装、
+    再入网」两行也能切过去。切不了只说明原因，入网本身已经成功。"""
+    from . import update
+    if not host.is_windows() or not lines or not str(lines[0]).startswith("✅") or update.is_managed() \
+            or os.environ.get("LARKYARD_NO_ADOPT") == "1":
+        return []
+    from . import winadopt
+    try:
+        return ["", "切到自动更新："] + winadopt.adopt(con)
+    except winadopt.AdoptError as e:
+        return ["", "⚠️ 还没切到自动更新：%s。处理完重跑一次安装命令即可" % e]
 
 
 def cmd_console(con, a) -> str:
@@ -691,6 +716,17 @@ COMMANDS = {
 }
 
 
+# 原生 Windows：受管安装和自动更新已支持（openspec windows-self-update，ticket update 放开）；早期私有版的迁移和
+# 打包的 bridge 还没做
+_WIN_UPDATE = "（原生 Windows 暂不支持：重跑一行安装命令（README「安装 → Windows」）就会切到自动更新）"
+WINDOWS_UNSUPPORTED = {
+    "migrate": "ticket migrate" + _WIN_UPDATE,
+    "setup": "ticket setup（原生 Windows 用安装向导：在仓库目录里执行 py -3 -m ticketd.winsetup，或重跑一行安装命令）",
+    "bridge": "ticket bridge（原生 Windows 暂不支持：bridge 自己管服务，用 lark-channel-bridge status / start；"
+              "换了 PATH 要用 start，restart 不会更新启动脚本里的 PATH）",
+}
+
+
 def _check_project_result(workdir: str, archive: str) -> None:
     """属于项目的工单报 ready 前检查结果.md；档案读不了时只提示、不拦。"""
     from . import projects
@@ -726,6 +762,8 @@ def main(argv=None) -> int:
                 print("沙箱外执行的申请已登记（%s）。现在结束本轮：用户批准后 ticketd 会执行它，"
                       "退出码和输出会作为下一轮的输入交给你。" % run["path"])
             return 0
+        if args.cmd in WINDOWS_UNSUPPORTED and host.is_windows():
+            raise core.TicketError(WINDOWS_UNSUPPORTED[args.cmd])
         if args.cmd == "project" and args.action == "set" and spool:
             # worker 沙箱内：只登记申请，不开库；ticketd 收件时执行。项目目录沙箱里读得到：先查档案在不在，免得静默失败
             if args.name != "none":

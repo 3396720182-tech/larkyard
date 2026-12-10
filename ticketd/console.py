@@ -690,8 +690,9 @@ def enroll(con, url: str, code: str, release_fp: str, backup_fp: str, hostname: 
         lines.append("自动更新：本机配置了 TICKETD_UPDATE_URL，更新源仍以它为准（不是控制台）")
     why = update.disabled_reasons(probe=False)
     if why:
+        from . import host
         lines.append("自动更新：未启用：%s%s" % ("；".join(why), "" if not any("受管安装" in w for w in why)
-                                                   else "。要启用，执行 ticket update adopt"))
+                                                   or host.is_windows() else "。要启用，执行 ticket update adopt"))
     else:
         lines.append("自动更新：已启用（更新源 %s）" % update.source()[0])
     return lines
