@@ -73,6 +73,8 @@ plist / unit 中注入当前 bridge profile 的环境变量（`LARK_CHANNEL=1`�
 - **worker 沙箱（§6）**：Claude Code 和 Codex 在 Linux 上都用 bubblewrap。lark-cli 在 Linux 上不用系统钥匙串，凭据和主密钥是 `$LARKSUITE_CLI_DATA_DIR/lark-cli`（没设为 `~/.local/share/lark-cli`）里的文件，这个目录替代 `~/Library/Application Support/lark-cli` 进入 allowWrite 和 Codex 的可写根；`/tmp` 替代 `/private/tmp`；不写 `allowMachLookup`（mach 服务只有 macOS 有）。`failIfUnavailable` 保持开着：缺 bubblewrap / socat 时 worker 起不来，而不是裸跑。bubblewrap 绑定不存在的路径会让命令起不来，所以 Linux 上 lark-cli 目录、`$TMPDIR` 这类附带路径不存在时不写进 allowWrite / 可写根（工单目录和授权目录照写；macOS 不过滤）。Codex 的 `<grant>/.git` 可写根照旧按 `TICKETD_CODEX_GIT_WRITABLE` 加。
 - **还没实测（只有单测和 CI）**：bubblewrap 沙箱下 worker 的读写边界、Codex 在 Linux 上是否也把 `.git` 设为只读、worker 沙箱里 lark-cli 的只读操作、WSL2 关掉终端后发行版是否会被停掉。这些需要在真实 Linux / WSL2 上按 §9 V1 补测，结论写回 §6。
 
+**调整（2026-12-10，平台路线图 P2-2，openspec platform-enum）：平台枚举，未知平台拒。** 以前 `host.system()` 对 macOS、Linux 以外的平台原样返回 `sys.platform`，调用处大多写成「不是 Linux 就当 Mac」或「不是 Mac 就当 Linux」（bridge 14 处、procs 5 处、perms 4 处、host 2 处），在 Windows 上会悄悄去写 systemd 服务、用 `/private/tmp`，没有一处报错。现在 `host.system()` 只返回 `darwin` / `linux` / `windows`，其他平台抛 `host.UnsupportedPlatform`；每个平台分支都点名，没为当前平台实现的地方抛 `UnsupportedPlatform`（Windows 的实现在原生 Windows 分支里，变基时填进来）。POSIX 专有的系统调用收进 host：`file_lock` / `file_unlock`（守护进程单例锁、bridge 重启锁、迁移时探锁、统计发送锁）、`fd_path`（发件箱从 fd 取真实路径）、`spawn_group_kwargs` / `kill_group`（worker、压缩轮、沙箱外执行的进程组）。`launcher.py` 按设计不导入 ticketd 包，是例外。`tests/test_platform.py` 静态检查：除 `host.py`、`launcher.py` 外不出现 `sys.platform`、`import fcntl`、`os.killpg`、`os.fork`、`start_new_session=True`，任何地方不出现「不是 Linux 就当 Mac」。macOS 和 Linux 上的行为不变。
+
 ## 4. 数据模型
 
 ```sql

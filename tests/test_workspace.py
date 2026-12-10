@@ -111,7 +111,7 @@ class WorkspaceSyncTest(TicketdTestCase):
                 with mock.patch.object(host, "system", return_value=name):
                     self.assertFalse(workspace.auto_sync())
                     self.assertIsNone(workspace.sync())
-            for name in ("windows", "win32"):   # 原生 Windows 分支映射成 windows；main 上是 sys.platform 原样
+            for name in ("windows",):   # host.system() 只有三个值（平台路线图 P2-2）
                 with mock.patch.object(host, "system", return_value=name):
                     self.assertTrue(workspace.auto_sync())
                     self.assertIn("守护进程下次启动时自动换成新版", cli._workspace_drift()[0])
