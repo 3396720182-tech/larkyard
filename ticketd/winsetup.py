@@ -23,7 +23,7 @@ import sys
 from pathlib import Path
 from typing import Optional
 
-from . import bridge, config, host, setup, wininstall, worker
+from . import bridge, config, host, setup, winbridge, wininstall, worker
 
 REPO = Path(__file__).resolve().parent.parent
 DEFAULT_WORKSPACE = "~/larkyard-workspace"
@@ -283,6 +283,20 @@ class WinSetup:
         p = self._run(["lark-channel-bridge", "start", "--profile", profile], interactive=True, env=env)
         if p.returncode != 0:
             self.warn("bridge 没启动成功（退出码 %s）：看 %s" % (p.returncode, bridge.daemon_logs(profile)[1]))
+            return
+        # T0119：bridge start 刚用 schtasks 命令行重建了计划任务，带着「72 小时后停止、拔电即停」的默认设置，马上改掉
+        try:
+            # restart：bridge 刚启动的这一轮还带着旧设置的 72 小时限制，改完重启一次才算数
+            r = winbridge.heal(profile, run=lambda argv: self._run(argv, timeout=winbridge.TIMEOUT), restart=True)
+        except winbridge.HealError as e:
+            self.warn("bridge 的计划任务没改成不限时长（%s）：bridge 连续开 3 天或拔电后可能会被系统停掉" % e)
+            return
+        if r == "missing":
+            self.warn("没找到 bridge 的计划任务 %s：没法把它改成不限时长，bridge 连续开 3 天后可能会被系统停掉"
+                      % winbridge.task_name(profile))
+        elif r.startswith("fixed"):
+            self.t.say("   bridge 的计划任务已改成不限时长、用电池也跑（系统默认 3 天后会停掉它）%s"
+                       % ("，并已重启 bridge" if r != "fixed" else ""))
 
     def step_owner(self, profile: str) -> Optional[str]:
         given = (os.environ.get("LARKYARD_OWNER") or "").strip()

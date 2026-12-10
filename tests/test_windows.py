@@ -418,6 +418,7 @@ class WindowsBranchTest(TicketdTestCase):
                 mock.patch.object(daemon, "_sync_workspace", lambda: None), \
                 mock.patch.object(daemon.MediaLane, "ensure", lambda self_: None), \
                 mock.patch.object(daemon.console.Heartbeat, "tick", lambda self_: None), \
+                mock.patch.object(daemon.winbridge.Lane, "tick", lambda self_: None), \
                 mock.patch("sys.stdout"):
             self.assertEqual(daemon.main([]), 0)
         self.assertEqual(calls["n"], 2)

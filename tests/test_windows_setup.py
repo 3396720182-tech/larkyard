@@ -29,10 +29,11 @@ def off_windows():
 class FakeRunner:
     """记下每条命令；按命令决定输出，必要时改文件（扫码建 profile）。"""
 
-    def __init__(self, case, logged_in=(False, True), sandbox=None, create_ok=True, srt_rc=0):
+    def __init__(self, case, logged_in=(False, True), sandbox=None, create_ok=True, srt_rc=0, task="fixed-restarted", start_rc=0):
         self.case, self.calls = case, []
         self.logged_in = list(logged_in)
         self.sandbox, self.create_ok, self.srt_rc = sandbox, create_ok, srt_rc
+        self.task, self.start_rc = task, start_rc  # bridge 计划任务的检查结果（winbridge.heal 的输出）、bridge start 的退出码
 
     def names(self):
         return [" ".join(str(a) for a in c[0][:3]) for c in self.calls]
@@ -50,6 +51,10 @@ class FakeRunner:
             rc = self.srt_rc
         elif argv[:3] == ["lark-channel-bridge", "profile", "create"] and self.create_ok:
             self.case.write_profile(argv[3], argv[argv.index("--workspace") + 1])
+        elif argv[:2] == ["lark-channel-bridge", "start"]:
+            rc = self.start_rc
+        elif argv[0] == "powershell" and "LarkChannelBridge.Bot." in argv[-1]:
+            out, rc = (self.task, 0) if self.task else ("", 1)
         return subprocess.CompletedProcess(argv, rc, out, "")
 
 
@@ -157,6 +162,40 @@ class WinSetupTest(TicketdTestCase):
         self.assertIn("lark-channel-bridge start --profile", joined)  # 每次都 start：更新后 PATH 也跟着刷新
         self.assertEqual(self.installed, [True])
         self.assertIn("已有 TICKETD_OWNER", out)
+
+    def test_bridge_task_is_healed_right_after_bridge_start(self):
+        # T0119：bridge start 用 schtasks 命令行重建计划任务（72 小时后被系统停掉、拔电即停），紧接着改掉
+        os.environ["LARKYARD_OWNER"] = "ou_owner"
+        r = FakeRunner(self)
+        rc, out, ws = self.run_setup(r)
+        self.assertEqual(rc, 0, out)
+        names = r.names()
+        start = next(i for i, n in enumerate(names) if n.startswith("lark-channel-bridge start"))
+        self.assertTrue(names[start + 1].startswith("powershell -NoProfile -NonInteractive"), names)
+        script = r.calls[start + 1][0][-1]
+        self.assertIn("'LarkChannelBridge.Bot.claude'", script)
+        self.assertIn("if ($fix -and $true -and", script)  # 刚启动的这一轮还带着 72 小时的限制：改完要重启
+        self.assertIn("不限时长", out)
+        self.assertIn("已重启 bridge", out)
+
+    def test_bridge_task_missing_after_start_is_a_warning(self):
+        os.environ["LARKYARD_OWNER"] = "ou_owner"
+        rc, out, ws = self.run_setup(FakeRunner(self, task="missing"))
+        self.assertEqual(rc, 1, out)
+        self.assertTrue(any("LarkChannelBridge.Bot.claude" in w for w in ws.warnings), ws.warnings)
+
+    def test_bridge_task_heal_failure_is_a_warning(self):
+        os.environ["LARKYARD_OWNER"] = "ou_owner"
+        rc, out, ws = self.run_setup(FakeRunner(self, task=""))
+        self.assertEqual(rc, 1, out)
+        self.assertTrue(any("3 天" in w for w in ws.warnings), ws.warnings)
+
+    def test_bridge_task_untouched_when_bridge_start_failed(self):
+        os.environ["LARKYARD_OWNER"] = "ou_owner"
+        r = FakeRunner(self, start_rc=1)
+        rc, out, ws = self.run_setup(r)
+        self.assertFalse(any(n.startswith("powershell") for n in r.names()), r.names())
+        self.assertTrue(any("bridge 没启动成功" in w for w in ws.warnings), ws.warnings)
 
     def test_sandbox_install_failure_is_a_warning(self):
         os.environ["LARKYARD_OWNER"] = "ou_owner"
