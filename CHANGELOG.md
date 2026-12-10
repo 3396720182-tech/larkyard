@@ -1,6 +1,6 @@
 # Changelog
 
-## 未发布
+## 0.3.24 — 2026-12-10
 
 - 开发者：平台判断改成明确的三个值（macOS / Linux / Windows），不认识的平台直接报错，不再悄悄按 macOS 或 Linux 处理；文件锁、进程组这类系统调用收进 `ticketd/host.py`（平台路线图 P2-2，原生 Windows 的前置）。macOS 和 Linux 上没有任何行为变化。
 - 原生 Windows 自动更新（T0118）：Windows 并进主线，和 macOS 用同一个签名包、同一个版本号。入网控制台的 Windows 电脑上服务跑控制台发的签名包（`~/.ticketd/app/current`，目录联接点），新版本在空闲时自动换上，起不来自动切回上一版、私信主人、不再装它；合盖睡眠不算进试用期，试用期里关机（含快速启动）第二天会再给一次试用期。已经装好、还在从仓库运行的电脑：**这个版本发出后重跑一次一行安装命令**就切过去，之后不用再重跑；切换失败自动退回原来的装法，`ticket update adopt --undo` 也能手动退回。一行安装改为指向 `main`（旧的分支地址照样能用），可以带控制台给的入网参数（`$env:LARKYARD_ENROLL='...';`），装好、入网、切到自动更新一次完成；`ticket enroll` 在 Windows 上入网成功后也会接着切。`ticket update` 在 Windows 上可用；`ticket doctor` 在 Windows 上给的「同步主会话约定」命令能直接在 PowerShell 里执行。Windows 仍用 npm 上的 bridge，它不随版本更新。见 `docs/spec.md` §3.2、§11「调整（Windows）」。
