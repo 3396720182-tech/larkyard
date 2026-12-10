@@ -689,6 +689,14 @@ worker 判断靠环境变量，worker 去掉变量再用伪终端可以发起 `e
 **没实测的**（单测和临时 HOME 全流程只用了替身）：真实租户上的扫码建应用、bot 身份查应用所有者、真实 launchd 下的 bridge 重启和在线确认、Linux 上的整套服务。
 
 
+### 13.v 直出（2026-12-10，用户调研，openspec direct-gen；控制台 direct-gen-console）
+
+用户调研：专业导演发的提示词已经是考量过的，中转层（主会话判断、派单、worker 读技能、导演优化器、质检）对他们是负担；而且慢——实测 Seedance 生 5 秒视频，方舟排队加生成中位 165 秒，我们整个工单流程要 10～20 分钟，多出来的都在智能体环节。
+
+- **谁**：管理员在控制台给人开「直出（不经中转层）」（要同时有「生图生视频」），心跳响应带 `direct: true`，ticketd 记 kv `console.direct`；响应里没有这个字段（旧控制台）就是关。
+- **什么消息**：发送人是这台电脑的主人，正文（去掉开头的 @）以 `/图` `/生图` `生图` `生成图片` `画：` / `/视频` `/生视频` `生视频` `生成视频` / `/配音` `/音频` `/音效` `/配乐` `配音` `生成音频` 开头、后面跟冒号或空白和提示词。「画」后面必须跟冒号。其他一律照旧交给主会话。
+- **怎么走**：bridge 在工单快速通道之前调 `ticket direct`（附件先下到本机传路径）；ticketd 接了就退出码 0，不接 1。参数只在提示词首尾认（模型、`16:9` 这类比例、`5秒` / `5s`、`480p` / `720p` / `1080p`、`x4` / `4张`），其余文字原样作为 `prompt`。默认：图 Seedream 5.5 · 1:1 · 1 张；视频 Seedance 2.5 · 16:9 · 5 秒 · 480p；音频 Seed-Audio 1.5。图、音频同步调网关（网关令牌 `lyg_`，按设备主人记账），视频建任务后由守护进程的直出通道轮询（10 秒起 ×1.3、最多 30 秒），请求键（`Idempotency-Key`）先落库，重启后接着查、不重复提交。结果经发件箱（系统行 `_ticketd`）回在原消息下面；文件在 `~/.ticketd/direct/<消息号>/`，发送时和工单目录同一套检查。失败原样告诉用户，不重试、不改写。记录在 `direct_jobs`（db.STEPS 第 2 步）。worker 里调 `ticket direct` 一律拒绝。
+
 ### 13.w 共享契约（2026-12-09，平台路线图 P1-1，openspec add-shared-contracts）
 
 ticketd 读 bridge 日志、控制台校验 ticketd 的心跳，以前两边各写一份常量，没有测试对照：bridge 改了事件名，ticketd 的单测照样过（用的是自己造的日志行）；心跳枚举只有更新代号有对照，而且在控制台没设 `LARKYARD_SRC` 时跳过。现在仓库根目录 `contracts/` 放两份 JSON：`bridge-log.json`（在线、启动、算活动的 phase、噪音、并发池、快速通道、主会话成本、认主人读的事件和字段）和 `heartbeat.json`（心跳 schema、更新代号、出错记录环节和代号格式、用量类别、采集清单版本和比较规则）。运行时不读它们，常量照旧在代码里；`tests/test_contracts.py` 对照 ticketd 的常量，`bridge/tests/unit/contracts/bridge-log.test.ts` 扫 `bridge/src` 确认契约里的事件有人发、字段带着，控制台按 `heartbeat.json` 对照自己的校验。`ticketd/telemetry_schema.json` 本来就是两边共用一份，留在原处，`contracts/README.md` 里列出。

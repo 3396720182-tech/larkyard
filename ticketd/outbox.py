@@ -559,6 +559,41 @@ def send_video(reply_to: str, video: str, workdir: Optional[str], idem: str) -> 
         return _run_lark(cmd, cwd=d, timeout=VIDEO_TIMEOUT)
 
 
+def _direct_media(media: str) -> bool:
+    """直出的发件箱行（openspec direct-gen）：media_json 是 {"image": 路径} 或 {"file": 路径}，或者
+    系统行（_ticketd）上的 {"video": 路径}。路径都在 ~/.ticketd/direct/ 下。"""
+    try:
+        m = json.loads(media)
+    except ValueError:
+        return False
+    return isinstance(m, dict) and bool(m.get("image") or m.get("file") or (m.get("video") and m.get("direct")))
+
+
+def _send_direct_media(r, m: dict, idem: str) -> Tuple[bool, str, bool]:
+    """回复一张图 / 一个文件 / 一段视频（直出）。只认直出目录里的普通文件（和工单目录同一套检查：不跟随链接、
+    不认硬链接），复制成固定 ASCII 名交给 lark-cli（它只接受 cwd 下的相对路径）。本地检查不过算永久失败。"""
+    from . import direct
+    root = str(direct.workdir())
+    kind = "image" if m.get("image") else "file" if m.get("file") else "video"
+    path = m.get(kind)
+    limit = MAX_VIDEO_BYTES if kind != "image" else MAX_IMAGE_BYTES
+    try:
+        data = _read_workdir_file(path, root, limit)
+        if kind == "video" and not _is_mp4(data):
+            raise OSError("文件头不是 mp4")
+    except OSError as e:
+        return False, "直出结果不能发送（%s）：%s" % (path, e), True
+    ext = os.path.splitext(path)[1].lower() or {"image": ".png", "file": ".bin", "video": ".mp4"}[kind]
+    with tempfile.TemporaryDirectory(prefix="ticketd-direct-") as d:
+        name = kind + ext
+        with open(os.path.join(d, name), "wb") as f:
+            f.write(data)
+        cmd = [config.lark_bin()] + _target_args(r["reply_to"]) + ["--idempotency-key", idem]
+        # 视频不另做封面：退成文件消息，飞书里同样能点开预览（工单的视频有 worker 截的封面，直出没有）
+        cmd += ["--image" if kind == "image" else "--file", "./" + name]
+        return _run_lark(cmd, cwd=d, timeout=VIDEO_TIMEOUT if kind != "image" else 60)
+
+
 def _run_lark(cmd, field: str = "message_id", cwd: Optional[str] = None, timeout: float = 30) -> Tuple[bool, str, bool]:
     try:
         p = subprocess.run(host.argv(cmd), capture_output=True, text=True, encoding="utf-8", errors="replace",
@@ -601,6 +636,8 @@ def _send_row(r, sender, card_sender, con, video_sender=None, card_patcher=None,
         _metric(con, r["ticket_id"], "delivery", "fallback_text")
         con.execute("UPDATE outbox SET media_json='' WHERE id=?", (r["id"],))
         media = ""
+    if media and _direct_media(media):
+        return _send_direct_media(r, json.loads(media), idem)
     if media:
         t = con.execute("SELECT workdir FROM tickets WHERE id=?", (r["ticket_id"],)).fetchone()
         video, wd = json.loads(media)["video"], t["workdir"] if t else None

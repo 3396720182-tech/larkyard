@@ -148,6 +148,12 @@ STEPS = [
      "CREATE INDEX IF NOT EXISTS ix_outbox_ticket ON outbox(ticket_id)",
      "CREATE INDEX IF NOT EXISTS ix_events_ticket_kind ON events(ticket_id, kind)",
      "CREATE INDEX IF NOT EXISTS ix_events_kind ON events(kind)"),
+    # 第 2 步：直出（openspec direct-gen）。同一条消息只直出一次由 direct.accept 在写事务里查（规则不许 UNIQUE）
+    ("CREATE TABLE IF NOT EXISTS direct_jobs(id INTEGER PRIMARY KEY AUTOINCREMENT, message_id TEXT NOT NULL,"
+     " chat_id TEXT NOT NULL, kind TEXT NOT NULL, model TEXT NOT NULL, params_json TEXT NOT NULL, prompt TEXT NOT NULL,"
+     " idem TEXT, task_id TEXT, status TEXT NOT NULL, error TEXT, created_at REAL NOT NULL, finished_at REAL)",
+     "CREATE INDEX IF NOT EXISTS ix_direct_jobs_message ON direct_jobs(message_id)",
+     "CREATE INDEX IF NOT EXISTS ix_direct_jobs_status ON direct_jobs(kind, status)"),
 ]
 
 # 「这份库至少要第几步的代码」，迁移时写进 kv['db.min_compatible']。钉死为 0：任何版本都能用这份库。

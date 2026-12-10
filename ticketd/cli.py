@@ -58,6 +58,14 @@ def build_parser() -> argparse.ArgumentParser:
     lk = sub.add_parser("lookup", help="按消息 id 查工单")
     lk.add_argument("--message", required=True)
 
+    dg = sub.add_parser("direct", help="直出（bridge 调）：被标记的人带指令的生成请求，原样交给网关（openspec direct-gen）")
+    dg.add_argument("--message", required=True)
+    dg.add_argument("--chat", required=True)
+    dg.add_argument("--sender", required=True)
+    dg.add_argument("--text")
+    dg.add_argument("--text-file")
+    dg.add_argument("--resource", action="append", default=[], help="消息附件在本机的路径（bridge 已下载）")
+
     r = sub.add_parser("report", help="worker 汇报")
     r.add_argument("--ticket", default=os.environ.get("TICKETD_TICKET"))
     r.add_argument("--status", required=True, choices=core.STATUSES)
@@ -241,6 +249,21 @@ def cmd_lookup(con, a) -> str:
     if not tid:
         raise LookupMiss()
     return tid
+
+
+def cmd_direct(con, a) -> str:
+    """接下就跑（图、音频等结果；视频建好任务就返回，守护进程接着查），返回空串（回执已经排进发件箱）；
+    不接退出码 1，什么都不写，bridge 照常交给主会话。"""
+    from . import direct
+    if os.environ.get("TICKETD_TICKET") or os.environ.get("TICKETD_SPOOL"):
+        raise LookupMiss()   # worker 里不直出：会花主人的额度、绕开工单的记账
+    text = _text(a, "text")
+    job = direct.accept(con, message_id=a.message, chat_id=a.chat, sender=a.sender, text=text,
+                        resources=a.resource)
+    if not job:
+        raise LookupMiss()
+    direct.run(con, job)
+    return ""
 
 
 def cmd_report(con, a) -> str:
@@ -708,7 +731,7 @@ def cmd_show(con, a) -> str:
 
 
 COMMANDS = {
-    "new": cmd_new, "send": cmd_send, "lookup": cmd_lookup, "report": cmd_report,
+    "new": cmd_new, "send": cmd_send, "lookup": cmd_lookup, "direct": cmd_direct, "report": cmd_report,
     "stop": cmd_stop, "hold": cmd_hold, "release": cmd_release, "restart": cmd_restart, "approve": cmd_approve, "grant": cmd_grant,
     "project": cmd_project, "ls": cmd_ls, "board": cmd_board, "hello": cmd_hello, "example": cmd_example, "show": cmd_show, "stats": cmd_stats, "doctor": cmd_doctor,
     "telemetry": cmd_telemetry, "update": cmd_update, "enroll": cmd_enroll, "console": cmd_console, "diag": cmd_diag,

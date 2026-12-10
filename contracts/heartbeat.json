@@ -73,5 +73,15 @@
     "problems_from": "c2",
     "usage_from": "c3",
     "compare": "c 后面的十进制整数（c10 比 c9 新），不按字符串比"
+  },
+  "response": {
+    "comment": "心跳响应里客户端读的字段（只读这些，其余忽略）",
+    "fields": {
+      "ok": "true 才算上报成功",
+      "next_in": "下一次心跳间隔（秒，300～570）",
+      "skills": "下发技能的摘要",
+      "accepts": "控制台认识的可选部分（P1-3）",
+      "direct": "主人是不是直出：true 才开，没有或不是 true 都关（direct-gen）"
+    }
   }
 }

@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import time
 from pathlib import Path
 
@@ -143,6 +144,15 @@ class HeartbeatContractTest(TicketdTestCase):
         self.assertIn("other", self.c["problem_steps"])
         self.assertIn("other", self.c["usage_cats"])
         self.assertEqual(ue["format"], self.c["problem_code_re"])
+
+    def test_response_fields(self):
+        """客户端读的响应字段都写在契约里（新加一个字段要先在契约里登记）。"""
+        import inspect
+        from ticketd import console
+        src = inspect.getsource(console.send_heartbeat) + inspect.getsource(console._remember_accepts) \
+            + inspect.getsource(console._remember_direct)
+        read = set(re.findall(r"resp\.get\(\"([a-z_]+)\"\)", src))
+        self.assertLessEqual(read, set(self.c["response"]["fields"]), read - set(self.c["response"]["fields"]))
 
     def test_heartbeat_schema_version(self):
         from ticketd import console

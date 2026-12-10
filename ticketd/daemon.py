@@ -8,7 +8,7 @@ import time
 import traceback
 from typing import Optional
 
-from . import bridgeidle, card, config, console, db, host, metrics, outbox, prune, telemetry, update, userauth, winbridge
+from . import bridgeidle, card, config, console, db, direct, host, metrics, outbox, prune, telemetry, update, userauth, winbridge
 from .scheduler import Scheduler
 
 ALERT_INTERVAL = 600.0
@@ -317,6 +317,7 @@ def main(argv=None) -> int:
     auth = userauth.Lane()  # 飞书用户身份：定时查、缺授权时私信授权链接、授权后补发文档，都在后台线程里做
     swap = bridgeidle.Lane()  # 新版本带的 bridge 待生效时，bridge 空闲就在后台线程里换上（每 5 分钟看一次日志）
     wintask = winbridge.Lane()  # 原生 Windows：bridge 的计划任务别被系统 72 小时后停掉（启动时、之后每 30 分钟查一次，T0119）
+    direct_videos = direct.VideoLane()  # 直出的视频任务：建好任务后在这里查进度、做完回送（openspec direct-gen）
     pruner = prune.Pruner()  # 启动满 10 分钟后、之后每天一次清理旧的过程记录（TICKETD_RETENTION_DAYS，0 = 关）
     _sync_workspace()
     print("ticketd started", flush=True)
@@ -335,6 +336,7 @@ def main(argv=None) -> int:
         _guarded(throttle, "flush", lambda: outbox.flush(con, lane=outbox.LANE_FAST))
         _guarded(throttle, "digest", lambda: metrics.maybe_digest(con))
         _guarded(throttle, "prune", lambda: pruner.tick(con))
+        _guarded(throttle, "direct", lambda: direct_videos.tick(con))
         _guarded(throttle, "telemetry", lambda: telemetry.maybe_send(con))  # 默认关闭；开启后每天一份，发送在单独线程
         _guarded(throttle, "console", beat.tick)
         _guarded(throttle, "userauth", lambda: auth.tick(con))
