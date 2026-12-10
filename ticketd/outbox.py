@@ -175,19 +175,11 @@ def _read_workdir_image(path: str, workdir: Optional[str]) -> bytes:
 
 
 def _fd_path(fd: int) -> Optional[str]:
-    """已打开文件的真实路径（macOS F_GETPATH / Linux /proc / Windows GetFinalPathNameByHandle）；拿不到返回 None。"""
-    if host.is_windows():
-        from . import winapi
-        return winapi.final_path(fd)
+    """已打开文件的真实路径；拿不到返回 None（实现在 host.fd_path，平台路线图 P2-2）。"""
+    from . import host
     try:
-        import fcntl
-        if hasattr(fcntl, "F_GETPATH"):
-            return os.fsdecode(fcntl.fcntl(fd, fcntl.F_GETPATH, bytes(1024)).split(b"\0", 1)[0])
-    except OSError:
-        return None
-    try:
-        return os.readlink("/proc/self/fd/%d" % fd)
-    except OSError:
+        return host.fd_path(fd)
+    except host.UnsupportedPlatform:
         return None
 
 
@@ -327,8 +319,9 @@ def _resolve_videos(card, workdir, ticket_id, drive_uploader=None, uploader=None
                         _clock() - start, _file_size(video, workdir))
             if ok:
                 if con is not None:
-                    from . import userauth
+                    from . import share, userauth
                     userauth.mark_ok(con)
+                    share.ensure(con, ticket_id, info)  # 群聊的单：视频也共享给本群（T0081）
                 url = info
                 # 上传前后各算一次哈希，一致才缓存：上传途中文件被改写时不把旧哈希记到新内容的链接上
                 if con is not None and digest and _video_digest(video, workdir) == digest:
@@ -669,6 +662,11 @@ def _send_row(r, sender, card_sender, con, video_sender=None, card_patcher=None,
         src = _doc_sources(con, r)
         card = templates.with_doc_failures(card, fails, src[0] if src else None)
         text += "".join("\n📄 %s 没能导入云文档：%s" % (name, reason) for name, _, reason in fails)
+    from . import share
+    unshared = share.failures(con, r["ticket_id"], links)
+    if unshared:  # 群聊的单没能共享给群的稿子：群友点按钮会打不开，写一行原因和怎么手动共享（T0081）
+        card = templates.with_share_failures(card, unshared)
+        text += "".join("\n👥 %s 没能自动共享给本群：%s" % (name, reason) for name, reason in unshared)
     if r["report_id"] is not None:
         from . import card as status_card  # card 依赖本模块的发送函数
         res = status_card.deliver(con, r["ticket_id"], card, patch=card_patcher)
@@ -742,15 +740,47 @@ def _doc_failures(con, r) -> list:
         return []
 
 
-def _ping(con, r, message_id: str) -> Optional[str]:
-    """结果覆盖到了状态卡上（编辑不推送提醒）：需要用户回答时返回要另推的一行提醒，否则 None。"""
+# 用户发起的输入（与 card._user_round 同一口径）：做完提醒的门槛从用户最近一次开口算起
+USER_INPUTS = ("assignment", "followup", "grant", "release", "fresh")
+
+
+def _done_ping_due(con, ticket_id: str, report_id: int, reported_at: float) -> bool:
+    """这份 ready / failed 汇报覆盖到卡上之后要不要推做完提醒（开关已开）。
+    从用户最近一次开口（派单、追问、授权、放开；只看汇报之前的）算到现在（结果送到的时刻）：
+    不到门槛不推，用户多半还在看。不用本轮的开始时间：排队、故障等待后重跑的轮次本身很短，但用户早已走开；
+    也不算到汇报时刻：传大视频、断网时结果可能晚很久才送到。算不出时宁可推，不漏。
+    同一次开口之后已经有过会推提醒的终态汇报（同一轮改口又交一份）：卡片再覆盖一次，不再推第二行。"""
+    marks = ",".join("?" * len(USER_INPUTS))
+    row = con.execute("SELECT MAX(created_at) AS at FROM inputs WHERE ticket_id=? AND kind IN (%s) AND created_at<=?"
+                      % marks, (ticket_id,) + USER_INPUTS + (reported_at,)).fetchone()
+    since = row["at"] if row and row["at"] is not None else None
+    if since is not None and db.now() - since < config.done_ping_after():
+        return False
+    earlier = con.execute(
+        "SELECT 1 FROM reports WHERE ticket_id=? AND id<? AND created_at>=? AND (status IN ('ready','failed','blocked')"
+        " OR (status NOT IN ('progress','dropped') AND TRIM(COALESCE(ask,''))<>'')) LIMIT 1",
+        (ticket_id, report_id, since or 0)).fetchone()
+    return earlier is None
+
+
+def _ping(con, r, message_id: str) -> Tuple[Optional[str], Optional[str]]:
+    """结果覆盖到了状态卡上（编辑不推送提醒）：返回（要另推的一行提醒, 回复哪条消息），不推时提醒为 None。
+    需要用户回答时一定推，回复用户最近一条消息（回复目标为 None，照旧）；做完 / 做不成（T0137）在开关打开、
+    且用户等了不短于门槛时推，回复在状态卡下面：聊天往下走了，点一下引用就回到结果。"""
     if r["report_id"] is None or not message_id:
-        return None
+        return None, None
     t = con.execute("SELECT card_message_id FROM tickets WHERE id=?", (r["ticket_id"],)).fetchone()
     if t is None or t["card_message_id"] != message_id:
-        return None  # 结果是作为新消息发出的，本身就有提醒
-    rep = con.execute("SELECT status, summary, ask FROM reports WHERE id=?", (r["report_id"],)).fetchone()
-    return templates.ping_message(r["ticket_id"], rep["status"], rep["summary"], rep["ask"]) if rep else None
+        return None, None  # 结果是作为新消息发出的，本身就有提醒
+    rep = con.execute("SELECT status, summary, ask, created_at FROM reports WHERE id=?",
+                      (r["report_id"],)).fetchone()
+    if not rep:
+        return None, None
+    done = (config.done_ping() and rep["status"] in templates.DONE_PING
+            and _done_ping_due(con, r["ticket_id"], r["report_id"], rep["created_at"]))
+    text = templates.ping_message(r["ticket_id"], rep["status"], rep["summary"], rep["ask"], done=done)
+    asks = bool((rep["ask"] or "").strip()) or rep["status"] == "blocked"
+    return text, (message_id if text and done and not asks else None)
 
 
 def _redirect_to_chat(con, r, info: str):
@@ -1059,14 +1089,14 @@ def _settle(con, r, ok: bool, info: str, permanent: bool, sender) -> bool:
                 _metric(con, r["ticket_id"], "delivery", "card_patched" if oncard else "sent")
             except Exception:
                 pass
-        ping = _ping(con, r, info)
+        ping, ping_to = _ping(con, r, info)
         with db.tx(con):
             con.execute("UPDATE outbox SET status='sent', attempts=?, sent_message_id=?, last_error=NULL"
                         " WHERE id=?", (attempts, info, r["id"]))
             if info:
                 con.execute("INSERT OR IGNORE INTO bindings VALUES(?,?)", (info, r["ticket_id"]))
             if ping:
-                core.enqueue_message(con, r["ticket_id"], ping)
+                core.enqueue_message(con, r["ticket_id"], ping, reply_to=ping_to)
     elif permanent:
         con.execute("UPDATE outbox SET status='dead', attempts=?, last_error=? WHERE id=?",
                     (attempts, info, r["id"]))

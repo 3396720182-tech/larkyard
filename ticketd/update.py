@@ -41,6 +41,8 @@ CODES = {
     "manual_rollback": "手工切回", "rekey": "已换钥", "rekey_invalid": "换钥清单无效", "pause_invalid": "暂停标记无效",
     "install_failed": "安装失败", "withdrawn": "待装版本被撤回",
     "stale_code": "已切换但还在跑旧代码",
+    # 控制台遇到不认识的代号时降成 other 存（心跳能力协商，P1-3）；客户端自己不记、不报，只为两边枚举一致
+    "other": "其他",
 }
 MANIFEST_LIMIT = 64 * 1024
 PACKAGE_LIMIT = 200 * 1024 * 1024
@@ -1268,8 +1270,10 @@ SERVICE_KEYS = ("TICKETD_HOME", "LARK_CHANNEL_HOME", "LARK_CHANNEL_PROFILE", "TI
 
 def service_file(label: str) -> Path:
     from . import host
-    if host.system() == "darwin":
+    if host.is_darwin():
         return Path.home() / "Library" / "LaunchAgents" / ("%s.plist" % label)
+    if not host.is_linux():
+        raise host.unsupported("ticketd 服务文件")
     xdg = os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
     return Path(xdg) / "systemd" / "user" / ("%s.service" % label)
 

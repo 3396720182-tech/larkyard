@@ -55,6 +55,18 @@ class DaemonTest(TicketdTestCase):
         for key in ("larkyard:gen-image", "LARKYARD_GATEWAY_STATE", "not_enrolled", "诊断包", "不要自己找 key"):
             self.assertIn(key, text)
 
+    def test_worker_prompt_checks_plugin_dir_before_saying_not_installed(self):
+        # T0123：worker 只在 ~/.claude/skills、~/.claude/plugins 里找，没找到就误报「还没装上」，害同事去发诊断包
+        text = (REPO / "prompts" / "worker.md").read_text(encoding="utf-8")
+        sec = text.split("## 生图、生视频", 1)[1].split("\n## ", 1)[0]
+        self.assertIn("$LARKYARD_SKILLS_DIR/skills/gen-image/SKILL.md", sec)
+        self.assertIn("两处都没有", sec)
+        self.assertIn("pending", sec, "「其余情况」要点名 pending，不能把空值也算进去")
+        self.assertIn("为空", sec)
+        self.assertIn("「本技能目录」就是 `$LARKYARD_SKILLS_DIR/skills/gen-image`", sec)
+        codex = (REPO / "prompts" / "worker.codex.md").read_text(encoding="utf-8")
+        self.assertIn("larkyard:gen-image", codex, "Codex 不加载插件，要另说，不能让它照「为空」分支叫人 10 分钟后再试")
+
     def test_second_daemon_refuses_to_start(self):
         a = subprocess.Popen([str(REPO / "bin" / "ticketd")], env=dict(os.environ),
                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT)

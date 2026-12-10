@@ -80,6 +80,19 @@ elif args[:2] == ["drive", "+upload"]:  # 云空间上传：只回 file_token（
         with log.open("a", encoding="utf-8") as f:
             f.write(json.dumps(["drive-upload-finished"]) + "\n")
     print(json.dumps({"ok": True, "identity": "user", "data": {"file_token": "boxcn_fake_%d" % count}}, indent=2))
+elif args[:3] == ["im", "chats", "get"]:  # 群信息（T0081）：FAKE_LARK_CHAT_MODE 是 group / topic / p2p，broken 时报错
+    mode = os.environ.get("FAKE_LARK_CHAT_MODE", "p2p")
+    if mode == "broken":
+        sys.stderr.write(json.dumps({"ok": False, "error": {"type": "api", "code": 99991672, "message": "no scope"}}))
+        sys.exit(1)
+    print(json.dumps({"ok": True, "identity": "bot", "data": {"chat_mode": mode, "name": "测试群"}}, indent=2))
+elif args[:2] == ["drive", "+member-add"]:  # 加协作者（T0081）：FAKE_LARK_SHARE_FAIL_JSON 指定报错
+    if os.environ.get("FAKE_LARK_SHARE_FAIL_JSON"):
+        sys.stderr.write(json.dumps({"ok": False, "error": json.loads(os.environ["FAKE_LARK_SHARE_FAIL_JSON"])}))
+        sys.exit(1)
+    print(json.dumps({"ok": True, "identity": "user", "data": {
+        "member_id": args[args.index("--member-id") + 1], "member_type": "openchat", "member_kind": "chat",
+        "perm": args[args.index("--perm") + 1]}}, indent=2))
 elif args[:3] == ["im", "images", "create"]:  # 图片上传：回 image_key
     print(json.dumps({"ok": True, "identity": "bot", "data": {"image_key": "img_fake_%d" % count}}, indent=2))
 elif args[:3] == ["drive", "metas", "batch_query"]:

@@ -17,6 +17,8 @@ import {
 import type { AgentAdapter, AgentEvent } from '../agent/types';
 import { handleCardAction } from '../card/dispatcher';
 import { CallbackAuth } from '../card/callback-auth';
+import { withSignedCommandCards } from '../card/command-signing';
+import { CALLBACK_KEY_VERSION, loadOrCreateCallbackKey } from '../card/callback-key';
 import { CallbackNonceStore } from '../card/callback-store';
 import { renderCard } from '../card/run-renderer';
 import {
@@ -28,7 +30,7 @@ import {
   type RunState,
 } from '../card/run-state';
 import { renderText } from '../card/text-renderer';
-import { tryHandleCommand, type Controls } from '../commands';
+import { commandClearsPending, tryHandleCommand, type Controls } from '../commands';
 import type { AppConfig } from '../config/schema';
 import {
   getAgentStopGraceMs,
@@ -62,6 +64,7 @@ import type { SessionStore } from '../session/store';
 import type { WorkspaceStore } from '../workspace/store';
 import { ActiveRuns, type RunHandle } from './active-runs';
 import { ChatModeCache, type ChatMode } from './chat-mode-cache';
+import { IntakeOrder } from './intake-order';
 import { handleCommentMention } from './comments';
 import { recordRunSessionEvent, startRunFlow } from './run-flow';
 import { commandSessionCatalogIdentity } from './session-catalog-identity';
@@ -214,12 +217,18 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
     ? new CallbackNonceStore(join(dirname(deps.appPaths.mediaDir), 'callback-nonces.json'))
     : undefined;
   await callbackNonceStore?.load();
-  const callbackAuth = callbackNonceStore
-    ? new CallbackAuth({
-        keys: [{ version: 1, secret: appSecret }],
-        nonceStore: callbackNonceStore,
-      })
+  // Card callbacks are signed with a bridge-only random key, not the app
+  // secret: the agent's lark-cli config holds the app secret (平台路线图 P0-4).
+  const callbackKey = deps.appPaths?.mediaDir
+    ? await loadOrCreateCallbackKey(join(dirname(deps.appPaths.mediaDir), 'callback-key'))
     : undefined;
+  const callbackAuth =
+    callbackNonceStore && callbackKey
+      ? new CallbackAuth({
+          keys: [{ version: CALLBACK_KEY_VERSION, secret: callbackKey }],
+          nonceStore: callbackNonceStore,
+        })
+      : undefined;
   const activePolicyFingerprints = new Map<string, string>();
   // Per-scope record of the model used on the last run, so a `/config` model
   // switch can inject a one-time "model changed" note into the next (resumed)
@@ -282,7 +291,10 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
     respectProxyEnv: true,
   };
 
-  const channel = createLarkChannel(opts);
+  // Every card the bridge sends gets its command buttons signed on the way out;
+  // the card dispatcher only runs signed ones (平台路线图 P0-4).
+  const rawChannel = createLarkChannel(opts);
+  const channel = callbackAuth ? withSignedCommandCards(rawChannel, callbackAuth) : rawChannel;
   const media = new MediaCache(channel, deps.appPaths?.mediaDir);
 
   // Pending → run handoff: while a run is active on a chat, block its pending
@@ -345,25 +357,36 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
   // Counter for stdout reconnect escalation; reset on `reconnected`.
   let consecutiveReconnects = 0;
 
+  // With chatQueue disabled the SDK does not wait for one message's intake
+  // before handing over the next; keep each chat's messages in arrival order
+  // through intake (平台路线图 P0-9, see intake-order.ts).
+  const intakeOrder = new IntakeOrder({
+    onWaitTimeout: (chatId) => log.warn('intake', 'order-wait-timeout', { chatId }),
+  });
+
   channel.on({
     message: async (msg) => {
-      await withTrace({ chatId: msg.chatId, msgId: msg.messageId }, () =>
-        intakeMessage({
-          channel,
-          agent,
-          sessions,
-          sessionCatalog,
-          workspaces,
-          activeRuns,
-          pending,
-          msg,
-          controls,
-          chatModeCache,
-          logThreadModeOverride,
-          executor,
-          pool,
-        }),
-      ).catch((err) => log.fail('intake', err));
+      await intakeOrder
+        .run(msg.chatId, () =>
+          withTrace({ chatId: msg.chatId, msgId: msg.messageId }, () =>
+            intakeMessage({
+              channel,
+              agent,
+              sessions,
+              sessionCatalog,
+              workspaces,
+              activeRuns,
+              pending,
+              msg,
+              controls,
+              chatModeCache,
+              logThreadModeOverride,
+              executor,
+              pool,
+            }),
+          ),
+        )
+        .catch((err) => log.fail('intake', err));
     },
     reject: (evt) => {
       log.info('intake', 'reject', { chatId: evt.chatId, reason: evt.reason });
@@ -840,7 +863,8 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
     controls,
   });
   if (handled) {
-    const dropped = pending.cancel(scope);
+    // Only session/workspace switches and /stop drop queued follow-ups (平台路线图 P0-8).
+    const dropped = commandClearsPending(emsg, controls) ? pending.cancel(scope) : [];
     log.info('intake', 'command', { scope, droppedPending: dropped.length });
     return;
   }

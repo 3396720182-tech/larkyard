@@ -6,7 +6,7 @@ import re
 from pathlib import Path
 from typing import List, Optional
 
-from . import config, gateway, host, paradigms, safefs, templates
+from . import config, gateway, host, paradigms, safefs, skills, templates
 
 ASSIGNMENT = """# 工单 {id}：{title}
 
@@ -185,6 +185,12 @@ def _sandbox_line(ticket) -> str:
             % (config.settings_dir() / ("%s.json" % ticket["id"])))
 
 
+# worker 里禁用的 Claude Code 工具（T0140）：自己定时唤醒。ticketd 的 worker 一轮一个进程，定时唤醒让进程在本轮结束后
+# 空挂着（期间用户追问投不进来，「等后台任务」也看不出来）；醒来时模型又常常已经错过了后台任务的完成通知，接着空等。
+# 等后台任务靠 claude 自己的完成通知；通知被错过时由调度器补一轮（scheduler._missed_bg）。
+DISALLOWED_TOOLS = ("ScheduleWakeup", "CronCreate")
+
+
 def build_command(ticket, settings_path, prompt_text: str) -> List[str]:
     """旧接口（只给 Claude 用，保留给现有测试）；调度器走 executors.get(...).build_command。"""
     cmd = [config.claude_bin(), "-p", "--setting-sources", "user"]
@@ -193,7 +199,8 @@ def build_command(ticket, settings_path, prompt_text: str) -> List[str]:
     else:
         cmd += ["--session-id", ticket["session_id"]]
     cmd += ["--output-format", "stream-json", "--verbose", "--permission-mode", "dontAsk",
-            "--settings", str(settings_path), "--append-system-prompt", prompt_text]
+            "--settings", str(settings_path), "--append-system-prompt", prompt_text,
+            "--disallowedTools", ",".join(DISALLOWED_TOOLS)]
     if config.model():
         cmd += ["--model", config.model()]
     return cmd
@@ -238,6 +245,9 @@ def context_tokens(d: dict) -> int:
     return total
 
 
+ENV_SKILLS = "LARKYARD_SKILLS_DIR"
+
+
 def worker_env(ticket) -> dict:
     env = user_env(dict(os.environ))
     env["TICKETD_TICKET"] = ticket["id"]
@@ -246,6 +256,10 @@ def worker_env(ticket) -> dict:
     for name in (gateway.ENV_TOKEN, gateway.ENV_URL, gateway.ENV_STATE):
         env.pop(name, None)  # 只认这一轮签的，不继承守护进程环境里的
     env.update(gateway.worker_env(ticket["id"]))  # 生图网关的子令牌（spec §12），没入网 / 没领到时为空
+    env.pop(ENV_SKILLS, None)
+    plugin = skills.plugin_dir() if executor_of(ticket) == "claude" else None
+    if plugin:  # 控制台下发技能的插件目录（和 --plugin-dir 同一个）：worker 凭它判断生图工具在不在（T0123）
+        env[ENV_SKILLS] = plugin
     env["TICKETD_PROJECTS"] = str(config.projects_dir())  # 沙箱里 ticket project set 要查项目在不在；config.env 沙箱里未必读得到
     name = _ticket_project(ticket)
     if name:
@@ -431,6 +445,20 @@ def result_error_text(result_event: Optional[dict]) -> str:
     return str(result_event.get("result") or result_event.get("subtype") or "").strip()
 
 
+SESSION_MISSING = "no conversation found with session id"
+
+
+def session_missing(result_event: Optional[dict], stderr_text: str) -> bool:
+    """claude --resume 的会话不存在（T0140：0 秒退出，result.errors 和 stderr 都是「No conversation found with
+    session ID: …」）。原样重试永远不会好，要换新会话。"""
+    errs = result_event.get("errors") if isinstance(result_event, dict) else None
+    parts = [stderr_text or "", result_error_text(result_event)]
+    if isinstance(errs, list):
+        parts += [e for e in errs if isinstance(e, str)]
+    text = "\n".join(parts)
+    return SESSION_MISSING in text.lower()
+
+
 CLIENT_ERROR_RE = re.compile(r"\bapi error:?\s*(?:400|404|413|422)\b")
 
 
@@ -491,6 +519,30 @@ def bg_task_event(d: dict):
     if sub == "task_notification":
         return ("end", tid, "")
     return None
+
+
+BG_SUMMARY_CHARS = 6000  # 子代理的完成通知里 summary 就是它交回的全文（T0140 约 4000 字），output_file 是原始对话记录
+
+
+def bg_task_is_background(d: dict) -> bool:
+    """task_started 是不是 worker 自己放到后台的任务。Claude Code 2.1.316 对较长的前台 Bash 也发 task_started /
+    task_notification（is_backgrounded=False）；子代理自己跑的命令带 parent_task_id / owned_by_subagent。"""
+    return bool(d.get("is_backgrounded")) and not d.get("parent_task_id") and not d.get("owned_by_subagent")
+
+
+def bg_task_moved_to_background(d: dict) -> bool:
+    """前台命令中途被转到后台：system/task_updated，patch.is_backgrounded=True。"""
+    patch = d.get("patch")
+    return (d.get("type") == "system" and d.get("subtype") == "task_updated" and isinstance(d.get("task_id"), str)
+            and isinstance(patch, dict) and patch.get("is_backgrounded") is True)
+
+
+def bg_task_done(d: dict) -> Optional[dict]:
+    """后台任务的完成通知（system/task_notification）里给下一轮看的东西：状态 / 结果文件 / 摘要。"""
+    if d.get("type") != "system" or d.get("subtype") != "task_notification":
+        return None
+    return {"status": _short(str(d.get("status") or ""), 40), "output_file": _short(str(d.get("output_file") or ""), 300),
+            "summary": _short(str(d.get("summary") or ""), BG_SUMMARY_CHARS)}
 
 
 def is_transient(exit_code: Optional[int], result_event: Optional[dict], stderr_text: str) -> bool:

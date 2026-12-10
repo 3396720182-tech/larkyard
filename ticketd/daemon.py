@@ -8,7 +8,7 @@ import time
 import traceback
 from typing import Optional
 
-from . import bridgeidle, card, config, console, db, host, metrics, outbox, telemetry, update, userauth, winbridge
+from . import bridgeidle, card, config, console, db, host, metrics, outbox, prune, telemetry, update, userauth, winbridge
 from .scheduler import Scheduler
 
 ALERT_INTERVAL = 600.0
@@ -283,8 +283,10 @@ def main(argv=None) -> int:
     config.db_dir().mkdir(parents=True, exist_ok=True)
     lock_file = open(config.db_dir() / "daemon.lock", "w")  # 整个运行期间保持打开
     try:
-        host.FileLock(lock_file.fileno()).acquire(blocking=False)
+        got = host.file_lock(lock_file, blocking=False)
     except OSError:
+        got = False
+    if not got:
         print("ticketd already running", file=sys.stderr, flush=True)
         return 1
     config.logs_dir().mkdir(parents=True, exist_ok=True)
@@ -315,6 +317,7 @@ def main(argv=None) -> int:
     auth = userauth.Lane()  # 飞书用户身份：定时查、缺授权时私信授权链接、授权后补发文档，都在后台线程里做
     swap = bridgeidle.Lane()  # 新版本带的 bridge 待生效时，bridge 空闲就在后台线程里换上（每 5 分钟看一次日志）
     wintask = winbridge.Lane()  # 原生 Windows：bridge 的计划任务别被系统 72 小时后停掉（启动时、之后每 30 分钟查一次，T0119）
+    pruner = prune.Pruner()  # 启动满 10 分钟后、之后每天一次清理旧的过程记录（TICKETD_RETENTION_DAYS，0 = 关）
     _sync_workspace()
     print("ticketd started", flush=True)
     code = 0
@@ -322,11 +325,16 @@ def main(argv=None) -> int:
         if host.is_windows() and stop_file.exists():
             break
         media.ensure()
+        # 每轮开头就刷新「活着」的标记（T0144）：睡醒、或上一轮卡在飞书网络上超过 1 分钟后，这一轮的控制台心跳、
+        # 更新自检读到的都是刚刷新的时间，不会自报「守护进程没在运行」。轮末那次照留：这一轮本身走得慢时，
+        # 更新自检（要求 60 秒内）照旧看得到新鲜的心跳
+        _beat()
         _guarded(throttle, "tick", sched.tick)
         _guarded(throttle, "card", lambda: card.refresh(con))  # 先发新单的状态卡，再发结果消息
         # 只发已经准备好的行；要上传/导入的行先在媒体通道线程里准备，慢上传不拖住主循环
         _guarded(throttle, "flush", lambda: outbox.flush(con, lane=outbox.LANE_FAST))
         _guarded(throttle, "digest", lambda: metrics.maybe_digest(con))
+        _guarded(throttle, "prune", lambda: pruner.tick(con))
         _guarded(throttle, "telemetry", lambda: telemetry.maybe_send(con))  # 默认关闭；开启后每天一份，发送在单独线程
         _guarded(throttle, "console", beat.tick)
         _guarded(throttle, "userauth", lambda: auth.tick(con))

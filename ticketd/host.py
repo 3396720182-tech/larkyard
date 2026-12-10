@@ -1,24 +1,66 @@
-"""运行平台：macOS、Linux（含 WSL2）和原生 Windows（spec §3.2）；平台差异集中在这里、procs.py 和 perms.py。"""
+"""运行平台：macOS、Linux（含 WSL2）和原生 Windows（spec §3.2）。
+
+平台差异集中在这里、procs.py、perms.py、bridge.py（CLAUDE.md）。规则（openspec platform-enum，平台路线图 P2-2）：
+- system() 只有 DARWIN / LINUX / WINDOWS 三个值，其他平台抛 UnsupportedPlatform；
+- 每个平台分支都点名，不写「不是 A 就是 B」；没为当前平台实现的抛 UnsupportedPlatform；
+- 平台专有的系统调用（文件锁、fd 路径、进程组）只在这个文件里（launcher.py 按设计不导入 ticketd，是例外）。
+tests/test_platform.py 静态检查后两条。"""
 from __future__ import annotations
 
 import os
 import sys
 from pathlib import Path
+from typing import Optional
+
+
+DARWIN, LINUX, WINDOWS = "darwin", "linux", "windows"
+
+
+class UnsupportedPlatform(RuntimeError):
+    """这个平台不支持，或者这个功能在这个平台上还没实现。宁可报错，也不悄悄走另一个平台的分支。"""
+
+    def __init__(self, what: str = ""):
+        super().__init__("不支持的平台：%s" % (what or sys.platform))
 
 
 def system() -> str:
-    """"darwin"、"linux" 或 "windows"；其他平台原样返回 sys.platform。测试里 mock 这个函数来走另一个平台的分支。"""
+    """DARWIN、LINUX 或 WINDOWS；其他平台抛 UnsupportedPlatform。测试里 mock 这个函数来走另一个平台的分支。"""
     if sys.platform == "darwin":
-        return "darwin"
+        return DARWIN
     if sys.platform.startswith("linux"):
-        return "linux"
-    if sys.platform == "win32":
-        return "windows"
-    return sys.platform
+        return LINUX
+    if sys.platform in ("win32", "cygwin"):
+        return WINDOWS
+    raise UnsupportedPlatform(sys.platform)
+
+
+def is_darwin() -> bool:
+    return system() == DARWIN
+
+
+def real_is_darwin() -> bool:
+    """这台机器真的是 macOS（不跟着测试 mock 的 system() 走）。只给探测本机真实环境的地方用，比如
+    /usr/bin/git 是不是 Xcode 命令行工具的占位程序；按平台走哪套逻辑一律用 system() / is_darwin()。"""
+    return sys.platform == "darwin"
+
+
+def real_is_windows() -> bool:
+    """这台机器真的是 Windows（不跟着测试 mock 的 system() 走）。只给模块导入时决定系统接口能不能用的地方
+    （winapi 的 ctypes、safefs 的 O_ 标志）；按平台走哪套逻辑一律用 system() / is_windows()。"""
+    return sys.platform == "win32"
 
 
 def is_linux() -> bool:
-    return system() == "linux"
+    return system() == LINUX
+
+
+def is_windows() -> bool:
+    return system() == WINDOWS
+
+
+def unsupported(what: str) -> "UnsupportedPlatform":
+    """在没实现的平台分支里 raise host.unsupported("做什么")。"""
+    return UnsupportedPlatform("%s（%s）" % (system(), what))
 
 
 def is_windows() -> bool:
@@ -38,14 +80,20 @@ def lark_cli_data_dir() -> str:
         if not os.path.isabs(base):
             base = str(Path.home() / ".local" / "share")
         return str(Path(base) / "lark-cli")
-    return str(Path.home() / "Library" / "Application Support" / "lark-cli")
+    if is_darwin():
+        return str(Path.home() / "Library" / "Application Support" / "lark-cli")
+    raise unsupported("lark-cli 数据目录")
 
 
 def shared_tmp() -> str:
     """/tmp 的真实路径：macOS 上 /tmp 是 /private/tmp 的软链，沙箱规则要写真实路径。Windows 没有共享的 /tmp，返回空串。"""
+    if is_linux():
+        return "/tmp"
+    if is_darwin():
+        return "/private/tmp"
     if is_windows():
         return ""
-    return "/tmp" if is_linux() else "/private/tmp"
+    raise unsupported("共享临时目录")
 
 
 def os_info() -> dict:
@@ -191,38 +239,96 @@ def git_bash() -> str:
     return ""
 
 
+# ---------- 平台专有的系统调用（平台路线图 P2-2：调用方只用这几个函数） ----------
+def file_lock(f, blocking: bool = True) -> bool:
+    """给打开的文件加独占锁（跨进程）。blocking=False 时拿不到立即返回 False。
+    POSIX 用 flock；Windows 用 msvcrt.locking 锁第一个字节（LK_LOCK 只重试 10 秒，阻塞时这里一直等）。"""
+    fd = f.fileno() if hasattr(f, "fileno") else f
+    if is_darwin() or is_linux():
+        import fcntl
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
+        except BlockingIOError:
+            return False
+        return True
+    if is_windows():
+        import msvcrt
+        import time
+        while True:
+            os.lseek(fd, 0, os.SEEK_SET)
+            try:
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                return True
+            except OSError:
+                if not blocking:
+                    return False
+                time.sleep(0.05)
+    raise unsupported("文件锁")
+
+
+def file_unlock(f) -> None:
+    fd = f.fileno() if hasattr(f, "fileno") else f
+    if is_darwin() or is_linux():
+        import fcntl
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return
+    if is_windows():
+        import msvcrt
+        os.lseek(fd, 0, os.SEEK_SET)
+        try:
+            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        except OSError:
+            pass
+        return
+    raise unsupported("文件锁")
+
+
 class FileLock:
-    """跨平台的进程间互斥锁（按打开的文件计）：POSIX 用 flock，Windows 用 msvcrt.locking 锁第一个字节。
-    blocking=False 时拿不到锁抛 OSError。同一进程里不要对同一个文件嵌套。"""
+    """按 fd 的进程间互斥锁（Windows 分支的写法，内部走 file_lock）。blocking=False 时拿不到锁抛 OSError。
+    同一进程里不要对同一个文件嵌套。"""
 
     def __init__(self, fd: int):
         self.fd = fd
 
     def acquire(self, blocking: bool = True) -> None:
-        if sys.platform == "win32":
-            import msvcrt
-            os.lseek(self.fd, 0, os.SEEK_SET)
-            if not blocking:
-                msvcrt.locking(self.fd, msvcrt.LK_NBLCK, 1)
-                return
-            while True:  # LK_LOCK 只重试 10 秒就报错；这里一直等
-                try:
-                    msvcrt.locking(self.fd, msvcrt.LK_NBLCK, 1)
-                    return
-                except OSError:
-                    import time
-                    time.sleep(0.05)
-        import fcntl
-        fcntl.flock(self.fd, fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
+        if not file_lock(self.fd, blocking):
+            raise BlockingIOError("锁被占用")
 
     def release(self) -> None:
-        if sys.platform == "win32":
-            import msvcrt
-            os.lseek(self.fd, 0, os.SEEK_SET)
-            try:
-                msvcrt.locking(self.fd, msvcrt.LK_UNLCK, 1)
-            except OSError:
-                pass
-            return
+        file_unlock(self.fd)
+
+
+def fd_path(fd: int) -> Optional[str]:
+    """已打开文件的真实路径（macOS F_GETPATH / Linux /proc/self/fd / Windows GetFinalPathNameByHandle）；拿不到返回 None。"""
+    if is_darwin():
         import fcntl
-        fcntl.flock(self.fd, fcntl.LOCK_UN)
+        try:
+            return os.fsdecode(fcntl.fcntl(fd, fcntl.F_GETPATH, bytes(1024)).split(b"\0", 1)[0])
+        except (OSError, AttributeError):
+            return None
+    if is_linux():
+        try:
+            return os.readlink("/proc/self/fd/%d" % fd)
+        except OSError:
+            return None
+    if is_windows():
+        from . import winapi
+        return winapi.final_path(fd)  # GetFinalPathNameByHandle
+    raise unsupported("从文件句柄取路径")
+
+
+def spawn_group_kwargs() -> dict:
+    """POSIX：subprocess.Popen 的参数，子进程自成一个进程组（组号就是它的 pid），之后能用 kill_group 整组结束。
+    Windows 不走这里：procs.spawn 把进程放进命名作业（Job Object），按作业结束整棵进程树。"""
+    if is_darwin() or is_linux():
+        return {"start_new_session": True}
+    raise unsupported("进程组（Windows 用 procs.spawn 的作业）")
+
+
+def kill_group(pid: int, sig: int) -> None:
+    """POSIX：给进程组 pid 发信号。组不存在抛 ProcessLookupError，没权限抛 PermissionError。
+    Windows 不走这里：procs.signal_group 按作业结束。"""
+    if is_darwin() or is_linux():
+        os.killpg(pid, sig)
+        return
+    raise unsupported("进程组")

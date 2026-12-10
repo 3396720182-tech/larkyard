@@ -5,13 +5,13 @@ from __future__ import annotations
 
 import os
 import stat
-import sys
+from . import host
 from typing import Optional
 
 # Windows（spec §3.2）：没有 O_NOFOLLOW / O_NONBLOCK / openat。worker 不能建符号链接（要特权），但能建目录联接点
 # （junction）和硬链接，所以改为「打开之前看每一级不是重解析点，打开之后用句柄取真实路径核对」：
 # 中间某级在检查之后被换成联接点，句柄的真实路径就和预期不同，直接拒绝。O_BINARY：不做换行转换。
-_WIN = sys.platform == "win32"
+_WIN = host.real_is_windows()  # 本机真实环境：决定 O_ 标志和句柄接口能不能用
 _NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 _NONBLOCK = getattr(os, "O_NONBLOCK", 0)
 _BINARY = getattr(os, "O_BINARY", 0)

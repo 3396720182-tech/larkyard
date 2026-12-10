@@ -252,6 +252,55 @@ class ReportMediaCheckTest(TicketdTestCase):
         self.assertEqual(p.returncode, 0, p.stderr)
 
 
+class ReportNeedUserAuthTest(TicketdTestCase):
+    """worker 报 blocked 时带上 lark-cli 的授权报错（T0143 块 2）：ticketd 据此发链接、授权后自动续做。"""
+
+    AUTH_ERR = ('rc=3 {"ok": false, "identity": "user", "error": {"type": "authorization",'
+                ' "subtype": "missing_scope", "code": 99991679, "message": "missing required scope(s)",'
+                ' "missing_scopes": ["im:message:readonly"]}}')
+
+    def run_report(self, workdir, *args):
+        env = dict(os.environ, TICKETD_SPOOL=os.path.join(workdir, ".reports"), TICKETD_TICKET="T0001")
+        return subprocess.run([TICKET, "report"] + list(args),
+                              cwd=workdir, env=env, capture_output=True, text=True)
+
+    def test_need_user_auth_lands_in_the_spool_and_triggers_need(self):
+        from ticketd import core, metrics, userauth
+        tid = self.new_ticket()
+        wd = core.get(self.con, tid)["workdir"]
+        os.makedirs(wd, exist_ok=True)
+        p = self.run_report(wd, "--status", "blocked", "--summary", "读群消息要用户授权",
+                            "--need-user-auth", self.AUTH_ERR)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(core.ingest_spool(self.con, tid, os.path.join(wd, ".reports")), 1)
+        self.assertEqual(userauth.load(self.con)["state"], "scope")
+        self.assertTrue(metrics.kv_get(self.con, userauth.NEED_KEY))
+        self.assertEqual(userauth.waiting_tickets(self.con), [tid])
+        # 提醒文案不让用户回复什么
+        rep = core.last_report(self.con, tid)
+        self.assertIn("缺飞书用户授权", rep["ask"])
+        self.assertIn("自动接着做", rep["ask"])
+
+    def test_need_user_auth_only_with_blocked(self):
+        wd = self.tmp / "work" / "T0001-x"
+        wd.mkdir(parents=True)
+        p = self.run_report(str(wd), "--status", "ready", "--summary", "好了", "--need-user-auth", self.AUTH_ERR)
+        self.assertEqual(p.returncode, 2)
+        self.assertIn("只能和 --status blocked", p.stderr)
+
+    def test_non_auth_error_is_kept_as_a_plain_blocked_report(self):
+        from ticketd import core, metrics, userauth
+        tid = self.new_ticket()
+        wd = core.get(self.con, tid)["workdir"]
+        os.makedirs(wd, exist_ok=True)
+        p = self.run_report(wd, "--status", "blocked", "--summary", "磁盘满了", "--need-user-auth", "rc=1 磁盘满了")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        core.ingest_spool(self.con, tid, os.path.join(wd, ".reports"))
+        self.assertIsNone(metrics.kv_get(self.con, userauth.NEED_KEY))
+        self.assertEqual(userauth.waiting_tickets(self.con), [])
+        self.assertEqual(core.last_report(self.con, tid)["status"], "blocked")
+
+
 class ReportProjectCheckTest(TicketdTestCase):
     def run_report(self, workdir, archive, *args):
         env = dict(os.environ, TICKETD_SPOOL=os.path.join(workdir, ".reports"), TICKETD_TICKET="T0001",

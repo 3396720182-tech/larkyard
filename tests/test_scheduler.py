@@ -108,6 +108,34 @@ class SchedulerTest(TicketdTestCase):
         self.assertEqual([r["status"] for r in self.con.execute(
             "SELECT status FROM reports WHERE ticket_id=? ORDER BY id", (tid2,))], ["progress", "ready"])
         self.assertEqual(self.core.get(self.con, tid2)["project"], "B")
+        # 交接轮的轮次结果记成「改归属交接」，不记成收尾后的工单状态 idle
+        self.assertEqual(self._outcomes(tid2), ["handoff", "ready"])
+
+    def _outcomes(self, tid):
+        return [r[0] for r in self.con.execute("SELECT outcome FROM rounds WHERE ticket_id=? ORDER BY id", (tid,))]
+
+    def test_reassign_to_same_project_is_a_handoff_not_a_failure(self):
+        from ticketd import projects
+        projects.create("A", ["甲甲"], [])
+        tid = self.new_ticket(project="A", request="改 [[fake:reassign_same]]")
+        log = os.path.join(self.core.get(self.con, tid)["workdir"], ".fake_argv.jsonl")
+        self.wait(lambda: os.path.exists(log) and len(self.argv_log(tid)) == 2 and self.state(tid) == "idle",
+                  self.sched)
+        self.assertEqual([r["status"] for r in self.con.execute(
+            "SELECT status FROM reports WHERE ticket_id=? ORDER BY id", (tid,))], ["progress", "ready"])
+        self.assertIn("本来就在项目「A」", self.argv_log(tid)[1]["card"])
+        self.assertEqual(self._outcomes(tid), ["handoff", "ready"])
+
+    def test_handoff_round_that_crashes_still_retries(self):
+        from ticketd import projects
+        projects.create("A", ["甲甲"], [])
+        projects.create("B", ["乙乙"], [])
+        tid = self.new_ticket(project="A", request="改 [[fake:reassign_b_crash]]")
+        self.wait(lambda: (self.core.last_report(self.con, tid) or {"status": ""})["status"] == "ready"
+                  and self.state(tid) == "idle", self.sched, timeout=30)
+        # 第一轮改了归属、报了 progress 却是崩溃退出：按临时故障退避重试，不当成正常结束的交接轮
+        self.assertEqual(self._outcomes(tid), ["retry", "ready"])
+        self.assertIn("改到项目「B」", self.argv_log(tid)[1]["card"])
 
     def test_ready_without_sections_records_missing(self):
         from ticketd import projects
@@ -181,6 +209,163 @@ class SchedulerTest(TicketdTestCase):
         rep = self.core.last_report(self.con, tid)
         self.assertEqual(rep["status"], "failed")
         self.assertIn("我忘了汇报", rep["summary"])
+
+    def test_missed_bg_result_gets_one_followup_round(self):
+        # T0140：后台子代理的完成通知夹在轮中，模型没看到，以为还在跑；本轮结束、没交汇报就退出。
+        # ticketd 把已结束的后台任务和结果位置交给下一轮，而不是直接记失败（也不是空等）
+        tid = self.new_ticket(request="[[fake:bg_agent_missed]]")
+        self.wait(lambda: self.core.last_report(self.con, tid) is not None, self.sched)
+        rep = self.core.last_report(self.con, tid)
+        self.assertEqual(rep["status"], "ready")
+        self.assertEqual(rep["summary"], "读了审查结果接着做完了")
+        cards = [x["card"] for x in self.argv_log(tid)]
+        self.assertEqual(len(cards), 2)
+        self.assertIn("/tmp/fake-tasks/a1.output", cards[1])
+        self.assertIn("对抗审查", cards[1])
+        self.assertIn("审查发现 3 个问题", cards[1])
+        self.assertIn("【结论末尾】", cards[1])  # 子代理交回的全文不截成几百字
+        # 前台命令、子代理自己的命令不算 worker 放到后台的任务
+        self.assertNotIn("跑全部单测", cards[1])
+        self.assertNotIn("子代理里的命令", cards[1])
+        # 进程退出时还在跑的后台任务（中途转到后台的）也告诉下一轮
+        self.assertIn("还没结束、已被清理", cards[1])
+        self.assertIn("后台端到端", cards[1])
+
+    def test_foreground_task_events_do_not_delay_noreport_failure(self):
+        # 审查发现：2.1.316 对较长的前台命令也发 task_started / task_notification，不能因此补一轮
+        tid = self.new_ticket(request="[[fake:fg_task_noreport]]")
+        self.wait(lambda: self.state(tid) == "failed", self.sched)
+        self.assertEqual(len(self.argv_log(tid)), 1)
+        self.assertIn("我忘了汇报", self.core.last_report(self.con, tid)["summary"])
+
+    def test_missed_bg_followup_once_even_across_retry(self):
+        # 补的那一轮遇到临时故障重试、重试轮又不汇报：用户没再说话，不再补第二次
+        tid = self.new_ticket(request="[[fake:bg_agent_missed_always]]")
+        self.wait(lambda: self.state(tid) == "failed", self.sched)
+        self.core.add_input(self.con, tid, "retry", "上一轮因网络或模型接口临时故障中断，请从中断处继续。")
+        self.con.execute("UPDATE tickets SET state='idle' WHERE id=?", (tid,))
+        self.wait(lambda: len(self.argv_log(tid)) == 3 and self.state(tid) == "failed", self.sched)
+        kinds = [r["kind"] for r in self.con.execute("SELECT kind FROM inputs WHERE ticket_id=?", (tid,))]
+        self.assertEqual(kinds.count("bg_missed"), 1)
+
+    def test_missed_bg_result_followup_only_once(self):
+        tid = self.new_ticket(request="[[fake:bg_agent_missed_always]]")
+        self.wait(lambda: self.state(tid) == "failed", self.sched)
+        self.assertEqual(len(self.argv_log(tid)), 2)  # 只补一轮，补的那轮还不汇报就照常记失败
+        self.assertEqual(self.core.last_report(self.con, tid)["status"], "failed")
+
+    def test_restart_right_after_stop_kills_old_session(self):  # T0140
+        # stop 和 restart 之间调度器一个 tick 都没跑：旧进程不能接着跑，也不能把新会话标成已建立
+        tid = self.new_ticket(request="[[fake:sleep]]")
+        self.wait(lambda: self.core.get(self.con, tid)["session_started"] == 1, self.sched)  # 旧会话已建立、在跑
+        old = self.core.get(self.con, tid)["session_id"]
+        proc = self.sched.running[tid].proc
+        self.core.stop(self.con, tid)
+        self.core.restart(self.con, tid)
+        os.environ["FAKE_MODE_OVERRIDE"] = "ready"
+        self.wait(lambda: proc.poll() is not None, self.sched)
+        self.wait(lambda: len(self.argv_log(tid)) == 2 and self.state(tid) == "idle"
+                  and tid not in self.sched.running, self.sched)
+        t = self.core.get(self.con, tid)
+        self.assertNotEqual(t["session_id"], old)
+        second = self.argv_log(tid)[1]["argv"]
+        self.assertEqual(second[second.index("--session-id") + 1], t["session_id"])  # 新会话真的建出来了
+        log = open(os.path.join(t["workdir"], "过程.log"), encoding="utf-8").read()
+        self.assertIn("工单已换了会话", log)
+
+    def test_restart_between_pick_and_start_uses_new_session(self):  # T0142 复查
+        # 调度器读出候选行之后、开轮之前用户「换会话」：这一轮要用新会话，不能 --resume 旧会话再被当成换过会话杀掉
+        tid = self.new_ticket()
+        self.wait(lambda: self.state(tid) == "idle" and tid not in self.sched.running, self.sched)
+        self.core.send_followup(self.con, tid, "om_2", "接着做 [[fake:ready]]")
+        stale = self.core.get(self.con, tid)
+        self.core.restart(self.con, tid)
+        new = self.core.get(self.con, tid)["session_id"]
+        self.assertNotEqual(stale["session_id"], new)
+        self.assertTrue(self.sched.start(stale))
+        self.assertEqual(self.sched.running[tid].session_id, new)
+        self.wait(lambda: tid not in self.sched.running and self.state(tid) == "idle", self.sched)
+        argv = self.argv_log(tid)[-1]["argv"]
+        self.assertNotIn("--resume", argv)
+        self.assertEqual(argv[argv.index("--session-id") + 1], new)
+        self.assertEqual(self.core.last_report(self.con, tid)["status"], "ready")
+        self.assertFalse(self.con.execute("SELECT 1 FROM inputs WHERE ticket_id=? AND status='pending'",
+                                          (tid,)).fetchone())
+
+    def test_late_init_from_old_session_does_not_touch_new_session(self):  # T0140
+        from ticketd.scheduler import Running
+        tid = self.new_ticket()
+        self.core.touch(self.con, tid, session_id="new-sid", session_started=0)
+        r = Running(None, tid, self.core.get(self.con, tid)["workdir"], [], 0, 0, 0, "claude", "old-sid")
+        self.sched._on_event(r, {"type": "system", "subtype": "init", "session_id": "old-sid"})
+        t = self.core.get(self.con, tid)
+        self.assertEqual((t["session_id"], t["session_started"]), ("new-sid", 0))
+
+    def test_missing_session_switches_to_new_session_and_keeps_followup(self):  # T0140
+        tid = self.new_ticket()
+        self.wait(lambda: self.state(tid) == "idle", self.sched)
+        t = self.core.get(self.con, tid)
+        with open(os.path.join(t["workdir"], ".lost_sessions"), "w") as f:
+            f.write(t["session_id"])
+        self.core.send_followup(self.con, tid, "om_2", "执行 [[fake:ready]]")
+        self.wait(lambda: len(self.argv_log(tid)) == 3 and self.state(tid) == "idle"
+                  and tid not in self.sched.running, self.sched)
+        third = self.argv_log(tid)[2]
+        self.assertIn("--session-id", third["argv"])
+        self.assertNotEqual(third["argv"][third["argv"].index("--session-id") + 1], t["session_id"])
+        self.assertIn("找不到了", third["card"])
+        self.assertIn("执行", third["card"])  # 用户的消息原样交给新会话，没被吞掉
+        self.assertEqual(self.core.last_report(self.con, tid)["status"], "ready")
+        self.assertFalse(self.con.execute("SELECT 1 FROM reports WHERE ticket_id=? AND status='failed'",
+                                          (tid,)).fetchone())
+        self.assertIn("session_lost", self._events(tid))
+        self.assertIn("session_lost", [r["outcome"] for r in self.con.execute(
+            "SELECT outcome FROM rounds WHERE ticket_id=?", (tid,))])  # 不记成用户停止
+
+    def test_missing_session_again_fails_instead_of_looping(self):  # T0140 审查：本机存不住会话时不无限换
+        tid = self.new_ticket()
+        self.wait(lambda: self.state(tid) == "idle", self.sched)
+        wd = self.core.get(self.con, tid)["workdir"]
+        self.core.touch(self.con, tid, session_id="lost-1")
+        with open(os.path.join(wd, ".lost_sessions"), "w") as f:
+            f.write("lost-1")
+        self.core.add_input(self.con, tid, "session_lost", "上一次自动换的会话")  # 用户上次说话以来已经换过一次
+        self.core.send_followup(self.con, tid, "om_2", "继续 [[fake:ready]]")
+        self.con.execute("UPDATE inputs SET created_at=0 WHERE ticket_id=? AND kind='followup'", (tid,))
+        self.con.execute("UPDATE inputs SET id=id+1000 WHERE ticket_id=? AND kind='session_lost'", (tid,))
+        self.wait(lambda: self.state(tid) == "failed" and tid not in self.sched.running, self.sched)
+        self.assertIn("又找不到了", self.core.last_report(self.con, tid)["summary"])
+        self.assertEqual(len(self.argv_log(tid)), 2)
+
+    def test_stopped_process_leftover_report_is_discarded(self):  # T0140 审查
+        tid = self.new_ticket(request="[[fake:sleep]]")
+        self.wait(lambda: self.core.get(self.con, tid)["session_started"] == 1, self.sched)
+        wd = self.core.get(self.con, tid)["workdir"]
+        self.core.stop(self.con, tid)
+        os.makedirs(os.path.join(wd, ".reports"), exist_ok=True)
+        with open(os.path.join(wd, ".reports", "late.json"), "w") as f:
+            json.dump({"status": "ready", "summary": "旧进程的汇报"}, f)
+        self.wait(lambda: tid not in self.sched.running, self.sched)
+        self.assertTrue(os.path.exists(os.path.join(wd, ".reports", "late.json.bad")))
+        self.assertIsNone(self.core.last_report(self.con, tid))
+
+    def test_missing_session_on_compaction_switches_too(self):  # T0140：01:42 先跑的是压缩轮
+        os.environ["FAKE_CTX"] = "200000"
+        os.environ["TICKETD_COMPACT_TOKENS"] = "150000"
+        tid = self.new_ticket()
+        self.wait(lambda: self.state(tid) == "idle", self.sched)
+        t = self.core.get(self.con, tid)
+        with open(os.path.join(t["workdir"], ".lost_sessions"), "w") as f:
+            f.write(t["session_id"])
+        os.environ["FAKE_CTX"] = "100"
+        self.core.send_followup(self.con, tid, "om_2", "再改一下 [[fake:ready]]")
+        self.wait(lambda: len(self.argv_log(tid)) == 3 and self.state(tid) == "idle"
+                  and tid not in self.sched.running, self.sched)
+        calls = self.argv_log(tid)
+        self.assertTrue(calls[1]["argv"][-1].startswith("/compact"))
+        self.assertIn("--session-id", calls[2]["argv"])
+        self.assertIn("再改一下", calls[2]["card"])
+        self.assertEqual(self.core.last_report(self.con, tid)["status"], "ready")
 
     def test_balance_error_fails_with_reason_and_no_retry(self):
         tid = self.new_ticket(request="[[fake:balance]]")
@@ -398,13 +583,56 @@ class SchedulerTest(TicketdTestCase):
 
     def test_recover_running_ticket(self):
         tid = self.new_ticket()
-        self.core.touch(self.con, tid, state="running", pid=None)
+        self.con.execute("UPDATE tickets SET state='running', pid=NULL WHERE id=?", (tid,))
         self.sched.recover()
         self.assertEqual(self.state(tid), "idle")
         self.wait(lambda: self.core.last_report(self.con, tid) is not None, self.sched)
         card = self.argv_log(tid)[0]["card"]
         self.assertIn("服务重启打断了上一轮", card)
         self.assertIn("# 工单 T0001", card)  # 会话从未建立过，所以要带上原始任务
+
+    # ---------- 平台路线图 P0-7：本轮已交终态汇报的，重启后不再多跑一轮 ----------
+    def _recovery_inputs(self, tid):
+        return self.con.execute("SELECT COUNT(*) FROM inputs WHERE ticket_id=? AND kind='recovery'",
+                                (tid,)).fetchone()[0]
+
+    def _running_round(self, tid):
+        from ticketd import db
+        self.con.execute("UPDATE tickets SET state='running', pid=NULL, started_at=? WHERE id=?", (db.now() - 5, tid))
+        self.con.execute("UPDATE inputs SET status='delivered' WHERE ticket_id=?", (tid,))  # 这一轮已经领走了输入
+
+    def test_recover_after_final_report_in_db(self):
+        tid = self.new_ticket()
+        self._running_round(tid)
+        self.core.add_report(self.con, tid, "ready", "做好了")
+        self.sched.recover()
+        self.assertEqual(self.state(tid), "idle")
+        self.assertEqual(self._recovery_inputs(tid), 0)
+        for _ in range(3):
+            self.sched.tick()
+        self.assertNotIn(tid, self.sched.running)
+        self.assertEqual(self.con.execute("SELECT COUNT(*) FROM reports WHERE ticket_id=?", (tid,)).fetchone()[0], 1)
+
+    def test_recover_after_final_report_in_spool(self):
+        from pathlib import Path
+        tid = self.new_ticket()
+        self._running_round(tid)
+        t = self.core.get(self.con, tid)
+        self.core.write_spool(str(Path(t["workdir"]) / ".reports"), "failed", "没做成")
+        self.sched.recover()
+        self.assertEqual(self.state(tid), "failed")
+        self.assertEqual(self._recovery_inputs(tid), 0)
+
+    def test_recover_ignores_final_report_of_earlier_round(self):
+        from ticketd import db
+        tid = self.new_ticket()
+        self.core.add_report(self.con, tid, "ready", "上一轮的结果")
+        self.con.execute("UPDATE reports SET created_at=created_at-100 WHERE ticket_id=?", (tid,))
+        self._running_round(tid)
+        self.core.add_report(self.con, tid, "progress", "这一轮做到一半")
+        self.sched.recover()
+        self.assertEqual(self.state(tid), "idle")
+        self.assertEqual(self._recovery_inputs(tid), 1)
 
     # ---------- 偏差 D2：停止/暂停不能被调度器覆盖 ----------
     def test_stop_during_launch_is_not_overwritten(self):
@@ -552,7 +780,7 @@ class SchedulerTest(TicketdTestCase):
 
     def test_grant_or_restart_clears_auto_halt(self):
         tid = self.new_ticket()
-        self.core.touch(self.con, tid, state="failed", auto_halted=1)
+        self.con.execute("UPDATE tickets SET state='failed', auto_halted=1 WHERE id=?", (tid,))
         self.sched.tick()
         self.assertNotIn(tid, self.sched.running)
         proj = self.tmp / "proj"

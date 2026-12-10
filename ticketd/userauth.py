@@ -27,16 +27,20 @@ SCOPES = (
     "docs:document.media:upload", "docs:document:import",          # drive +import
     "docx:document:write_only", "docx:document:readonly",          # docs +update（改过的稿子覆盖原文档）
     "drive:file:upload", "drive:drive.metadata:readonly",          # drive +upload、drive metas batch_query
+    "docs:permission.member:create",                               # drive +member-add（群聊的单共享给本群，T0081）
 )
 # 自检只认缺了就一定失败的这几项：覆盖原文档失败时会改为另导入一份，查链接是上传没回链接时的兜底，
-# 缺它们不该把自检判成不通过、给已经能正常出稿的同事发链接
+# 缺它们不该把自检判成不通过、给已经能正常出稿的同事发链接。共享给群缺权限时稿子照常导入，卡上写一行原因并发链接（share）
 CHECK_SCOPES = ("docs:document.media:upload", "docs:document:import", "drive:file:upload")
 
 STATE_KEY = "userauth.state"          # {"state", "at", "src", "missing"}
-LINK_KEY = "userauth.link"            # {"code", "expires_at", "sent_at"}：还在等用户点的那条链接
+LINK_KEY = "userauth.link"            # {"code", "expires_at", "sent_at", "scopes"}：还在等用户点的那条链接
 FIRST_KEY = "userauth.first_link_at"  # 装好后的那一次发过了没有（本机只发一次）
 LAST_KEY = "userauth.last_link_at"    # 上次发链接的时间
 NEED_KEY = "userauth.need_link"       # 出稿遇到授权类失败：等守护进程发链接
+NOW_KEY = "userauth.need_now"         # worker 卡着等授权：这一次不受 RESEND_AFTER 节流（T0143）
+WANT_KEY = "userauth.want_scopes"     # worker 缺的权限，和 SCOPES 合起来申请（T0143）
+WAIT_KEY = "userauth.waiting"         # 等授权后自动续做的工单号（T0143）
 BACKFILL_KEY = "userauth.backfill"    # 状态从没授权变成可用：等守护进程补发文档
 RECHECK_KEY = "userauth.recheck"      # 终端里刚授权过 / 出稿时用户身份调用又成功了：守护进程下一拍就查
 USE_OK_KEY = "userauth.use_ok_at"     # 最近一次用户身份调用成功的时间（出稿失败记下的「没授权」以它或重新授权作废）
@@ -274,6 +278,110 @@ def mark_failure(con, info: str) -> bool:
         return False
 
 
+SCOPE_RE = re.compile(r"[a-z][a-z0-9_]*(?::[a-z][a-z0-9_.]*){1,2}")
+MAX_WANT_SCOPES = 20
+
+
+def missing_scopes(info: str) -> List[str]:
+    """报错里缺的权限（lark-cli 的 error.missing_scopes，实测字段名）。拿不到就返回空列表：
+    照旧只申请 SCOPES，用户至少能把文档那一路授权好。"""
+    err = _error_of(info)
+    out = []
+    for s in (err.get("missing_scopes") or []):
+        if isinstance(s, str) and SCOPE_RE.fullmatch(s) and s not in out:
+            out.append(s)
+    if not out:
+        req = err.get("required_scope")
+        if isinstance(req, str) and SCOPE_RE.fullmatch(req):
+            out.append(req)
+    return out[:MAX_WANT_SCOPES]
+
+
+def _want_scopes(con) -> List[str]:
+    try:
+        xs = json.loads(metrics.kv_get(con, WANT_KEY) or "")
+    except ValueError:
+        return []
+    return [s for s in xs if isinstance(s, str) and SCOPE_RE.fullmatch(s)][:MAX_WANT_SCOPES] \
+        if isinstance(xs, list) else []
+
+
+def _add_want_scopes(con, scopes: List[str]) -> None:
+    have = _want_scopes(con)
+    for s in scopes:
+        if s not in have and s not in SCOPES:
+            have.append(s)
+    metrics.kv_set(con, WANT_KEY, json.dumps(have[:MAX_WANT_SCOPES], ensure_ascii=False))
+
+
+def waiting_tickets(con) -> List[str]:
+    """等授权后自动续做的工单号（按记下的顺序）。"""
+    try:
+        xs = json.loads(metrics.kv_get(con, WAIT_KEY) or "")
+    except ValueError:
+        return []
+    return [t for t in xs if isinstance(t, str)] if isinstance(xs, list) else []
+
+
+def _add_waiting(con, ticket_id: str) -> None:
+    xs = waiting_tickets(con)
+    if ticket_id not in xs:
+        xs.append(ticket_id)
+        metrics.kv_set(con, WAIT_KEY, json.dumps(xs[:50], ensure_ascii=False))
+
+
+RESUME_TEXT = ("飞书用户身份已授权%s，请重试刚才因为没授权失败的那一步，接着做。"
+               "不用再问用户，也不用等用户回复。")
+
+
+def worker_blocked_reason(info: str) -> str:
+    """worker 因为缺用户授权报 blocked 时，卡上和提醒里写的那句话：用户只要点链接，不用回复。
+    链接由守护进程私信（send_link）；过期没点的下一次遇到再发。"""
+    miss = missing_scopes(info)
+    return ("缺飞书用户授权%s，已私信你授权链接，点完会自动接着做，不用回复这条消息"
+            % ("（%s）" % "、".join(miss[:3]) if miss else ""))
+
+
+def mark_worker_blocked(con, ticket_id: str, info: str) -> bool:
+    """worker 报 blocked 且带着 lark-cli 的授权报错（T0143）：记成没授权、要求马上发链接、
+    把这张单记进等授权的列表。不是授权类报错时返回 False，按普通 blocked 处理。永不抛异常。"""
+    try:
+        if classify(info) != "auth":
+            return False
+        _save(con, _state_of_failure(info), "failure")
+        metrics.kv_set(con, NEED_KEY, str(db.now()))
+        metrics.kv_set(con, NOW_KEY, "1")   # 用户正卡着等：不受 30 分钟节流
+        _add_want_scopes(con, missing_scopes(info))
+        _add_waiting(con, ticket_id)
+        return True
+    except Exception:  # noqa: BLE001  授权状态是附带的：不能挡住汇报本身
+        return False
+
+
+def _resume_waiting(con) -> int:
+    """授权好了：让等着的单自动接着做（用户不用再回复）。被停止 / 暂停的不动——暂停要一直保持。
+    返回续了几张单。"""
+    from . import core
+    ids = waiting_tickets(con)
+    _kv_del(con, WAIT_KEY)
+    if not ids:
+        return 0
+    granted = _want_scopes(con)
+    text = RESUME_TEXT % ("（含 %s）" % "、".join(granted[:3]) if granted else "")
+    n = 0
+    for tid in ids:
+        row = con.execute("SELECT state FROM tickets WHERE id=?", (tid,)).fetchone()
+        if row is None or row["state"] in ("stopped", "held"):
+            continue
+        try:
+            with db.tx(con):
+                core.add_input(con, tid, "auth_ok", text)
+            n += 1
+        except Exception:  # noqa: BLE001  一张单续不上不影响其余
+            pass
+    return n
+
+
 def mark_ok(con) -> None:
     """用户身份调用成功了（导入 / 上传）：记下时间；之前记着没授权的，让守护进程现查一次（不在这里直接改成 ok：
     缺的可能只是另一项权限，直接改会让自检红绿来回跳）。永不抛异常。"""
@@ -354,12 +462,15 @@ def _owner_ok() -> bool:
 
 
 def send_link(con, now: Optional[float] = None) -> bool:
-    """申请一个设备码，私信主人授权卡片。返回是否已排进发件箱。"""
+    """申请一个设备码，私信主人授权卡片。返回是否已排进发件箱。
+    worker 缺的权限（WANT_KEY）和 SCOPES 合起来申请，不然授权了 worker 还是用不上（T0143）。"""
     from . import outbox
     now = db.now() if now is None else now
     if not _owner_ok():
         return False
-    rc, data, raw = _lark(["auth", "login", "--no-wait", "--json", "--scope", " ".join(SCOPES)])
+    want = _want_scopes(con)
+    scopes = list(SCOPES) + [s for s in want if s not in SCOPES]
+    rc, data, raw = _lark(["auth", "login", "--no-wait", "--json", "--scope", " ".join(scopes)])
     url = data.get("verification_url") if isinstance(data, dict) else None
     code = data.get("device_code") if isinstance(data, dict) else None
     if not (isinstance(url, str) and url.startswith("https://") and isinstance(code, str) and code):
@@ -377,11 +488,13 @@ def send_link(con, now: Optional[float] = None) -> bool:
         con.execute("INSERT INTO outbox(ticket_id, reply_to, text, card_json, created_at) VALUES(?,?,?,?,?)",
                     (metrics.SYSTEM_TICKET, metrics.OWNER, text, json.dumps(link_card(url, minutes), ensure_ascii=False),
                      now))
-        metrics.kv_set(con, LINK_KEY, json.dumps({"code": code, "expires_at": now + ttl, "sent_at": now}))
+        metrics.kv_set(con, LINK_KEY, json.dumps({"code": code, "expires_at": now + ttl, "sent_at": now,
+                                                  "scopes": scopes}))
         metrics.kv_set(con, LAST_KEY, str(now))
         if not metrics.kv_get(con, FIRST_KEY):
             metrics.kv_set(con, FIRST_KEY, str(now))
         _kv_del(con, NEED_KEY)
+        _kv_del(con, NOW_KEY)
     return True
 
 
@@ -416,7 +529,7 @@ def forget(con, ticket_id: str, path: str) -> None:
 def backfill(con, importer: Optional[Callable] = None, overwriter: Optional[Callable] = None) -> int:
     """授权好了：把 7 天内因为没授权没导入的稿子导入，每张单一条消息回复在原结果下面。返回补发了几份。
     和发结果时一样：这张单这个路径已经有云文档的 Markdown / 文本稿先覆盖原文档（issue #13），不另导入一份。"""
-    from . import outbox, publish
+    from . import outbox, publish, share
     importer = importer or publish._import
     overwriter = overwriter or publish._overwrite
     con.executescript(publish.SCHEMA)
@@ -469,6 +582,7 @@ def backfill(con, importer: Optional[Callable] = None, overwriter: Optional[Call
                         (str(p), st.st_mtime, st.st_size, url, db.now()))
             forget(con, r["ticket_id"], r["path"])
         outbox._metric(con, r["ticket_id"], "media", "doc:ok", time.monotonic() - start, st.st_size)
+        share.ensure(con, r["ticket_id"], url)  # 群聊的单：补发的文档同样共享给本群（T0081）
         done.setdefault((r["ticket_id"], r["reply_to"]), []).append((p.name, url))
         sent += 1
     for (tid, reply_to), links in done.items():
@@ -499,11 +613,16 @@ def step(con, now: Optional[float] = None) -> str:
         if state == "ok":
             n = backfill(con)
             _kv_del(con, BACKFILL_KEY)
+            resumed = _resume_waiting(con)
+            _kv_del(con, WANT_KEY)
             if load(con).get("state") == "ok":  # 补发时又遇到授权失败就不说「好了」
                 _send_owner_card(con, "✅ 飞书用户身份授权好了", [
                     "以后结果里的稿子会自动导入成云文档、视频会传到云空间。" +
-                    ("之前没导入的 %d 份文档已经补发到原来的单子下面。" % n if n else "")])
+                    ("之前没导入的 %d 份文档已经补发到原来的单子下面。" % n if n else "") +
+                    ("卡住的 %d 张单已经自动接着做了。" % resumed if resumed else "")])
         elif state == "scope":
+            # 用户只同意了一部分：缺的权限留着，下一次链接还带上
+            _resume_waiting(con)
             _send_owner_card(con, "⚠️ 授权完成了，但还缺权限", [
                 "还缺：%s。多半是飞书应用没开通这几项，请管理员在飞书开放平台给应用开通后再试。"
                 % "、".join(load(con).get("missing") or [])], color="orange")
@@ -520,11 +639,14 @@ def step(con, now: Optional[float] = None) -> str:
         return "checked:" + state
     need = metrics.kv_get(con, NEED_KEY)
     last = float(metrics.kv_get(con, LAST_KEY) or 0)
-    if not metrics.kv_get(con, FIRST_KEY) or (need and now - last >= RESEND_AFTER):
+    # worker 卡着等授权（NOW_KEY）：用户正等着，不受 30 分钟节流；有没过期的链接时上面已经 return
+    now_wanted = bool(need and metrics.kv_get(con, NOW_KEY))
+    if not metrics.kv_get(con, FIRST_KEY) or now_wanted or (need and now - last >= RESEND_AFTER):
         if send_link(con, now):
             return "link_sent"
         # 没发出去（主人没配好、申请链接失败）：也按发过算时间，30 分钟后再试，不每分钟重试
         metrics.kv_set(con, LAST_KEY, str(now))
+        _kv_del(con, NOW_KEY)
         if not _owner_ok() and not metrics.kv_get(con, OWNER_ALERT_KEY):
             metrics.kv_set(con, OWNER_ALERT_KEY, "1")
             outbox.alert("飞书用户身份没授权，但守护进程读到的 TICKETD_OWNER 无效，授权链接发不出去")
@@ -561,6 +683,8 @@ class Lane:
             return False
         if now >= self.next_check or metrics.kv_get(con, BACKFILL_KEY) or metrics.kv_get(con, RECHECK_KEY):
             return True
+        if metrics.kv_get(con, NEED_KEY) and metrics.kv_get(con, NOW_KEY):
+            return True  # worker 卡着等授权：下一拍就发链接（T0143）
         return bool(metrics.kv_get(con, NEED_KEY)) and now - float(metrics.kv_get(con, LAST_KEY) or 0) >= RESEND_AFTER
 
     def tick(self, con) -> bool:

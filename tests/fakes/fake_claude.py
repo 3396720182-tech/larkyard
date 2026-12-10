@@ -16,6 +16,8 @@ with Path(".fake_argv.jsonl").open("a", encoding="utf-8") as f:
 history = [json.loads(x)["card"] for x in Path(".fake_argv.jsonl").read_text(encoding="utf-8").splitlines() if x]
 modes = re.findall(r"\[\[fake:([a-z_]+)\]\]", "\n".join(history))
 mode = modes[-1] if modes else "ready"
+if os.environ.get("FAKE_MODE_OVERRIDE") and "--session-id" in argv:  # 换会话后的首轮按测试指定的行为
+    mode = os.environ["FAKE_MODE_OVERRIDE"]
 sid = argv[argv.index("--session-id") + 1] if "--session-id" in argv else argv[argv.index("--resume") + 1]
 
 
@@ -27,6 +29,13 @@ def report(*args):
     subprocess.run(["ticket", "report"] + list(args), check=True)
 
 
+if "--resume" in argv and Path(".lost_sessions").exists() and sid in Path(".lost_sessions").read_text().split():
+    # 会话在 claude 里不存在（T0140）：真实 claude 不发 init，0 秒退出，stderr 和 result.errors 都是这句
+    msg = "No conversation found with session ID: %s" % sid
+    sys.stderr.write(msg + "\n")
+    emit({"type": "result", "subtype": "error_during_execution", "is_error": True, "num_turns": 0,
+          "session_id": sid, "total_cost_usd": 0, "errors": [msg]})
+    sys.exit(1)
 emit({"type": "system", "subtype": "init", "session_id": sid})
 if argv and argv[-1].startswith("/compact"):
     # 会话压缩（ticketd 在上下文很大时先跑这一轮）：不读任务卡、不汇报
@@ -96,6 +105,28 @@ elif mode == "reassign_b":
     else:
         subprocess.run(["ticket", "project", "set", "B"], check=True)
         report("--status", "progress", "--summary", "已申请改到 B")
+elif mode == "reassign_same":
+    # 申请改到本来就在的项目 A：报 progress 结束本轮；下一轮拿到「不用改归属」的通知后报 ready
+    if "不用改归属" in card:
+        v = re.search(r"^- 版本：(\d+)$", Path(os.environ["TICKETD_PROJECT_ARCHIVE"]).read_text(encoding="utf-8"), re.M)
+        Path("结果.md").write_text("## 本单决定\n- 无\n\n## 禁区\n- 无\n\n## 项目现状\n基于档案版本：%s\n按 A 做完\n"
+                                 % v.group(1), encoding="utf-8")
+        report("--status", "ready", "--summary", "按 A 接着做完了")
+    else:
+        subprocess.run(["ticket", "project", "set", "A"], check=True)
+        report("--status", "progress", "--summary", "已申请改到 A")
+elif mode == "reassign_b_crash":
+    # 改了归属、报了 progress，随后模型接口出错退出：要按临时故障重试，不能当成正常的交接轮
+    if "改到项目「B」" in card:
+        v = re.search(r"^- 版本：(\d+)$", Path(os.environ["TICKETD_PROJECT_ARCHIVE"]).read_text(encoding="utf-8"), re.M)
+        Path("结果.md").write_text("## 本单决定\n- 无\n\n## 禁区\n- 无\n\n## 项目现状\n基于档案版本：%s\n按 B 做完\n"
+                                 % v.group(1), encoding="utf-8")
+        report("--status", "ready", "--summary", "重试后按 B 做完了")
+    else:
+        subprocess.run(["ticket", "project", "set", "B"], check=True)
+        report("--status", "progress", "--summary", "已申请改到 B")
+        sys.stderr.write("API Error: 529 overloaded\n")
+        sys.exit(1)
 elif mode == "progress":
     report("--status", "progress", "--summary", "写核心代码")
     emit({"type": "assistant", "message": {"content": [
@@ -139,6 +170,38 @@ elif mode in ("bg_wait", "bg_api_error"):
     emit({"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "Bash", "input": {
         "command": "genshot sheet", "description": "出联系表"}}]}})
     report("--status", "ready", "--summary", "后台任务跑完了")
+elif mode == "fg_task_noreport":
+    # 只有前台命令的任务事件、没交汇报：照常记失败，不补一轮
+    emit({"type": "system", "subtype": "task_started", "task_id": "bfg", "description": "跑全部单测",
+          "task_type": "local_bash", "is_backgrounded": False})
+    emit({"type": "system", "subtype": "task_notification", "task_id": "bfg", "status": "completed", "output_file": ""})
+    emit({"type": "assistant", "message": {"content": [{"type": "text", "text": "我忘了汇报"}]}})
+    emit({"type": "result", "subtype": "success", "is_error": False, "duration_ms": 10, "permission_denials": []})
+elif mode in ("bg_agent_missed", "bg_agent_missed_always"):
+    # T0140：后台子代理在本轮还在干活时就结束了（通知夹在轮中），模型没注意到，结束本轮、没交汇报，进程退出
+    if mode == "bg_agent_missed" and "后台任务已经结束" in card:
+        report("--status", "ready", "--summary", "读了审查结果接着做完了")
+        sys.exit(0)
+    emit({"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "Agent", "input": {
+        "description": "对抗审查", "run_in_background": True}}]}})
+    # 真实 claude 对较长的前台命令、子代理自己的命令也发任务事件（is_backgrounded=False / 带 parent_task_id）
+    emit({"type": "system", "subtype": "task_started", "task_id": "bfg", "description": "跑全部单测",
+          "task_type": "local_bash", "is_backgrounded": False})
+    emit({"type": "system", "subtype": "task_notification", "task_id": "bfg", "status": "completed",
+          "output_file": "", "summary": "前台命令跑完了"})
+    emit({"type": "system", "subtype": "task_started", "task_id": "a1", "description": "对抗审查",
+          "task_type": "local_agent", "is_backgrounded": True})
+    emit({"type": "system", "subtype": "task_started", "task_id": "bsub", "description": "子代理里的命令",
+          "task_type": "local_bash", "is_backgrounded": False, "parent_task_id": "a1", "owned_by_subagent": True})
+    emit({"type": "system", "subtype": "task_notification", "task_id": "bsub", "status": "completed", "summary": "子代理命令"})
+    emit({"type": "system", "subtype": "task_started", "task_id": "b2", "description": "后台端到端",
+          "task_type": "local_bash", "is_backgrounded": False})
+    emit({"type": "system", "subtype": "task_updated", "task_id": "b2", "patch": {"is_backgrounded": True}})
+    emit({"type": "user", "message": {"content": [{"type": "tool_result", "content": "started"}]}})
+    emit({"type": "system", "subtype": "task_notification", "task_id": "a1", "status": "completed",
+          "output_file": "/tmp/fake-tasks/a1.output", "summary": "审查发现 3 个问题。" + "细节" * 400 + "【结论末尾】"})
+    emit({"type": "assistant", "message": {"content": [{"type": "text", "text": "等审查子代理的结果"}]}})
+    emit({"type": "result", "subtype": "success", "is_error": False, "duration_ms": 10, "permission_denials": []})
 elif mode == "poison":
     msg = "API Error: 400 tool_result content[1] is a document, which the tool-result protocol cannot represent"
     emit({"type": "result", "subtype": "success", "is_error": True, "duration_ms": 10, "result": msg})

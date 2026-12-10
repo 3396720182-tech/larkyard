@@ -7,11 +7,14 @@ import time
 from pathlib import Path
 from typing import Dict, List, Optional
 
-from . import card as status_card, config, core, db, executors, metrics, procs, safefs, templates, usage, worker
+from . import card as status_card, config, core, db, executors, host, metrics, procs, safefs, states, templates, usage, worker
 
 RECOVERY_TEXT = ("服务重启打断了上一轮。先检查工单目录和已发出的消息，确认哪些外部动作已经完成，"
                  "再决定是否重做；不要重复发送或重复创建。")
 RETRY_TEXT = "上一轮因网络或模型接口临时故障中断，请从中断处继续。"
+BG_MISSED_TEXT = ("上一轮没交汇报就结束了，但你起的这些后台任务已经结束（完成通知可能夹在你干活的中途、被漏看了）。"
+                  "它们不会再通知你，不要再等：用下面交回的结果接着把工单做完并汇报。\n\n")
+BG_STATUS = {"completed": "已完成", "failed": "失败", "stopped": "被停止，没有完整结果", "killed": "被停止，没有完整结果"}
 STDERR_TAIL = 64 * 1024
 ROUND_MAX_REPORTS = 20  # 一轮最多收这么多份汇报（含 progress），防止 worker 刷屏
 STALL_SAMPLE = 30.0     # 疑似卡住之后，每隔多少秒看一次这次工具调用起的进程有没有在消耗 CPU
@@ -117,6 +120,7 @@ class Running:
                  stream_offset: int, stderr_offset: int, executor: str = "claude", session_id: str = ""):
         self.proc = proc
         self.normalize = executors.get(executor).normalizer()
+        self.executor = executor
         self.session_id = session_id
         self.ticket_id = ticket_id
         self.workdir = workdir
@@ -130,6 +134,7 @@ class Running:
         # 只看收尾时的状态会把这次打断当成普通失败（外部复查：发信号 → 继续 → 收尾）
         self.user_halt: Optional[str] = None
         self.timed_out = False
+        self.handoff = False  # 本轮是改归属的交接轮（报了 progress、留下新项目的输入、正常退出）
         self.last_text = ""
         self.result: Optional[dict] = None
         # 状态卡用：ticketd 观测到的最后动作（工具调用/结果），和 worker 是否已交终态汇报
@@ -140,6 +145,8 @@ class Running:
         self.reported = False
         self.idle_since: Optional[float] = None  # 最近一个事件是 result（本轮已结束、进程还挂着）的起始时刻
         self.bg: Dict[str, str] = {}             # 还没结束的后台任务：task_id → 描述
+        self.bg_done: Dict[str, dict] = {}       # 本轮里已结束的后台任务：task_id → 描述 / 状态 / 结果文件 / 摘要（T0140）
+        self.bg_back: Dict[str, str] = {}        # 真放到后台的任务（不含前台命令和子代理自己的命令）：task_id → 描述
         self.bg_shown: Optional[str] = None      # 已写进 tickets.bg_wait 的内容
         self.api_alerted = False                 # 本轮的模型接口报错已推过提醒
         # 卡住分级处置（issue #16）
@@ -156,14 +163,24 @@ class Running:
         self.started_wall = db.now()               # 这一轮（含压缩轮）真实的开始时刻，rounds 表用
         self.compact = False                       # 这是一轮会话压缩（不投递输入、不要求汇报）
         self.compacted = False                     # 看到了 compact_boundary
+        self.init_seen = False                     # 看到了 system/init（会话真的起来了）
+        self.session_switched = False              # 会话找不到、调度器已自动换了新会话（T0140）
         self.cap_pending: Dict[str, str] = {}      # 调用了技能脚本、还没看到结果的工具调用：tool_use_id → 技能名
 
 
 def _halted(r: "Running", t) -> Optional[str]:
-    """这一轮是不是被用户暂停 / 停止打断的：优先用发信号时记下的原因，没发过信号再看工单当前状态。"""
+    """这一轮是不是被用户暂停 / 停止打断的：优先用发信号时记下的原因，没发过信号再看工单当前状态。
+    工单已经换了会话（停止后马上 restart，T0140）也算停止：这个进程属于旧会话，它的汇报和退出都不能再改工单。"""
     if r.user_halt:
         return r.user_halt
+    if _replaced(r, t) and not r.session_switched:
+        return "stopped"
     return t["state"] if t["state"] in ("held", "stopped") else None
+
+
+def _replaced(r: "Running", t) -> bool:
+    """进程跑的会话已经不是工单现在的会话（用户换了会话）。Codex 首轮拿到 thread_id 时 r.session_id 会一起更新。"""
+    return bool(r.session_id) and r.session_id != t["session_id"]
 
 
 class AdoptedProc:
@@ -262,10 +279,21 @@ class Scheduler:
                 _wait_exited(t["pid"])
             _sweep_orphans(_spool_of(t["workdir"]), procs.SIGKILL)
             core.ingest_spool(self.con, t["id"], str(Path(t["workdir"]) / ".reports"))
+            # 这一轮已经交了终态汇报（结果卡已排进发件箱）：照正常结束收尾。原来一律补恢复输入，worker 会再跑一轮、
+            # 再发一张结果卡（平台路线图 P0-7）。按 started_at 分轮，和状态卡、结果卡一致
+            final = self.con.execute(
+                "SELECT status FROM reports WHERE ticket_id=? AND status<>'progress' AND created_at>=?"
+                " ORDER BY id DESC LIMIT 1", (t["id"], t["started_at"])).fetchone() if t["started_at"] else None
+            if final:
+                self._close_round(t["id"], final["status"])
+                self.log(t["workdir"], "服务重启，这一轮已经交了汇报，不再续做")
+                continue
             with db.tx(self.con):
-                core.touch(self.con, t["id"], state="idle", pid=None, bg_wait=None)
-                core.add_input(self.con, t["id"], "recovery", RECOVERY_TEXT)
-            self.log(t["workdir"], "服务重启，已安排恢复")
+                # 只认还是 running 的：杀进程、收汇报这几秒里用户可能停了或暂停了，不能改回 idle 再续做（P1-7）
+                recovered = states.move(self.con, t["id"], "recover", pid=None, bg_wait=None)
+                if recovered:
+                    core.add_input(self.con, t["id"], "recovery", RECOVERY_TEXT)
+            self.log(t["workdir"], "服务重启，已安排恢复" if recovered else "服务重启时用户已经停止或暂停了这张单，不再续做")
         self.con.execute("DELETE FROM locks")
 
     def shutdown(self, wait: float = 10.0) -> None:
@@ -312,13 +340,14 @@ class Scheduler:
     # ---------- 启动 ----------
     def _launch(self) -> None:
         rows = self.con.execute(
-            "SELECT * FROM tickets t WHERE t.state IN ('queued','idle','failed') AND t.retry_at<=? AND t.auto_halted=0"
+            "SELECT * FROM tickets t WHERE t.state IN (%s) AND t.retry_at<=? AND t.auto_halted=0"
             " AND EXISTS(SELECT 1 FROM inputs i WHERE i.ticket_id=t.id AND i.status='pending'"
             # 改归属的输入只在最近一份汇报是 progress（worker 改完归属报 progress 等下一轮）或还没有汇报时才起一轮；
             # 已做完、在等用户的单留给下一次追问一起送，不为它单独花一轮
             "   AND (i.kind NOT IN (%s) OR COALESCE((SELECT r.status FROM reports r WHERE r.ticket_id=t.id"
             "        ORDER BY r.id DESC LIMIT 1), 'progress')='progress'))"
-            " ORDER BY t.created_at" % ",".join("'%s'" % k for k in core.PROJECT_INPUT_KINDS),
+            " ORDER BY t.created_at" % (",".join("'%s'" % k for k in states.RUNNABLE),
+                                        ",".join("'%s'" % k for k in core.PROJECT_INPUT_KINDS)),
             (db.now(),)).fetchall()
         for t in rows:
             if len(self.running) >= config.max_workers():
@@ -341,11 +370,12 @@ class Scheduler:
         tid = t["id"]
         workdir = Path(t["workdir"])
         with db.tx(self.con):
-            if core.get(self.con, tid)["state"] not in ("queued", "idle", "failed"):
+            t = core.get(self.con, tid)  # 候选行读出后用户可能换了会话：会话号、任务卡一律用事务里的这一行
+            if t["state"] not in ("queued", "idle", "failed") or not self._needs_compact(t):
                 return False
             mark = self.con.execute("SELECT COALESCE(MAX(id),0) FROM reports WHERE ticket_id=?", (tid,)).fetchone()[0]
-            core.touch(self.con, tid, state="running", last_action_at=db.now(), stall_alerted=0,
-                       last_step="压缩会话（上一轮上下文约 %d 万 token）" % ((t["ctx_tokens"] or 0) // 10000))
+            states.move(self.con, tid, "start", last_action_at=db.now(), stall_alerted=0,
+                        last_step="压缩会话（上一轮上下文约 %d 万 token）" % ((t["ctx_tokens"] or 0) // 10000))
         fds: List[int] = []
         try:
             fout = safefs.open_append(workdir / ".stream.jsonl")
@@ -358,7 +388,7 @@ class Scheduler:
         except Exception as e:
             # 压缩起不来就不压了，照常续做（ctx_tokens 清零，不会每个 tick 都再试）
             core.touch(self.con, tid, ctx_tokens=0)
-            core.touch_if(self.con, tid, ("running",), state="idle")
+            states.move(self.con, tid, "finish")
             metrics.record(self.con, tid, "compact_failed", repr(e))
             self.log(str(workdir), "压缩会话没能启动，照常续做：%r" % e)
             return False
@@ -380,8 +410,11 @@ class Scheduler:
         gp = core.grants(self.con, tid)
         workdir = Path(t["workdir"])
         with db.tx(self.con):
-            if core.get(self.con, tid)["state"] not in ("queued", "idle", "failed"):
-                return False  # 读取候选行之后用户可能已停止/暂停
+            # 读取候选行之后用户可能已停止/暂停，或「换会话」（restart）：会话号、任务卡、命令一律用事务里重读的这一行，
+            # 否则新会话的输入会被 --resume 旧会话的进程领走，下一个 tick 又被当成换过会话杀掉，输入白白消耗
+            t = core.get(self.con, tid)
+            if t["state"] not in ("queued", "idle", "failed") or self._needs_compact(t):
+                return False
             held = self.con.execute("SELECT path, ticket_id FROM locks WHERE ticket_id<>?", (tid,)).fetchall()
             if any(overlaps(g, h["path"]) for g in gp for h in held):
                 return False
@@ -393,7 +426,7 @@ class Scheduler:
             # 输入此时只是「认领」：进程真的起来之后才标 delivered（见下面）。原来在这里就标掉，worker 没起来时
             # 追问已经算投递过，用户说「继续」时任务卡里没有它（外部评测 P1）；守护进程在两者之间崩溃同理
             mark = self.con.execute("SELECT COALESCE(MAX(id),0) FROM reports WHERE ticket_id=?", (tid,)).fetchone()[0]
-            core.touch(self.con, tid, state="running")
+            states.move(self.con, tid, "start")
         fds: List[int] = []
         try:
             # 工单目录对 worker 可写而守护进程不在沙箱里：这里的文件一律经 safefs 打开（不跟随链接、不阻塞）
@@ -451,7 +484,7 @@ class Scheduler:
         core.touch(self.con, tid, started_at=db.now())  # 这一轮从这里算起：结果卡的用时、阶段不串到上一轮
         core.add_report(self.con, tid, "failed", "无法启动 worker：%s" % e,
                         ask="处理好之后引用这条消息回复「继续」，这一轮的输入会原样交给 worker")
-        core.touch_if(self.con, tid, ("running",), state="failed", pid=None, auto_halted=1)
+        states.move(self.con, tid, "fail", pid=None, auto_halted=1)
         self.log(workdir, "无法启动 worker，停止自动调度：%r" % e)
 
     # ---------- 监视与收割 ----------
@@ -476,8 +509,18 @@ class Scheduler:
         if bg is not None:
             if bg[0] == "start":
                 r.bg[bg[1]] = bg[2]
+                r.bg_done.pop(bg[1], None)  # 结束过又被 SendMessage 续跑：旧结果作废
+                if worker.bg_task_is_background(ev):
+                    r.bg_back[bg[1]] = bg[2]
             else:
-                r.bg.pop(bg[1], None)
+                desc = r.bg.pop(bg[1], None)
+                if bg[1] in r.bg_back:
+                    done = worker.bg_task_done(ev) or {}
+                    done["desc"] = r.bg_back[bg[1]] or desc or "后台任务"
+                    r.bg_done[bg[1]] = done
+        elif worker.bg_task_moved_to_background(ev):  # 前台命令中途转到后台（task_updated）
+            tid_ = ev.get("task_id")
+            r.bg_back[tid_] = r.bg.get(tid_) or "后台任务"
         kind, sub = ev.get("type"), ev.get("subtype")
         if kind == "result":
             r.idle_since = time.monotonic()
@@ -491,13 +534,18 @@ class Scheduler:
         if worker.last_step(ev):
             r.tool_started = time.time()
         if ev.get("type") == "system" and ev.get("subtype") == "init":
+            r.init_seen = True
+            # 只改「工单现在的会话仍是这个进程的会话」的那一行：用户已换会话时，旧进程的 init 不能把新会话标成已建立
+            # （T0140：之后每一轮都 --resume 一个不存在的会话，0 秒失败）
             sid = ev.get("session_id")
             if isinstance(sid, str) and sid and sid != r.session_id:
                 # Codex 不能预先指定会话 ID：首轮从 thread.started 拿到真实 ID 再回写
-                r.session_id = sid
-                core.touch(self.con, r.ticket_id, session_started=1, session_id=sid)
+                if self.con.execute("UPDATE tickets SET session_started=1, session_id=?, updated_at=? WHERE id=?"
+                                    " AND session_id=?", (sid, db.now(), r.ticket_id, r.session_id)).rowcount:
+                    r.session_id = sid
             else:
-                core.touch(self.con, r.ticket_id, session_started=1)
+                self.con.execute("UPDATE tickets SET session_started=1, updated_at=? WHERE id=? AND session_id=?",
+                                 (db.now(), r.ticket_id, r.session_id))
         elif ev.get("type") == "assistant":
             msg = ev.get("message")
             content = msg.get("content") if isinstance(msg, dict) else None
@@ -664,7 +712,7 @@ class Scheduler:
                 return
             self.con.execute("UPDATE runs SET status='running', started_at=? WHERE id=?", (now, rid))
             # 不改 started_at：这不是新的一轮，状态卡保持上一轮的结果；state=running 挡住同时起 worker
-            core.touch(self.con, tid, state="running", last_step="沙箱外执行 R%d" % rid, last_action_at=now)
+            states.move(self.con, tid, "start_run", last_step="沙箱外执行 R%d" % rid, last_action_at=now)
         workdir = t["workdir"]
         log_path = Path(workdir) / ("沙箱外执行-R%d.log" % rid)
         fout = None
@@ -696,7 +744,7 @@ class Scheduler:
                                  (db.now(), rid))
                 core.add_input(self.con, tid, "run_result",
                                "## 沙箱外执行结果（R%d）\n没能启动：%s。脚本没有执行。" % (rid, e))
-                core.touch_if(self.con, tid, ("running",), state="idle")
+                states.move(self.con, tid, "finish")
             self.log(workdir, "沙箱外执行 R%d 没能启动：%r" % (rid, e))
             return
         finally:
@@ -738,7 +786,7 @@ class Scheduler:
             self.con.execute("UPDATE runs SET status='done', exit_code=?, finished_at=? WHERE id=?",
                              (code, db.now(), rp.run_id))
             core.add_input(self.con, tid, "run_result", "\n".join(lines))
-            core.touch_if(self.con, tid, ("running",), state="idle", last_action_at=db.now())
+            states.move(self.con, tid, "finish", last_action_at=db.now())
         for p in (rp.script_path, rp.script_path.with_suffix(".exit")):
             try:
                 p.unlink()
@@ -759,8 +807,8 @@ class Scheduler:
         tid = r.ticket_id
         with db.tx(self.con):
             self._requeue_inputs(r, t, add_input)
-            core.touch_if(self.con, tid, ("running",), state="idle", pid=None, retries=t["retries"] + 1,
-                          retry_at=db.now() + delay, **fields)
+            states.move(self.con, tid, "finish", pid=None, retries=t["retries"] + 1,
+                        retry_at=db.now() + delay, **fields)
 
     def _outage(self, r: Running, t, reason: str, detail: str, account: bool, add_input: bool = True) -> None:
         tid = r.ticket_id
@@ -796,7 +844,7 @@ class Scheduler:
         metrics.end_outage(self.con, tid, "expired")
         with db.tx(self.con):
             self._requeue_inputs(r, t, add_input)
-            core.touch_if(self.con, tid, ("running",), state="failed", pid=None, outage_since=None, auto_halted=1)
+            states.move(self.con, tid, "fail", pid=None, outage_since=None, auto_halted=1)
         self.log(r.workdir, "%s，不再自动重试，本轮失败，等用户回复「继续」" % reason)
 
     def _show_bg_wait(self, r: Running, waiting: bool) -> None:
@@ -814,11 +862,17 @@ class Scheduler:
         if r.proc.poll() is None:
             t = core.get(self.con, tid)
             state = t["state"]
-            if state == "running":
+            if state == "running" and not _replaced(r, t):
                 self._while_running(r, t)
-            if r.term_at is None and state in ("stopped", "held"):
-                r.user_halt = state
-                self._terminate(r, "用户停止" if state == "stopped" else "用户暂停")
+            if r.term_at is None and (state != "running" or _replaced(r, t)):
+                # 进程还活着，工单却已不在 running：用户停止 / 暂停了它。停止后马上「继续」或「换会话」时，调度器
+                # 一个 tick 都没看到 stopped，状态已经回到 idle（T0140：stop + restart 相隔几毫秒，旧进程又跑了 44 分钟，
+                # 还把 session_started 记到了从没建出来的新会话上）。只有 _settle 会在进程活着时把 running 改走
+                r.user_halt = state if state in ("stopped", "held") else ("stopped" if _replaced(r, t) else "held")
+                why = {"held": "用户暂停"}.get(r.user_halt, "用户停止")
+                if state not in ("stopped", "held"):
+                    why += "（工单已%s）" % ("换了会话" if _replaced(r, t) else "恢复")
+                self._terminate(r, why)
             elif r.term_at is None and time.monotonic() - r.started > config.turn_timeout():
                 r.timed_out = True
                 self._terminate(r, "超时")
@@ -844,12 +898,14 @@ class Scheduler:
             self._settle(r)
             t = core.get(self.con, tid)
             halt = _halted(r, t)
-            if r.compact and halt:
+            if r.session_switched:
+                outcome = "session_lost"
+            elif r.compact and halt:
                 outcome = halt  # 被用户打断的压缩不算压缩失败（不进压缩统计）
             elif r.compact:
                 outcome = "compact" if r.compacted else "compact_failed"
             else:
-                outcome = metrics.round_outcome(self.con, t)
+                outcome = "handoff" if r.handoff else metrics.round_outcome(self.con, t)
                 if halt and outcome == t["state"]:  # 没有汇报：按打断原因记，不记成收尾时已恢复的 idle
                     outcome = halt
                 if r.ctx_max:
@@ -857,7 +913,7 @@ class Scheduler:
             metrics.add_round(self.con, t, r.round_cost, outcome, r.ctx_max, started=r.started_wall)
         except Exception as e:  # 收割出错也不能让工单卡在 running、锁不释放
             self.con.execute("DELETE FROM locks WHERE ticket_id=?", (tid,))
-            core.touch_if(self.con, tid, ("running",), state="failed", pid=None)
+            states.move(self.con, tid, "fail", pid=None)
             self.log(r.workdir, "收割出错：%r" % e)
             try:
                 core.add_report(self.con, tid, "failed", "ticketd 内部错误：%r" % e)
@@ -874,7 +930,7 @@ class Scheduler:
         err = worker.result_error_text(r.result)
         if r.compacted and not err:
             core.touch(self.con, tid, pid=None, ctx_tokens=0, bg_wait=None)
-            core.touch_if(self.con, tid, ("running",), state="idle")
+            states.move(self.con, tid, "finish")
             metrics.record(self.con, tid, "compact")
             self.log(r.workdir, "会话压缩完成，接着投递这一轮的输入")
             return
@@ -887,6 +943,8 @@ class Scheduler:
             # 用发信号时记下的原因判断：信号发出后、收尾前用户已经点了「继续」，工单状态已是 idle
             self.log(r.workdir, "会话压缩被用户%s打断，保留上下文规模，恢复后重新判断是否压缩" % (
                 "暂停" if halt == "held" else "停止"))
+            return
+        if self._session_lost(r, t):
             return
         stderr_text = _read_from(Path(r.workdir) / ".stderr.log", r.stderr_offset)
         acct = worker.account_error(err, r.last_text, stderr_text)
@@ -906,7 +964,7 @@ class Scheduler:
                              add_input=False)
             return
         core.touch(self.con, tid, ctx_tokens=0)
-        core.touch_if(self.con, tid, ("running",), state="idle")
+        states.move(self.con, tid, "finish")
         metrics.record(self.con, tid, "compact_failed", detail)
         self.log(r.workdir, "会话压缩没有成功（%s），照常续做" % detail)
 
@@ -917,6 +975,78 @@ class Scheduler:
             "SELECT 1 FROM reports WHERE ticket_id=? AND id>? AND status='progress' LIMIT 1", (tid, mark)).fetchone()
             and self.con.execute("SELECT 1 FROM inputs WHERE ticket_id=? AND status='pending' AND kind IN (%s) LIMIT 1"
                                  % q, (tid,) + core.PROJECT_INPUT_KINDS).fetchone())
+
+    def _session_lost(self, r: Running, t) -> bool:
+        """claude --resume 的会话不存在（T0140）：原来每一轮都 0 秒失败，用户的「执行」被吞掉、工单记失败。
+        现在自动换新会话，这一轮的输入原样交给新会话（core.session_lost）。只认 Claude 的续做轮。"""
+        if r.executor != "claude" or r.init_seen or not t["session_started"] or t["session_id"] != r.session_id:
+            return False  # 会话起来过（有 init）就不是这个错：报错里引用了这句话的真实轮次不算
+        if not worker.session_missing(r.result, _read_from(Path(r.workdir) / ".stderr.log", r.stderr_offset)):
+            return False
+        last_user = self.con.execute("SELECT MAX(id) FROM inputs WHERE ticket_id=? AND kind IN (%s)"
+                                     % ",".join("?" * len(core.USER_INPUT_KINDS)),
+                                     (r.ticket_id,) + core.USER_INPUT_KINDS).fetchone()[0] or 0
+        if self.con.execute("SELECT 1 FROM inputs WHERE ticket_id=? AND kind='session_lost' AND id>? LIMIT 1",
+                            (r.ticket_id, last_user)).fetchone():
+            # 用户上次说话以来已经自动换过一次，新会话又找不到了：多半是本机 Claude Code 存不住会话，换多少次都一样
+            if r.compact:
+                core.touch(self.con, r.ticket_id, ctx_tokens=0)
+            core.add_report(self.con, r.ticket_id, "failed", "会话又找不到了：自动换过一次新会话，还是存不住",
+                            ask="多半是本机 Claude Code 存不住会话（~/.claude 写不进去、磁盘满了）。处理好后引用这条消息回复「继续」")
+            states.move(self.con, r.ticket_id, "fail", pid=None, auto_halted=1)
+            self.log(r.workdir, "会话 %s 找不到了，用户上次说话以来已自动换过一次会话，不再换：记失败" % r.session_id)
+            return True
+        r.session_switched = True
+        core.session_lost(self.con, r.ticket_id, r.input_ids)
+        if r.compact:
+            core.touch(self.con, r.ticket_id, ctx_tokens=0)  # 新会话从头开始，用不着压缩
+        metrics.record(self.con, r.ticket_id, "session_lost", r.session_id)
+        self.log(r.workdir, "会话 %s 在 Claude Code 里找不到了：自动换新会话，这一轮的输入原样交给新会话" % r.session_id)
+        return True
+
+    def _missed_bg(self, r: Running, t) -> bool:
+        """正常退出（有 result、退出码 0、不是模型接口报错）却没交汇报，而本轮里 worker 放到后台的任务已经结束：多半是完成
+        通知夹在模型干活的中途、被漏看了，模型以为任务还在跑就结束了本轮（T0140：审查子代理 00:13 就交了结果，worker 定时
+        醒来空等了 40 多分钟）。把这些任务的结果交给下一轮接着做，不直接记失败。用户上次说话以来只补一次：补的那一轮
+        还不汇报就照常记失败（重试轮、停了再继续也算在这一次里）。"""
+        if not r.bg_done or r.result is None or r.proc.returncode != 0 or worker.result_error_text(r.result):
+            return False
+        user_kinds = core.USER_INPUT_KINDS + ("session_lost",)  # 换了会话：新会话还没补过
+        last_user = self.con.execute("SELECT MAX(id) FROM inputs WHERE ticket_id=? AND kind IN (%s)"
+                                     % ",".join("?" * len(user_kinds)), (r.ticket_id,) + user_kinds).fetchone()[0] or 0
+        if self.con.execute("SELECT 1 FROM inputs WHERE ticket_id=? AND kind='bg_missed' AND id>? LIMIT 1",
+                            (r.ticket_id, last_user)).fetchone():
+            return False
+        # 子代理（有摘要的）优先，其次按完成先后；最多 6 条，免得把要救的那条结果挤掉
+        done = sorted(r.bg_done.values(), key=lambda d: not d.get("summary"))[:6]
+        lines = []
+        for d in done:
+            st = d.get("status") or ""
+            label = BG_STATUS.get(st, st or "已结束")
+            line = "### %s（%s）" % (d.get("desc") or "后台任务", label)
+            if d.get("summary"):
+                line += "\n交回的结果：\n%s" % d["summary"]
+            if d.get("output_file"):
+                line += "\n完整输出 / 对话记录：%s" % d["output_file"]
+            lines.append(line)
+        left = [desc for tid_, desc in r.bg_back.items() if tid_ not in r.bg_done]
+        if left:
+            lines.append("### 进程退出时还没结束、已被清理的后台任务（需要的话重跑）\n" + "\n".join("- " + x for x in left))
+        with db.tx(self.con):
+            core.add_input(self.con, r.ticket_id, "bg_missed", BG_MISSED_TEXT + "\n\n".join(lines))
+            states.move(self.con, r.ticket_id, "finish", pid=None)
+        metrics.record(self.con, r.ticket_id, "bg_missed", "、".join(d.get("desc") or "" for d in done))
+        self.log(r.workdir, "未交汇报就结束了本轮，但本轮的 %d 个后台任务已经结束：交给下一轮接着做" % len(r.bg_done))
+        return True
+
+    def _close_round(self, tid: str, last_status: str) -> None:
+        """交上终态汇报的一轮正常收尾（_settle 和重启恢复共用）。记「已恢复」和改状态在一个事务里，
+        中间崩了不会留下半截（平台路线图 P0-7）。"""
+        with db.tx(self.con):
+            # 交上汇报了：模型接口是通的。之前在故障等待里的，记一条「已恢复」（控制台出错记录：持续多久、已恢复，T0109）
+            metrics.end_outage(self.con, tid, "recovered")
+            states.move(self.con, tid, "fail" if last_status == "failed" else "finish",
+                        pid=None, retries=0, retry_at=0, outage_since=None, bg_wait=None)
 
     def _settle(self, r: Running) -> None:
         tid = r.ticket_id
@@ -933,6 +1063,10 @@ class Scheduler:
         self.log(r.workdir, "进程退出 code=%s" % code)
         if halt:
             core.touch(self.con, tid, pid=None)
+            if halt == "stopped":
+                n = core.discard_spool(_spool_of(t["workdir"]))
+                if n:
+                    self.log(r.workdir, "被停掉的进程留下 %d 份没收的汇报，已作废" % n)
             return
         if r.stall_aborted:
             step = t["last_step"] or "当前步骤"
@@ -940,27 +1074,28 @@ class Scheduler:
                             "卡在「%s」超过 %d 分钟没有进展，已中止这一轮" % (templates.short(step, 40),
                                                                    int(config.stall_abort() // 60)),
                             ask="多半是环境问题（网络盘、权限、外部服务）。处理好后引用这条回复「继续」，会用同一个会话接着做")
-            core.touch_if(self.con, tid, ("running",), state="idle", pid=None)
+            states.move(self.con, tid, "finish", pid=None)
             return
         if r.timed_out:
             core.add_report(self.con, tid, "blocked",
                             "运行超过 %d 分钟已中止" % int(config.turn_timeout() // 60),
                             ask="是否继续？引用这条消息回复即可")
-            core.touch_if(self.con, tid, ("running",), state="idle", pid=None)
+            states.move(self.con, tid, "finish", pid=None)
             return
         reports = self.con.execute("SELECT * FROM reports WHERE ticket_id=? AND id>? AND status<>'progress'"
                                    " ORDER BY id", (tid, r.report_mark)).fetchall()
-        if not reports and self._project_handoff(tid, r.report_mark):
-            # worker 改了归属、报 progress 结束本轮（prompts/worker.md）：正常结束，下一轮带上新项目的摘要
+        if not reports and self._session_lost(r, t):
+            return
+        if (not reports and code == 0 and not worker.result_error_text(r.result)
+                and self._project_handoff(tid, r.report_mark)):
+            # worker 改了归属、报 progress 结束本轮（prompts/worker.md）：正常结束，下一轮带上新项目的摘要。
+            # 只认正常退出的：报完 progress 后崩了（接口出错、非零退出）走下面的重试 / 故障等待，留着的输入随重试一起送
+            r.handoff = True
             metrics.end_outage(self.con, tid, "recovered")
-            core.touch_if(self.con, tid, ("running",), state="idle", pid=None, retries=0, retry_at=0, outage_since=None)
+            states.move(self.con, tid, "finish", pid=None, retries=0, retry_at=0, outage_since=None)
             return
         if reports:
-            # 交上汇报了：模型接口是通的。之前在故障等待里的，记一条「已恢复」（控制台出错记录：持续多久、已恢复，T0109）
-            metrics.end_outage(self.con, tid, "recovered")
-            core.touch_if(self.con, tid, ("running",),
-                          state="failed" if reports[-1]["status"] == "failed" else "idle",
-                          pid=None, retries=0, retry_at=0, outage_since=None)
+            self._close_round(tid, reports[-1]["status"])
             return
         stderr_text = _read_from(Path(r.workdir) / ".stderr.log", r.stderr_offset)
         err = worker.result_error_text(r.result)
@@ -981,6 +1116,8 @@ class Scheduler:
             self._outage(r, t, "模型接口%s" % acct if acct else "网络或模型接口故障",
                          worker._short(err or r.last_text or stderr_text, 200), bool(acct))
             return
+        if self._missed_bg(r, t):
+            return
         summary = "worker 未交汇报就退出（code=%s）" % code
         if r.last_text:
             summary += "：" + worker._short(r.last_text, 200)
@@ -989,4 +1126,4 @@ class Scheduler:
             # 不可恢复的 4xx（如网关不支持 PDF 类型的 tool_result）已经写进会话历史，续做多半还是同一个错误（issue #14）
             ask = "追问后还是同样的错误，就说「换新会话重来 %s」（工单目录和历次追问会带上）" % tid
         core.add_report(self.con, tid, "failed", summary, ask=ask)
-        core.touch_if(self.con, tid, ("running",), state="failed", pid=None)
+        states.move(self.con, tid, "fail", pid=None)

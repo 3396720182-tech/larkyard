@@ -71,6 +71,9 @@ def samples():
     out.append(("结果卡 稿子导入失败", templates.with_doc_failures(
         templates.result_card(tid, t()["title"], wd, "ready", "一句话结果", [wd + "/稿子.md"], None, ["读代码"], 600),
         [("稿子.md", wd + "/稿子.md", "strict mode: user identity disabled")], wd)))
+    out.append(("结果卡 没能共享给群", templates.with_share_failures(templates.with_doc_links(
+        templates.result_card(tid, t()["title"], wd, "ready", "一句话结果", [wd + "/稿子.md"], None, ["读代码"], 600),
+        [("稿子.md", "https://example.feishu.cn/docx/x")]), [("稿子.md", "飞书拒绝了（Permission denied）")])))
     # 缺飞书用户身份授权（T0107）：私信主人的授权卡片、授权后补发文档的卡片
     from ticketd import userauth
     out.append(("授权链接私信", userauth.link_card("https://accounts.feishu.cn/oauth/v1/device/verify?user_code=X", 4)))
@@ -80,6 +83,14 @@ def samples():
     c = templates.result_card(tid, t()["title"], wd, "ready", "一句话结果", [wd + "/结果.md"], None, ["读代码"], 600)
     c["body"]["elements"].insert(len(c["body"]["elements"]) - 1, templates.note(templates.cost_hint(tid, 88, 30)))
     out.append(("结果卡 成本提示", c))
+    # 总览卡、报到卡（T0139）：三组都有、某组被截断；报到卡带全部例句按钮
+    from ticketd import board
+    rows = lambda n, info: [{"id": "T%04d" % (i + 1), "title": "标题%d" % i, "info": info, "key": i, "at": now}  # noqa: E731
+                            for i in range(n)]
+    out.append(("总览卡", board.board_card({"waiting": rows(2, "要推送分支并开 PR 吗？推荐：执行"),
+                                          "running": rows(2, "读资料 · 12 分钟"),
+                                          "done": rows(10, "海报 4 张出好了")}, now)))
+    out.append(("报到卡", board.hello_card(["gen-image", "asset-search"])))
     out.append(("收起", card.render(t(), card.view(con, t(), now), [], now)))
     con.execute("UPDATE outbox SET status='dead'")
     out.append(("终态直写", card.render(t(), card.view(con, t(), now), [], now)))

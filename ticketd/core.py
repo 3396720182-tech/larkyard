@@ -10,7 +10,7 @@ import uuid
 from pathlib import Path
 from typing import Iterable, List, Optional
 
-from . import config, db, templates
+from . import config, db, states, templates
 
 STATUSES = ("ready", "blocked", "failed", "dropped", "waiting", "progress")
 
@@ -25,18 +25,23 @@ def _next_id(con: sqlite3.Connection) -> str:
 
 
 def touch(con: sqlite3.Connection, ticket_id: str, **fields) -> None:
+    """改工单的其他列。改状态一律走 states.move（迁移表、状态事件），这里收到 state 直接报错。"""
+    if "state" in fields:
+        raise ValueError("改工单状态用 states.move，不要用 touch(state=…)")
     fields["updated_at"] = db.now()
     cols = ", ".join("%s=?" % k for k in fields)
     con.execute("UPDATE tickets SET %s WHERE id=?" % cols, list(fields.values()) + [ticket_id])
 
 
 def touch_if(con: sqlite3.Connection, ticket_id: str, expected_states: Iterable[str], **fields) -> bool:
-    """仅当工单当前状态在 expected_states 里时才更新；返回是否更新成功。"""
-    states = list(expected_states)
+    """仅当工单当前状态在 expected_states 里时才更新其他列；返回是否更新成功。改状态用 states.move。"""
+    if "state" in fields:
+        raise ValueError("改工单状态用 states.move，不要用 touch_if(state=…)")
+    expected = list(expected_states)
     fields["updated_at"] = db.now()
     cols = ", ".join("%s=?" % k for k in fields)
-    cur = con.execute("UPDATE tickets SET %s WHERE id=? AND state IN (%s)" % (cols, ",".join("?" * len(states))),
-                      list(fields.values()) + [ticket_id] + states)
+    cur = con.execute("UPDATE tickets SET %s WHERE id=? AND state IN (%s)" % (cols, ",".join("?" * len(expected))),
+                      list(fields.values()) + [ticket_id] + expected)
     return cur.rowcount == 1
 
 
@@ -63,6 +68,13 @@ def _norm_grant(path: str) -> str:
         n = min(len(p.parts), len(banned.parts))
         if p.parts[:n] == banned.parts[:n]:  # 相等、祖先或后代
             raise TicketError("授权目录不能覆盖工单区或 ticketd 数据目录：%s" % p)
+    from . import perms
+    for d in perms.protected_dirs():  # 平台路线图 P0-5：写进去会在沙箱外执行的目录
+        banned = Path(d)
+        n = min(len(p.parts), len(banned.parts))
+        if p.parts[:n] == banned.parts[:n]:
+            raise TicketError("授权目录不能覆盖 %s：worker 写进去的东西会在沙箱外执行（Claude Code 配置、开机自启服务、"
+                              "bridge 和主会话工作区的配置、正在运行的 Larkyard 代码）。请授权具体的项目目录：%s" % (banned, p))
     return str(p)
 
 
@@ -154,7 +166,7 @@ def create_ticket(con: sqlite3.Connection, *, chat_id: str, message_id: str, tit
             " ack_text, workdir, session_id, state, card_wanted, created_at, updated_at, executor, cat, project)"
             " VALUES(?,?,?,?,?,?,?,?,?,?,?,1,?,?,?,?,?)",
             (tid, slug, title, chat_id, message_id, request_text, note, ack_text, workdir,
-             str(uuid.uuid4()), "queued", t, t, executor, cat, project or None))
+             str(uuid.uuid4()), states.INITIAL, t, t, executor, cat, project or None))
         for p in paths:
             con.execute("INSERT INTO grants VALUES(?,?,?)", (tid, p, t))
         con.execute("INSERT INTO bindings VALUES(?,?)", (message_id, tid))
@@ -164,7 +176,8 @@ def create_ticket(con: sqlite3.Connection, *, chat_id: str, message_id: str, tit
 
 def lookup(con: sqlite3.Connection, message_id: str) -> Optional[str]:
     row = con.execute("SELECT ticket_id FROM bindings WHERE message_id=?", (message_id,)).fetchone()
-    return row["ticket_id"] if row else None
+    # 系统消息（告警、授权卡、总览卡、报到卡）发出后也会记一条绑定，但它们不属于任何工单：引用它们不算追问某张单
+    return row["ticket_id"] if row and row["ticket_id"] != "_ticketd" else None
 
 
 def send_followup(con: sqlite3.Connection, ticket_id: str, message_id: str, text: str) -> None:
@@ -213,13 +226,24 @@ def check_media_artifacts(workdir: str, artifacts: Iterable[str]) -> None:
                           "再用工单目录里的路径重新执行这条 ticket report" % ("；".join(bad), workdir))
 
 
-def _validate_report(status: str, summary: str, run: Optional[dict] = None) -> None:
+AUTH_ERR_MAX = 2000
+
+
+def _validate_report(status: str, summary: str, run: Optional[dict] = None,
+                     auth_error: Optional[str] = None) -> None:
     if status not in STATUSES:
         raise TicketError("未知状态：%s" % status)
     if not summary.strip():
         raise TicketError("summary 不能为空")
     if run is not None and status != "blocked":
         raise TicketError("--run 只能和 --status blocked 一起用（要等用户批准）")
+    if auth_error is not None:
+        if status != "blocked":
+            raise TicketError("--need-user-auth 只能和 --status blocked 一起用")
+        if not auth_error.strip():
+            raise TicketError("--need-user-auth 的报错原文是空的")
+        if len(auth_error) > AUTH_ERR_MAX:
+            raise TicketError("--need-user-auth 的报错原文超过 %d 字，只贴 lark-cli 那段报错" % AUTH_ERR_MAX)
 
 
 RUN_MAX_BYTES = 8 * 1024
@@ -247,14 +271,16 @@ def read_run_script(workdir: str, path: str) -> dict:
 
 
 def write_spool(spool_dir: str, status: str, summary: str, artifacts: Iterable[str] = (),
-                ask: Optional[str] = None, run: Optional[dict] = None) -> Path:
-    _validate_report(status, summary, run)
+                ask: Optional[str] = None, run: Optional[dict] = None,
+                auth_error: Optional[str] = None) -> Path:
+    _validate_report(status, summary, run, auth_error)
     d = Path(spool_dir)
     d.mkdir(parents=True, exist_ok=True)
     name = "%020d-%d.json" % (time.time_ns(), os.getpid())
     tmp = d / (".tmp-" + name)
     tmp.write_text(json.dumps({"status": status, "summary": summary, "artifacts": list(artifacts),
-                               "ask": ask, "run": run}, ensure_ascii=False), encoding="utf-8")
+                               "ask": ask, "run": run, "auth_error": auth_error}, ensure_ascii=False),
+                   encoding="utf-8")
     final = d / name
     os.replace(str(tmp), str(final))
     return final
@@ -305,6 +331,9 @@ def _check_spool_schema(d) -> None:
                 or not isinstance(run.get("script"), str) or not run["script"].strip()
                 or len(run["script"].encode("utf-8")) > RUN_MAX_BYTES):
             raise TypeError("bad run")
+    auth = d.get("auth_error")
+    if auth is not None and (not isinstance(auth, str) or len(auth) > AUTH_ERR_MAX):
+        raise TypeError("bad auth_error")
 
 
 def _read_spool_file(dfd: int, name: str) -> dict:
@@ -319,21 +348,52 @@ def _read_spool_file(dfd: int, name: str) -> dict:
     return json.loads(raw.decode("utf-8"))
 
 
-def _apply_project_set(con: sqlite3.Connection, ticket_id: str, project: str) -> bool:
-    """执行 worker 在沙箱里登记的改归属（kind=project_set）。没改成时记一条、告诉下一轮的 worker，返回 False。"""
+# 两次用户消息之间，worker 自己最多申请几次改归属：每次申请（改成、没改成、改到原项目）都会起一轮付费的交接轮，
+# A↔B 来回改没有上限就会一直烧钱。用户追问后重新计数；用户自己（主会话）改归属不算
+WORKER_REASSIGN_MAX = 2
+_WORKER_SET_KINDS = ("project_set", "project_set_same", "project_set_failed")
+
+
+def _worker_set_count(con: sqlite3.Connection, ticket_id: str) -> int:
+    since = con.execute("SELECT COALESCE(MAX(created_at), 0) FROM inputs WHERE ticket_id=? AND kind='followup'",
+                        (ticket_id,)).fetchone()[0]
+    return con.execute("SELECT COUNT(*) FROM events WHERE ticket_id=? AND code='worker' AND kind IN (?,?,?)"
+                       " AND created_at>=?", (ticket_id,) + _WORKER_SET_KINDS + (since,)).fetchone()[0]
+
+
+def _worker_project_set(con: sqlite3.Connection, ticket_id: str, project: str) -> bool:
+    """收件：worker 申请改归属（project 为 "none" = 移出项目）。返回 False = 没改成（文件标 .bad）。
+    worker 申请完会报 progress 结束本轮（prompts/worker.md），所以每条路径都要给下一轮留一条输入，
+    否则 scheduler 找不到交接的输入，把这一轮判成「未交汇报就退出」。每次申请恰好记一条 code=worker 的事件（计数用）。"""
     from . import metrics, projects
+    target = None if project == "none" else project
+    before = get(con, ticket_id)["project"] or None
+    n = _worker_set_count(con, ticket_id)
     try:
-        projects.reassign(con, ticket_id, None if project == "none" else project)
+        if n >= WORKER_REASSIGN_MAX:
+            raise TicketError("你在用户上次说话之后已经申请过 %d 次改归属" % n)
+        projects.reassign(con, ticket_id, target, by_worker=True)
     except (TicketError, OSError, sqlite3.Error) as e:
-        metrics.record(con, ticket_id, "project_set_failed", str(e))
+        metrics.record(con, ticket_id, "project_set_failed", str(e), code="worker")
         try:  # 下一轮告诉 worker 没改成，不然它以为已经换了项目
             with db.tx(con):
                 add_input(con, ticket_id, "project_set_failed",
-                          "改归属到「%s」没改成：%s。本单还按原来的归属处理；项目不存在时请用户先建项目或确认项目名。"
-                          % (project, e))
+                          "改归属到「%s」没改成：%s。本单还按原来的归属（%s）处理；项目不存在时请用户先建项目或确认项目名，"
+                          "归属拿不准就在汇报里问用户，不要再申请改归属。"
+                          % (project, e, "项目「%s」" % before if before else "不属于任何项目"))
         except sqlite3.Error:
             pass
         return False
+    if target == before:
+        if _worker_set_count(con, ticket_id) == n:  # reassign 补写档案时自己记了 project_set，不重复计数
+            metrics.record(con, ticket_id, "project_set_same", project, code="worker")
+        try:
+            with db.tx(con):
+                add_input(con, ticket_id, "project_brief",
+                          "本单本来就在项目「%s」里，不用改归属：按下面的档案摘要接着做。" % target if target else
+                          "本单本来就不属于任何项目，不用改归属：接着做，不用写项目档案的三个小节。")
+        except sqlite3.Error:
+            pass  # 没排上通知：这一轮会被判「未交汇报就退出」（和修复前一样），不能让异常冲断同批收件
     return True
 
 
@@ -390,7 +450,7 @@ def _ingest_spool_windows(con: sqlite3.Connection, ticket_id: str, spool_dir: st
             data = json.loads(raw.decode("utf-8"))
             _check_spool_schema(data)
             if data.get("kind") == "project_set":
-                if not _apply_project_set(con, ticket_id, data["project"]):
+                if not _worker_project_set(con, ticket_id, data["project"]):
                     mark_bad(name, claimed)
                     continue
             else:
@@ -410,8 +470,9 @@ def _ingest_spool_windows(con: sqlite3.Connection, ticket_id: str, spool_dir: st
 
 def ingest_spool(con: sqlite3.Connection, ticket_id: str, spool_dir: str, limit: int = SPOOL_MAX_FILES) -> int:
     # spool 目录由 worker 控制：一律当作敌对输入（不跟随符号链接、不读大文件、不按路径字符串改名/删除）。
-    # 运行中每个 tick 都会调用：先把文件改名为点文件「认领」再入库，删不掉也不会被重复收件。
-    if sys.platform == "win32":
+    # 运行中每个 tick 都会调用：先把文件改名为点文件「认领」再入库；收完删掉，删不掉改名 .done-* 也不会被重复收件；
+    # 库忙或整库出错时改回原名下一轮再收，汇报本身写不进的（约束冲突）标 .bad（平台路线图 P0-6）。
+    if host.is_windows():
         return _ingest_spool_windows(con, ticket_id, spool_dir, limit)
     try:
         dfd = os.open(str(spool_dir), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
@@ -425,6 +486,17 @@ def ingest_spool(con: sqlite3.Connection, ticket_id: str, spool_dir: str, limit:
             except OSError:
                 pass
 
+        # 认领了却没收完的（守护进程在中间被杀，或者改回原名失败）：改回原名重收。只有守护进程的调度线程调这里，
+        # 所以此刻存在的 .claimed-* 都是孤儿（平台路线图 P0-6）
+        present = set(os.listdir(dfd))
+        for x in sorted(present):
+            if x.startswith(".claimed-") and x.endswith(".json"):
+                orig = x[len(".claimed-"):]
+                if not orig.startswith(".") and orig not in present:
+                    try:
+                        os.rename(x, orig, src_dir_fd=dfd, dst_dir_fd=dfd)
+                    except OSError:
+                        pass
         names = sorted(x for x in os.listdir(dfd) if x.endswith(".json") and not x.startswith("."))
         for name in names:
             if n >= limit:
@@ -439,28 +511,72 @@ def ingest_spool(con: sqlite3.Connection, ticket_id: str, spool_dir: str, limit:
                 data = _read_spool_file(dfd, claimed)
                 _check_spool_schema(data)
                 if data.get("kind") == "project_set":
-                    if not _apply_project_set(con, ticket_id, data["project"]):
+                    if not _worker_project_set(con, ticket_id, data["project"]):
                         mark_bad(name, claimed)
                         continue
-                    try:
-                        os.unlink(claimed, dir_fd=dfd)
-                    except OSError:
-                        pass
+                    _drop_claimed(dfd, claimed, name)
                     n += 1
                     continue
                 add_report(con, ticket_id, data["status"], data["summary"],
-                           data.get("artifacts") or [], data.get("ask"), run=data.get("run"))
+                           data.get("artifacts") or [], data.get("ask"), run=data.get("run"),
+                           auth_error=data.get("auth_error"))
             except (OSError, ValueError, KeyError, TypeError, TicketError):
                 mark_bad(name, claimed)
                 continue
-            try:
-                os.unlink(claimed, dir_fd=dfd)
-            except OSError:
-                pass
+            except (sqlite3.IntegrityError, sqlite3.DataError) as e:
+                # 和这份汇报的内容有关的错（约束冲突、数据不合法）：重收也不会好，留着会挡住这张单后面所有汇报（含结果）。
+                # 写库在事务里已回滚；标 .bad 留证据，接着收后面的（平台路线图 P0-6）
+                _spool_alert(ticket_id, name, "汇报写库失败，已标 .bad：%s" % e)
+                mark_bad(name, claimed)
+                continue
+            except sqlite3.Error as e:
+                # 库忙（SQLITE_BUSY / LOCKED），或者和这份汇报无关、换下一份也一样的库错误（磁盘满、I/O 错误、只读、
+                # 缺表、库损坏）：写库在一个事务里，已经回滚。改回原名留到下一轮；后面的也先不收，免得越过它
+                # （顺序有意义），也免得把这一轮的汇报一份份标坏。库忙是常态不记；其余记 alerts.log
+                if not db.is_busy(e):
+                    _spool_alert(ticket_id, name, "汇报写库失败，留到下一轮再收：%s" % e)
+                try:
+                    os.rename(claimed, name, src_dir_fd=dfd, dst_dir_fd=dfd)
+                except OSError:
+                    pass  # 下一次收件按孤儿找回
+                break
+            except Exception:  # noqa: BLE001  意料之外的错：标 .bad 留证据，不让一份汇报挡住整个调度
+                mark_bad(name, claimed)
+                continue
+            _drop_claimed(dfd, claimed, name)
             n += 1
     finally:
         os.close(dfd)
     return n
+
+
+_spool_alerted: set = set()
+
+
+def _spool_alert(ticket_id: str, name: str, message: str) -> None:
+    """收汇报写库出错，记 alerts.log。同一份汇报同一种错一个进程只记一次：留到下一轮的会每个 tick 再碰一次。
+    不写库（库正出错），永不抛异常。"""
+    key = (ticket_id, name, message.split("：", 1)[-1][:200])
+    if key in _spool_alerted:
+        return
+    _spool_alerted.add(key)
+    try:
+        from . import outbox
+        outbox.alert("%s 收汇报 %s：%s" % (ticket_id, name, message))
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _drop_claimed(dfd: int, claimed: str, name: str) -> None:
+    """收完了：删掉。删不掉就改名成 .done-*，和孤儿 .claimed-* 分开，下一次收件不会再收一遍。
+    认领那一步已经在这个目录里改过名，这一步一般也能成功。"""
+    try:
+        os.unlink(claimed, dir_fd=dfd)
+    except OSError:
+        try:
+            os.rename(claimed, ".done-" + name, src_dir_fd=dfd, dst_dir_fd=dfd)
+        except OSError:
+            pass
 
 
 def _prior_run(con: sqlite3.Connection, ticket_id: str, run_id: int, run: dict) -> Optional[dict]:
@@ -475,15 +591,25 @@ def _prior_run(con: sqlite3.Connection, ticket_id: str, run_id: int, run: dict) 
 
 
 def add_report(con: sqlite3.Connection, ticket_id: str, status: str, summary: str,
-               artifacts: Iterable[str] = (), ask: Optional[str] = None, run: Optional[dict] = None) -> None:
-    _validate_report(status, summary, run)
+               artifacts: Iterable[str] = (), ask: Optional[str] = None, run: Optional[dict] = None,
+               auth_error: Optional[str] = None) -> None:
+    _validate_report(status, summary, run, auth_error)
     arts = list(artifacts)
     if run is not None and not ask:
         ask = RUN_DEFAULT_ASK
+    if auth_error is not None:
+        # worker 缺飞书用户授权（T0143）：记成没授权、要求马上发链接、把这张单记进等授权的列表。
+        # 不是授权类报错时按普通 blocked 处理（ask 保持 worker 自己写的）
+        from . import userauth
+        if userauth.mark_worker_blocked(con, ticket_id, auth_error):
+            ask = userauth.worker_blocked_reason(auth_error)
     _add_report(con, ticket_id, status, summary, arts, ask, run)
     if status in ("ready", "failed", "dropped"):
         from . import projects  # 事务已结束；projects 在模块顶部导入 core，这里只能延迟导入
-        projects.on_final_report(con, ticket_id, status)
+        try:
+            projects.on_final_report(con, ticket_id, status)
+        except Exception:  # noqa: BLE001  汇报已经落库：档案合并是附带的，这里抛出去收件会把同一份汇报再收一遍
+            pass
 
 
 def _add_report(con, ticket_id, status, summary, arts, ask, run) -> None:
@@ -522,11 +648,11 @@ def _add_report(con, ticket_id, status, summary, arts, ask, run) -> None:
 
 
 def enqueue_message(con: sqlite3.Connection, ticket_id: str, text: str, card: Optional[dict] = None,
-                    report_id: Optional[int] = None) -> None:
-    """推一条新消息给用户（回复最近一条投递过的用户消息），由发件箱发送。"""
+                    report_id: Optional[int] = None, reply_to: Optional[str] = None) -> None:
+    """推一条新消息给用户，由发件箱发送。默认回复最近一条投递过的用户消息；reply_to 指定回复哪条（做完提醒回复状态卡）。"""
     con.execute("INSERT INTO outbox(ticket_id, reply_to, text, card_json, report_id, created_at)"
                 " VALUES(?,?,?,?,?,?)",
-                (ticket_id, _reply_target(con, ticket_id), text,
+                (ticket_id, reply_to or _reply_target(con, ticket_id), text,
                  json.dumps(card, ensure_ascii=False) if card else None, report_id, db.now()))
 
 
@@ -561,7 +687,7 @@ def stop(con: sqlite3.Connection, ticket_id: str) -> None:
     with db.tx(con):
         if get(con, ticket_id)["state"] == "stopped":
             raise TicketError("%s 已经停止" % ticket_id)
-        touch(con, ticket_id, state="stopped")
+        states.move(con, ticket_id, "user_stop")
 
 
 def hold(con: sqlite3.Connection, ticket_id: str) -> None:
@@ -569,7 +695,7 @@ def hold(con: sqlite3.Connection, ticket_id: str) -> None:
         st = get(con, ticket_id)["state"]
         if st in ("stopped", "held"):
             raise TicketError("%s 当前状态为 %s，不能暂停" % (ticket_id, st))
-        touch(con, ticket_id, state="held")
+        states.move(con, ticket_id, "user_hold")
 
 
 RESUME_TEXT = ("用户恢复了这张已停止的工单。上一轮是被用户停掉的，进程已经结束，后台进程也被清理了。"
@@ -584,7 +710,7 @@ def release(con: sqlite3.Connection, ticket_id: str) -> str:
         st = get(con, ticket_id)["state"]
         if st not in ("held", "stopped"):
             raise TicketError("%s 不在暂停中，也没有停止" % ticket_id)
-        touch(con, ticket_id, state="idle", retries=0, retry_at=0, outage_since=None, auto_halted=0)
+        states.move(con, ticket_id, "user_release", retries=0, retry_at=0, outage_since=None, auto_halted=0)
         add_input(con, ticket_id, "release", "用户已放开暂停，可以继续。" if st == "held" else RESUME_TEXT)
     return st
 
@@ -596,19 +722,71 @@ def restart(con: sqlite3.Connection, ticket_id: str) -> None:
         t = get(con, ticket_id)
         if t["state"] in ("running", "queued"):
             raise TicketError("%s 正在运行或排队，先停止或暂停再换会话" % ticket_id)
-        asks = con.execute("SELECT text FROM inputs WHERE ticket_id=? AND kind='followup' ORDER BY id",
-                           (ticket_id,)).fetchall()
-        text = FRESH_TEXT
-        if asks:
-            shown = asks[-10:]
-            text += "\n\n用户在之前会话里的追问（按时间顺序%s）：\n" % (
-                "，只列最近 10 条" if len(asks) > 10 else "")
-            text += "\n".join("%d. %s" % (i + 1, templates.short(a["text"], 500)) for i, a in enumerate(shown))
+        text = _fresh_text(con, ticket_id, FRESH_TEXT, delivered_only=False)
         # 之前没投递的输入已经包含在上面的追问里，标掉，免得新会话里重复
         con.execute("UPDATE inputs SET status='delivered' WHERE ticket_id=? AND status='pending'", (ticket_id,))
-        touch(con, ticket_id, session_id=str(uuid.uuid4()), session_started=0, state="idle",
-              retries=0, retry_at=0, outage_since=None, session_cost=0, auto_halted=0)
+        states.move(con, ticket_id, "user_restart", session_id=str(uuid.uuid4()), session_started=0,
+                    retries=0, retry_at=0, outage_since=None, session_cost=0, auto_halted=0)
         add_input(con, ticket_id, "fresh", text)
+
+
+def _fresh_text(con: sqlite3.Connection, ticket_id: str, head: str, delivered_only: bool) -> str:
+    """换会话时给新会话的说明，附上历次追问（最多最近 10 条）。delivered_only：还没投递的追问会原样投递，不重复列。"""
+    asks = con.execute("SELECT text FROM inputs WHERE ticket_id=? AND kind='followup'%s ORDER BY id"
+                       % (" AND status<>'pending'" if delivered_only else ""), (ticket_id,)).fetchall()
+    text = head
+    if asks:
+        shown = asks[-10:]
+        text += "\n\n用户在之前会话里的追问（按时间顺序%s）：\n" % (
+            "，只列最近 10 条" if len(asks) > 10 else "")
+        text += "\n".join("%d. %s" % (i + 1, templates.short(a["text"], 500)) for i, a in enumerate(shown))
+    return text
+
+
+LOST_TEXT = ("这一轮换了新会话：ticketd 记下的会话在 Claude Code 里找不到了（No conversation found），已自动换新会话。"
+             "你看不到之前的对话，先读工单目录里的 结果.md、过程.log 和已有产物，弄清做到哪一步，再接着做；"
+             "不要重复已经完成的外部动作（沙箱外执行跑没跑过，看工单目录里的 沙箱外执行-R*.log）。"
+             "用户追问里如果有「执行」「批准」，多半是想批准你之前的沙箱外执行申请，但那时已经没有待批准的申请，"
+             "才转成了追问：核对脚本和现状后重新用 --run 申请。")
+# 用户发起的输入（派单、追问、放开、授权、换会话、沙箱外执行结果）。ticketd 自己补的通知（重试、恢复、漏看后台任务、
+# 会话丢失后换会话）不算：它们不代表新情况。auth_ok 是用户点完授权链接带来的，算用户发起（T0143）
+USER_INPUT_KINDS = ("assignment", "followup", "release", "fresh", "run_result", "grant", "auth_ok")
+
+
+def discard_spool(spool_dir: str) -> int:
+    """被停掉的进程留在 .reports/ 里、没收的汇报改名作废（*.json → *.json.bad），免得下一轮当成自己的汇报收进来。
+    目录由 worker 控制：不跟随链接，只按目录 fd 改名。"""
+    try:
+        dfd = os.open(str(spool_dir), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError:
+        return 0
+    n = 0
+    try:
+        for name in os.listdir(dfd):
+            if name.endswith(".json") and not name.startswith("."):
+                try:
+                    os.rename(name, name + ".bad", src_dir_fd=dfd, dst_dir_fd=dfd)
+                    n += 1
+                except OSError:
+                    pass
+    finally:
+        os.close(dfd)
+    return n
+
+
+def session_lost(con: sqlite3.Connection, ticket_id: str, input_ids: Iterable[int]) -> None:
+    """续做时会话找不到了（T0140）：自动换新会话，这一轮的输入改回 pending 原样投递，不让用户的消息被吞掉。"""
+    with db.tx(con):
+        # 旧的换会话 / 重试 / 恢复通知不再投递：新会话的说明已经替代它们
+        con.executemany("UPDATE inputs SET status='pending' WHERE id=? AND ticket_id=?"
+                        " AND kind NOT IN ('fresh','retry','recovery','session_lost')", [(i, ticket_id) for i in input_ids])
+        con.execute("UPDATE inputs SET status='delivered' WHERE ticket_id=? AND status='pending'"
+                    " AND kind IN ('retry','recovery')", (ticket_id,))
+        text = _fresh_text(con, ticket_id, LOST_TEXT, delivered_only=True)
+        touch(con, ticket_id, session_id=str(uuid.uuid4()), session_started=0, session_cost=0,
+              retries=0, retry_at=0, outage_since=None)
+        states.move(con, ticket_id, "finish", pid=None)
+        add_input(con, ticket_id, "session_lost", text)
 
 
 def _cost_hint(con: sqlite3.Connection, t) -> Optional[str]:

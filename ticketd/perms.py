@@ -42,9 +42,9 @@ def writable_paths(workdir: str, grant_paths: List[str]) -> List[str]:
 def _existing_on_linux(paths: List[str], keep: int) -> List[str]:
     """Linux 上沙箱是 bubblewrap，给它一个不存在的绑定路径会整条命令起不来；前 keep 个（工单目录和授权目录）
     原样保留，其余的（lark-cli、临时目录这类附带路径）不存在就不写。macOS 不过滤，生成的设置保持不变。"""
-    if not host.is_linux():
-        return paths
-    return paths[:keep] + [p for p in paths[keep:] if os.path.isdir(p)]
+    if host.is_linux():  # 只有 bubblewrap 会因为不存在的绑定路径起不来；其他平台原样
+        return paths[:keep] + [p for p in paths[keep:] if os.path.isdir(p)]
+    return paths
 
 
 def secret_dirs() -> List[str]:
@@ -60,6 +60,28 @@ def secret_dirs() -> List[str]:
     return out
 
 
+def secret_files() -> List[str]:
+    """worker 读不到也写不了的单个文件：bridge 各 profile 的卡片回调签名密钥（平台路线图 P0-4，
+    bridge/src/card/callback-key.ts）。worker 读到它就能给自己用 lark-cli 发的卡片按钮伪造签名，
+    主人一点就以主人身份执行。profile 目录在 bridge 配好后才有，所以每轮生成设置时现找；
+    还没有的 profile 下一轮再写（bridge 第一次启动才生成密钥，那之前没有可读的）。"""
+    from . import bridge
+    out: List[str] = []
+    root = bridge.lc_home() / "profiles"
+    try:
+        profiles = sorted(root.iterdir())
+    except OSError:
+        return out
+    for d in profiles:
+        f = d / "callback-key"
+        if not f.is_file():
+            continue
+        for p in (str(f.absolute()), str(f.resolve())):
+            if p not in out:
+                out.append(p)
+    return out
+
+
 def readonly_dirs() -> List[str]:
     """worker 能读、不能写的目录（spec §12「下发技能」）：控制台下发的技能和它们的凭据。授权目录再宽也不能改，
     否则一张单的 worker 能改掉别的单要加载的技能。路径和 skills.root() 一致；真实路径不同时两个都写。"""
@@ -69,6 +91,75 @@ def readonly_dirs() -> List[str]:
     if real not in out:
         out.append(real)
     return out
+
+
+# 主会话工作区里会被主会话（Claude Code / Codex）当成指令或配置读取、在沙箱外生效的文件（平台路线图 P0-5）。
+# .claude/ 是目录，单独列进 protected_dirs()
+WORKSPACE_CONTROL_FILES = ("CLAUDE.md", "CLAUDE.local.md", "AGENTS.md", "AGENTS.override.md", ".mcp.json")
+
+
+def _workspace_roots() -> List[str]:
+    """主会话工作区的字面路径和真实路径；没配就是空。"""
+    from . import workspace
+    ws = workspace.bridge_workspace()
+    if not ws:
+        return []
+    c = Path(ws).expanduser()
+    if not c.is_absolute():
+        return []
+    out: List[str] = []
+    for p in (str(c.absolute()), str(c.resolve())):
+        if p not in out:
+            out.append(p)
+    return out
+
+
+def protected_dirs() -> List[str]:
+    """worker 写进去的东西会在沙箱外执行的目录（平台路线图 P0-5，spec §6「禁写目录」）：ticketd 自己的数据和代码
+    （$TICKETD_HOME 含 app / bin / bridge / runtime / settings、正在运行的这份代码 config.REPO：受管安装时是
+    $TICKETD_HOME/app/versions/<v>，不是源码克隆）、Claude Code 的用户配置（钩子、设置、技能）、
+    开机自启的服务定义（macOS 的 LaunchAgents、Linux 的 systemd 用户单元，两个平台都列：只是路径，不分平台）、
+    bridge 的配置、主会话工作区的 .claude/、ticketd 专用的 CODEX_HOME。
+    主会话工作区整个不列：项目一般就放在工作区下面（比如 ~/Projects/<项目>），要能授权。只保护它的 .claude/
+    （判断时它的上级也算，所以工作区本身和工作区的上级同样不能授权）和 WORKSPACE_CONTROL_FILES 那几个文件
+    （见 workspace_control_files()）。
+    core._norm_grant 拒绝授权它们（相等、祖先或后代），build_settings 把它们写进 denyWrite（挡住旧版本已经授权过的单）。
+    家目录本身或它的上级不列：列了就什么都不能授权了。真实路径和字面路径不同时两个都写。"""
+    from . import bridge
+    user = Path.home()
+    cands = [config.home(), config.REPO, user / ".claude", user / "Library" / "LaunchAgents",
+             user / ".config" / "systemd", bridge.lc_home()]
+    cands += [Path(ws) / ".claude" for ws in _workspace_roots()]
+    if config.codex_home():
+        cands.append(Path(config.codex_home()).expanduser())
+    user_parts = user.resolve().parts
+    out: List[str] = []
+    for c in cands:
+        if not c.is_absolute():
+            continue
+        for p in (str(c.absolute()), str(c.resolve())):
+            if Path(p).parts == user_parts[:len(Path(p).parts)]:  # 家目录本身或它的上级
+                continue
+            if p not in out:
+                out.append(p)
+    return out
+
+
+def workspace_control_files() -> List[str]:
+    """主会话工作区里的 CLAUDE.md 这类控制文件（平台路线图 P0-5）。授权目录不可能是文件，所以只进 denyWrite，
+    挡住旧版本授权过工作区或它上级的单。"""
+    out: List[str] = []
+    for ws in _workspace_roots():
+        for name in WORKSPACE_CONTROL_FILES:
+            p = str(Path(ws) / name)
+            if p not in out:
+                out.append(p)
+    return out
+
+
+def _under(path: str, root: str) -> bool:
+    parts, rparts = Path(path).parts, Path(root).parts
+    return parts[:len(rparts)] == rparts
 
 
 def ensure_secret_dirs() -> None:
@@ -96,6 +187,10 @@ def build_settings(workdir: str, grant_paths: List[str], net: Optional[dict] = N
     for s in secrets:
         for r in rule_paths(s):
             deny += ["%s(/%s/**)" % (tool, r) for tool in ("Read", "Edit", "Write", "NotebookEdit")]
+    secret_f = secret_files()
+    for f in secret_f:
+        for r in rule_paths(f):
+            deny += ["%s(/%s)" % (tool, r) for tool in ("Read", "Edit", "Write", "NotebookEdit")]
     readonly = readonly_dirs()
     for s in readonly:
         for r in rule_paths(s):
@@ -109,9 +204,23 @@ def build_settings(workdir: str, grant_paths: List[str], net: Optional[dict] = N
     lark_cfg = os.environ.get("LARKSUITE_CLI_CONFIG_DIR")
     if lark_cfg:
         sandbox_write.append(str(Path(lark_cfg).resolve()))
+    # 禁写目录：装着工单目录或必须能写的附带路径（如 ~/.lark-channel 下的 lark-cli 配置）的不写进来，只靠不能授权挡住；
+    # 旧版本授权过的目录不算，照样禁写。Linux 上只写存在的（bubblewrap 绑定不存在的路径会让命令起不来）
+    needed = [paths[0]] + sandbox_write[len(paths):]
+    protected = [d for d in protected_dirs() if not any(_under(w, d) for w in needed)]
+    if host.is_linux():
+        protected = [d for d in protected if os.path.isdir(d)]
+    for s in protected:
+        deny += ["%s(/%s/**)" % (tool, s) for tool in ("Edit", "Write", "NotebookEdit")]
+    control = workspace_control_files()
+    if host.is_linux():
+        control = [f for f in control if os.path.exists(f)]
+    for f in control:
+        deny += ["%s(/%s)" % (tool, f) for tool in ("Edit", "Write", "NotebookEdit")]
+    protected = protected + control
     sandbox_write = _existing_on_linux(sandbox_write, len(paths))
     network = {"allowedDomains": ["*"]}
-    if host.system() == "darwin":
+    if host.is_darwin():
         network["allowMachLookup"] = list(MACH_LOOKUP)
     # 用户逐单授权的本机网络 / unix socket（issue #20）。字段名和语义按 Claude Code 2.1.316 内置的沙箱规则核对过：
     # allowLocalBinding 一次放开本机 bind/listen 和连 localhost 的所有端口（不能按端口细分）；
@@ -128,8 +237,8 @@ def build_settings(workdir: str, grant_paths: List[str], net: Optional[dict] = N
             "allowUnsandboxedCommands": False,
             # Linux / WSL2 上沙箱靠 bubblewrap + socat：没装时宁可让 worker 起不来，也不裸跑
             "failIfUnavailable": True,
-            "filesystem": {"allowWrite": sandbox_write, "denyRead": list(secrets),
-                           "denyWrite": list(secrets) + readonly},
+            "filesystem": {"allowWrite": sandbox_write, "denyRead": list(secrets) + secret_f,
+                           "denyWrite": list(secrets) + secret_f + readonly + protected},
             "network": network,
         },
     }

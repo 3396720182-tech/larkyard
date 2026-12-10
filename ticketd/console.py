@@ -848,7 +848,7 @@ def _update_part(con, now: float) -> dict:
         enabled = False
     row = con.execute("SELECT code, created_at FROM events WHERE kind=? ORDER BY id DESC LIMIT 1",
                       (update.KIND,)).fetchone()
-    last = row["code"] if row and row["code"] in update.CODES else None
+    last = row["code"] if row and row["code"] in update.CODES and row["code"] != "other" else None  # other 只给控制台降级用
     return {"enabled": enabled, "channel": config.update_channel(), "last_code": last,
             "last_at": _iso(row["created_at"]) if last else None, "hold_until": _iso(update.hold_until(con, now))}
 
@@ -870,8 +870,10 @@ def _costs_bad(con, now: float) -> bool:
 
 # 心跳里的自检不带控制台这一项（T0109）：它查的是「最近 30 分钟有没有成功上报」，电脑睡眠 / 断网超过 30 分钟后，
 # 醒来的第一次心跳自己报「控制台不通过」——能收到这条心跳就说明是通的，是误报；连没连上控制台本来就按心跳时间判断。
-# 本机 ticket doctor 照常显示这一项。
-HEARTBEAT_SKIP = ("console",)
+# 守护进程这一项同理（T0116）：心跳就是守护进程发的，能收到就说明它在运行；而主循环每轮先起心跳线程、后刷新守护进程
+# 心跳文件，睡醒后的第一次心跳读到几小时前的文件时间，自报「守护进程没在运行」。没在运行看控制台多久没收到心跳。
+# 本机 ticket doctor 照常显示这两项。
+HEARTBEAT_SKIP = ("console", "daemon")
 
 
 def _doctor_part(con, now: Optional[float] = None) -> dict:
@@ -1117,14 +1119,41 @@ def build_heartbeat(con, now: Optional[float] = None, cursor_out: Optional[dict]
         "update": _update_part(con, now),
     }
     v = consent_version()
-    if reports_problems(v):
+    acc = accepts(con)
+    if acc is not None:
+        hb["caps"] = list(OPTIONAL_PARTS)  # 控制台回过 accepts，认识 caps（P1-3）
+    if reports_problems(v) and (acc is None or "problems" in acc):
         epoch = _epoch(con)
         hb["problems"], top = _problems_part(con)
         if cursor_out is not None:
             cursor_out.update(top, epoch=epoch)
-    if reports_usage(v):
+    if reports_usage(v) and (acc is None or "usage" in acc):
         hb["usage"] = usage.build(con, now, since=_usage_since(con))
     return hb
+
+
+# 心跳能力协商（openspec heartbeat-caps，平台路线图 P1-3；contracts/heartbeat.json 的 optional_parts）：
+# 控制台回 accepts 说它认识哪些可选部分，记在 kv 里；有记录时心跳带 caps、只带控制台认识的部分，一次就成。
+# 没有记录（没连过新控制台、控制台退回了旧版本）时照旧，靠 400 UnknownField 回退。
+OPTIONAL_PARTS = ("problems", "usage")
+ACCEPTS_KEY = "console.accepts"
+
+
+def accepts(con) -> Optional[list]:
+    """控制台上一次回的 accepts（只留本版认识的可选部分）；没回过 / 读不懂是 None。"""
+    try:
+        v = json.loads(metrics.kv_get(con, ACCEPTS_KEY) or "null")
+    except ValueError:
+        return None
+    return [p for p in OPTIONAL_PARTS if p in v] if isinstance(v, list) else None
+
+
+def _remember_accepts(con, resp: dict) -> None:
+    v = resp.get("accepts")
+    if isinstance(v, list):
+        metrics.kv_set(con, ACCEPTS_KEY, json.dumps([p for p in OPTIONAL_PARTS if p in v]))
+    else:
+        con.execute("DELETE FROM kv WHERE key=?", (ACCEPTS_KEY,))  # 控制台不回了：多半退回了旧版本
 
 
 def state(con) -> str:
@@ -1170,7 +1199,16 @@ def send_heartbeat(con, now: Optional[float] = None) -> dict:
         advance: dict = {}
         payload = build_heartbeat(con, now, cursor_out=advance)
         try:
-            resp = request("POST", "/api/v1/heartbeat", payload, token=token)
+            try:
+                resp = request("POST", "/api/v1/heartbeat", payload, token=token)
+            except ConsoleError as e:
+                if not (e.status == 400 and e.code == "UnknownField" and "caps" in payload):
+                    raise
+                # 带了 caps 却不认识：控制台退回了协商之前的版本。忘掉 accepts，照协商之前的样子重发（P1-3）
+                con.execute("DELETE FROM kv WHERE key=?", (ACCEPTS_KEY,))
+                advance.clear()
+                payload = build_heartbeat(con, now, cursor_out=advance)
+                resp = request("POST", "/api/v1/heartbeat", payload, token=token)
         except ConsoleError as e:
             if not (e.status == 400 and e.code == "UnknownField" and ("problems" in payload or "usage" in payload)):
                 raise
@@ -1220,6 +1258,7 @@ def send_heartbeat(con, now: Optional[float] = None) -> dict:
             _event(con, "recovered" if st == "failing" else "started",
                     "恢复上报" if st == "failing" else "开始上报", dedupe=False)
         metrics.kv_set(con, "console.state", "ok")
+        _remember_accepts(con, resp)
         _sync_skills(con, resp.get("skills"), token)
         _sync_gateway(con, token, now)
     else:
@@ -1367,7 +1406,15 @@ def status_lines(con, now: Optional[float] = None) -> list:
             "最后一次成功上报：%s" % _ts(last_ok_at(con)),
             "最近一次错误：%s" % (metrics.kv_get(con, "console.last_error") or "—"),
             "控制台下发的技能：%s" % skills_text(),
-            "生图网关：%s" % _gateway_text()] + ([consent_note(con)] if consent_note(con) else [])
+            "生图网关：%s" % _gateway_text(),
+            "心跳可选部分：%s" % _accepts_text(con)] + ([consent_note(con)] if consent_note(con) else [])
+
+
+def _accepts_text(con) -> str:
+    acc = accepts(con)
+    if acc is None:
+        return "还没和控制台协商过（按采集清单带，控制台不认识时自动去掉）"
+    return "控制台认识 %s" % ("、".join(acc) if acc else "（都不认识，只报设备状态）")
 
 
 def _gateway_text() -> str:

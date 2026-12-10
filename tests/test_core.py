@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import time
 import os
+from pathlib import Path
 
 from helpers import TicketdTestCase
 
@@ -187,10 +188,10 @@ class CoreTest(TicketdTestCase):
 
     def test_touch_if_only_updates_expected_states(self):
         tid = self.new_ticket()
-        self.assertTrue(self.core.touch_if(self.con, tid, ("queued",), state="running", pid=42))
+        self.assertTrue(self.core.touch_if(self.con, tid, ("queued",), pid=42))
         self.assertEqual(self.core.get(self.con, tid)["pid"], 42)
         self.core.stop(self.con, tid)
-        self.assertFalse(self.core.touch_if(self.con, tid, ("running",), state="idle", pid=None))
+        self.assertFalse(self.core.touch_if(self.con, tid, ("running",), pid=None))
         t = self.core.get(self.con, tid)
         self.assertEqual((t["state"], t["pid"]), ("stopped", 42))
 
@@ -339,6 +340,80 @@ class SpoolProjectSetTest(TicketdTestCase):
         n = self.con.execute("SELECT COUNT(*) FROM events WHERE kind='project_set_failed'").fetchone()[0]
         self.assertEqual(n, 1)
 
+    def pending(self, kind):
+        return [r[0] for r in self.con.execute("SELECT text FROM inputs WHERE ticket_id=? AND kind=? AND status='pending'",
+                                               (self.tid, kind))]
+
+    def spool_set(self, name):
+        from ticketd import core
+        core.write_spool_project(str(self.spool), name)
+        return core.ingest_spool(self.con, self.tid, str(self.spool))
+
+    def test_worker_set_same_project_queues_notice(self):
+        # worker 申请改到本来就在的项目：没有可改的，也要给下一轮一条通知，否则它报 progress 结束后被判「未交汇报就退出」
+        self.assertEqual(self.spool_set("A"), 1)
+        self.assertEqual(self.proj(), "A")
+        rows = self.pending("project_brief")
+        self.assertEqual(len(rows), 1)
+        self.assertIn("本来就在项目「A」", rows[0])
+        self.assertEqual(self.pending("project_set_failed"), [])
+
+    def test_worker_set_none_on_none_queues_notice(self):
+        from ticketd import db
+        with db.tx(self.con):
+            self.con.execute("UPDATE tickets SET project=NULL WHERE id=?", (self.tid,))
+        self.assertEqual(self.spool_set("none"), 1)
+        rows = self.pending("project_brief")
+        self.assertEqual(len(rows), 1)
+        self.assertIn("本来就不属于任何项目", rows[0])
+
+    def test_same_project_notice_sqlite_error_does_not_break_batch(self):
+        # 排通知时数据库出错：不能让异常冲出收件循环，同批后面的汇报照常收
+        import sqlite3
+        from ticketd import core
+        real = core.add_input
+
+        def boom(con, tid, kind, *a, **k):
+            if kind == "project_brief":
+                raise sqlite3.OperationalError("locked")
+            return real(con, tid, kind, *a, **k)
+        core.write_spool_project(str(self.spool), "A")
+        core.write_spool(str(self.spool), "progress", "接着做")
+        core.add_input = boom
+        try:
+            self.assertEqual(core.ingest_spool(self.con, self.tid, str(self.spool)), 2)
+        finally:
+            core.add_input = real
+        self.assertEqual(core.last_report(self.con, self.tid)["status"], "progress")
+
+    def test_worker_reassign_event_marked_as_worker(self):
+        self.spool_set("B")
+        self.assertEqual(self.con.execute("SELECT code FROM events WHERE kind='project_set'").fetchone()[0], "worker")
+
+    def test_worker_reassigns_capped_until_user_speaks(self):
+        # A↔B 来回改：每次都起付费的交接轮。两次用户消息之间 worker 最多申请两次，第三次不改、告诉它按现在的归属做
+        from ticketd import core, db
+        self.spool_set("B")
+        self.spool_set("A")
+        self.spool_set("B")
+        self.assertEqual(self.proj(), "A")
+        rows = self.pending("project_set_failed")
+        self.assertEqual(len(rows), 1)
+        self.assertIn("「A」", rows[0])
+        self.assertIn("问用户", rows[0])
+        # 用户又说话了：重新计数
+        with db.tx(self.con):
+            core.add_input(self.con, self.tid, "followup", "归到 B", "om_9")
+        self.spool_set("B")
+        self.assertEqual(self.proj(), "B")
+
+    def test_user_reassign_not_counted_toward_worker_cap(self):
+        from ticketd import projects
+        projects.reassign(self.con, self.tid, "B")
+        projects.reassign(self.con, self.tid, "A")
+        self.spool_set("B")
+        self.assertEqual(self.proj(), "B")
+
 
 class SpoolProjectSetSqliteTest(TicketdTestCase):
     def test_sqlite_error_marks_bad_and_batch_continues(self):
@@ -365,6 +440,130 @@ class SpoolProjectSetSqliteTest(TicketdTestCase):
         c = self.con.execute("SELECT COUNT(*) FROM events WHERE kind='project_set_failed'").fetchone()[0]
         self.assertEqual(c, 1)
 
+
+class SpoolDbErrorTest(TicketdTestCase):
+    """平台路线图 P0-6：入库时库忙（sqlite3.Error）不能把已认领的汇报弄丢。"""
+
+    def setUp(self):
+        super().setUp()
+        from ticketd import core
+        self.core = core
+        core._spool_alerted.clear()
+        self.tid = self.new_ticket()
+        self.spool = self.tmp / "spool"
+        self.spool.mkdir()
+
+    def names(self):
+        return sorted(p.name for p in self.spool.iterdir())
+
+    def reports(self):
+        return [r["summary"] for r in self.con.execute(
+            "SELECT summary FROM reports WHERE ticket_id=? ORDER BY id", (self.tid,))]
+
+    def test_busy_db_puts_file_back_and_keeps_order(self):
+        import sqlite3
+        from unittest import mock
+        (self.spool / "01.json").write_text('{"status": "progress", "summary": "一"}', encoding="utf-8")
+        (self.spool / "02.json").write_text('{"status": "ready", "summary": "二"}', encoding="utf-8")
+        with mock.patch.object(self.core, "_add_report", side_effect=sqlite3.OperationalError("database is locked")):
+            self.assertEqual(self.core.ingest_spool(self.con, self.tid, str(self.spool)), 0)
+        self.assertEqual(self.names(), ["01.json", "02.json"])  # 原样留到下一轮，后面的也不越过它先收
+        self.assertEqual(self.reports(), [])
+        self.assertEqual(self.core.ingest_spool(self.con, self.tid, str(self.spool)), 2)
+        self.assertEqual(self.reports(), ["一", "二"])
+        self.assertEqual(self.names(), [])
+
+    def test_permanent_db_error_marks_bad_and_continues(self):
+        # 审核发现：完整性错误这类永久性错误也当库忙重试，这份汇报会永远挡在前面，后面的结果都收不进
+        import sqlite3
+        from unittest import mock
+        (self.spool / "01.json").write_text('{"status": "progress", "summary": "一"}', encoding="utf-8")
+        (self.spool / "02.json").write_text('{"status": "ready", "summary": "二"}', encoding="utf-8")
+        real = self.core._add_report
+        calls = []
+
+        def broken_first(*a, **k):
+            calls.append(1)
+            if len(calls) == 1:
+                raise sqlite3.IntegrityError("UNIQUE constraint failed: reports.id")
+            return real(*a, **k)
+        with mock.patch.object(self.core, "_add_report", side_effect=broken_first):
+            self.assertEqual(self.core.ingest_spool(self.con, self.tid, str(self.spool)), 1)
+        self.assertEqual(self.names(), ["01.json.bad"])
+        self.assertEqual(self.reports(), ["二"])
+
+    def test_whole_db_error_puts_files_back_without_marking_bad(self):
+        # 复审发现：缺表、磁盘满、I/O 错误这类整库的错和这份汇报无关，下一份一定也报同样的错。
+        # 标 .bad 会把这一轮所有汇报（含结果）都作废；要留到下一轮，并记 alerts.log
+        import sqlite3
+        from unittest import mock
+        from ticketd import config
+        (self.spool / "01.json").write_text('{"status": "progress", "summary": "一"}', encoding="utf-8")
+        (self.spool / "02.json").write_text('{"status": "ready", "summary": "二"}', encoding="utf-8")
+        for err in (sqlite3.OperationalError("no such table: reports"), sqlite3.OperationalError("database or disk is full"),
+                    sqlite3.DatabaseError("database disk image is malformed")):
+            with mock.patch.object(self.core, "_add_report", side_effect=err):
+                self.assertEqual(self.core.ingest_spool(self.con, self.tid, str(self.spool)), 0)
+            self.assertEqual(self.names(), ["01.json", "02.json"], str(err))
+        log = (config.logs_dir() / "alerts.log").read_text(encoding="utf-8")
+        self.assertIn("no such table", log)
+        self.assertEqual(self.core.ingest_spool(self.con, self.tid, str(self.spool)), 2)
+        self.assertEqual(self.reports(), ["一", "二"])
+
+    def test_db_error_alert_logged_once(self):
+        import sqlite3
+        from unittest import mock
+        from ticketd import config
+        (self.spool / "01.json").write_text(GOOD, encoding="utf-8")
+        with mock.patch.object(self.core, "_add_report", side_effect=sqlite3.OperationalError("disk I/O error")):
+            for _ in range(3):
+                self.core.ingest_spool(self.con, self.tid, str(self.spool))
+        log = (config.logs_dir() / "alerts.log").read_text(encoding="utf-8")
+        self.assertEqual(log.count("disk I/O error"), 1)
+
+    def test_busy_not_alerted(self):
+        import sqlite3
+        from unittest import mock
+        from ticketd import config
+        (self.spool / "01.json").write_text(GOOD, encoding="utf-8")
+        with mock.patch.object(self.core, "_add_report", side_effect=sqlite3.OperationalError("database is locked")):
+            self.core.ingest_spool(self.con, self.tid, str(self.spool))
+        self.assertFalse((config.logs_dir() / "alerts.log").exists())
+
+    def test_orphan_claimed_file_is_recovered(self):
+        # 守护进程在认领之后、入库之前被杀：下一次收件把它找回来
+        (self.spool / ".claimed-01.json").write_text(GOOD, encoding="utf-8")
+        self.assertEqual(self.core.ingest_spool(self.con, self.tid, str(self.spool)), 1)
+        self.assertEqual(self.names(), [])
+        self.assertEqual(len(self.reports()), 1)
+
+    def test_unexpected_error_marks_bad_and_continues(self):
+        from unittest import mock
+        (self.spool / "01.json").write_text(GOOD, encoding="utf-8")
+        (self.spool / "02.json").write_text(GOOD, encoding="utf-8")
+        real = self.core._add_report
+        calls = []
+
+        def flaky(*a, **k):
+            calls.append(1)
+            if len(calls) == 1:
+                raise RuntimeError("bug")
+            return real(*a, **k)
+        with mock.patch.object(self.core, "_add_report", side_effect=flaky):
+            self.assertEqual(self.core.ingest_spool(self.con, self.tid, str(self.spool)), 1)
+        self.assertEqual(self.names(), ["01.json.bad"])
+
+    def test_error_after_commit_does_not_duplicate(self):
+        # 汇报已经落库，之后的项目档案合并出错：不能留到下一轮再收一遍
+        import sqlite3
+        from unittest import mock
+        from ticketd import projects
+        (self.spool / "01.json").write_text(GOOD, encoding="utf-8")
+        with mock.patch.object(projects, "on_final_report", side_effect=sqlite3.OperationalError("database is locked")):
+            self.assertEqual(self.core.ingest_spool(self.con, self.tid, str(self.spool)), 1)
+        self.assertEqual(self.names(), [])
+        self.assertEqual(self.core.ingest_spool(self.con, self.tid, str(self.spool)), 0)
+        self.assertEqual(len(self.reports()), 1)
 
 class SpoolHardenTest(TicketdTestCase):
     def setUp(self):
@@ -446,6 +645,34 @@ class GrantOverlapTest(TicketdTestCase):
         for p in (self.tmp / "work", self.tmp, self.tmp / "home"):
             with self.assertRaises(core.TicketError, msg=str(p)):
                 self.new_ticket(grant_paths=[str(p)])
+
+    def test_protected_dirs_rejected(self):
+        # 平台路线图 P0-5：授权了这些目录，worker 写进去的东西会在沙箱外执行（Claude Code 的钩子 / 设置、
+        # 开机自启的服务、bridge 和主会话的配置、ticketd 自己的代码）
+        from ticketd import config, core
+        user = self.tmp / "user"
+        os.environ["HOME"] = str(user)
+        os.environ["TICKETD_WORKSPACE"] = str(self.tmp / "ws")
+        lc = Path(os.environ["LARK_CHANNEL_HOME"])
+        ws = self.tmp / "ws"
+        dirs = [user / ".claude", user / "Library" / "LaunchAgents", user / ".config" / "systemd",
+                lc, ws / ".claude"]
+        for d in dirs:
+            (d / "sub").mkdir(parents=True)
+        # 工作区本身和它的上级也不能授权（会盖住工作区的 .claude/ 和 CLAUDE.md）
+        for p in [config.REPO] + dirs + [d / "sub" for d in dirs] + [user / "Library", user / ".config", ws]:
+            with self.assertRaises(core.TicketError, msg=str(p)):
+                self.new_ticket(grant_paths=[str(p)])
+        ok = user / "Documents" / "proj"
+        ok.mkdir(parents=True)
+        self.new_ticket(grant_paths=[str(ok)])
+        # 工作区下面的项目目录照常能授权（主会话工作区一般就是放项目的地方，如 ~/Projects/<项目>）
+        proj = ws / "ticketd"
+        proj.mkdir()
+        self.new_ticket(grant_paths=[str(proj)], message="om_3")
+        # 工作区配成了家目录本身：不能因此什么都不能授权
+        os.environ["TICKETD_WORKSPACE"] = str(user)
+        self.new_ticket(grant_paths=[str(ok)], message="om_2")
 
 
 class NetGrantTest(TicketdTestCase):

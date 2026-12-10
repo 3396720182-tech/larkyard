@@ -21,6 +21,8 @@ update-state.json（ticketd/update.py 写，这里读和改）：
   起守护进程 → 试用期内起看门狗线程 → 以守护进程的退出码退出。新启动器下一轮就生效，出错只影响一轮。
 current 在 Windows 上是目录联接点（普通用户就能建），切换分三步改名，切换和补救都在状态锁里。
 """
+# 平台路线图 P2-2：其余代码的平台专有调用都收进了 host.py；启动器按设计不导入 ticketd 包，自己的 fcntl / msvcrt /
+# fork / sys.platform 留在这里（tests/test_platform.py 放行这个文件）
 import json
 import os
 import signal

@@ -24,10 +24,37 @@ from ticketd import updsig  # noqa: E402
 
 
 def git(repo, *args):
+    # 不读用户的全局 / 系统配置（平台路线图 P0-11）：全局 core.hooksPath 的钩子、提交签名、模板都会影响测试
     subprocess.run(["git", "-C", str(repo)] + list(args), check=True, capture_output=True,
-                   env=dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.com",
+                   env=dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1",
+                            GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.com",
                             GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@example.com",
                             GIT_AUTHOR_DATE="2026-11-01T00:00:00Z", GIT_COMMITTER_DATE="2026-11-01T00:00:00Z"))
+
+
+class GitIsolationTest(unittest.TestCase):
+    """平台路线图 P0-11：测试里的 git 不读用户的全局 / 系统配置。用户全局 core.hooksPath 里的钩子（比如禁推 main 的
+    pre-push）原来会让 test_release_ship 的 38 个用例在 setUp 里报错。"""
+
+    def test_global_hooks_and_config_ignored(self):
+        tmp = Path(tempfile.mkdtemp(prefix="ticketd-gitiso-")).resolve()
+        self.addCleanup(shutil.rmtree, str(tmp), True)
+        hooks = tmp / "hooks"
+        hooks.mkdir()
+        for name in ("pre-commit", "pre-push", "commit-msg"):
+            (hooks / name).write_text("#!/bin/sh\nexit 1\n")
+            (hooks / name).chmod(0o755)
+        glob = tmp / "gitconfig"
+        glob.write_text("[core]\n\thooksPath = %s\n[commit]\n\tgpgsign = true\n" % hooks)
+        saved = dict(os.environ)
+        self.addCleanup(lambda: (os.environ.clear(), os.environ.update(saved)))
+        os.environ["GIT_CONFIG_GLOBAL"] = str(glob)  # 模拟用户机器上的全局配置
+        repo = tmp / "repo"
+        repo.mkdir()
+        git(repo, "init", "-q", "-b", "main")
+        (repo / "a").write_text("x")
+        git(repo, "add", "-A")
+        git(repo, "commit", "-qm", "init")  # 全局钩子和签名设置不生效
 
 
 class ReleaseTest(unittest.TestCase):

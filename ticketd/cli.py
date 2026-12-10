@@ -65,6 +65,10 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--artifact", action="append", default=[])
     r.add_argument("--ask")
     r.add_argument("--run", help="申请在沙箱外执行的脚本（工单目录里，≤8KB）；只能和 --status blocked 一起用")
+    r.add_argument("--need-user-auth", metavar="报错原文",
+                   help="lark-cli 报 need_user_authorization / missing_scope / user_unauthorized 时，"
+                        "把报错原文原样传进来：ticketd 会私信授权链接，用户点完后这张单自动接着做。"
+                        "只能和 --status blocked 一起用")
 
     for name in ("stop", "hold", "release", "restart", "approve", "show"):
         x = sub.add_parser(name)
@@ -75,6 +79,14 @@ def build_parser() -> argparse.ArgumentParser:
     g.add_argument("--local-net", action="store_true", help="放开本机网络：连本机端口、在本机监听（只对 Claude 单生效）")
     g.add_argument("--socket", help="放开一个 unix socket 路径（如 /var/run/docker.sock；只对 Claude 单生效）")
     sub.add_parser("ls")
+    bd = sub.add_parser("board", help="「我手上的单」：回复这条消息发一张总览卡（等你拍板 / 在跑 / 做完）")
+    bd.add_argument("--message", required=True, help="回复哪条消息")
+    bd.add_argument("--chat", help="群聊时给群的 chat_id：只列这个群里派的单；私聊不给，列全部")
+    bd.add_argument("--all", action="store_true", help="每组最多 30 行（默认 8 行）")
+    he = sub.add_parser("hello", help="报到卡：能做什么 + 点一下就开单的例句；不给 --message 时私信主人")
+    he.add_argument("--message", help="回复哪条消息")
+    ex = sub.add_parser("example", help="报到卡例句按钮的原话（bridge 点击时用）")
+    ex.add_argument("key")
     pj = sub.add_parser("project", help="项目档案：new / ls / show / import / set")
     pjs = pj.add_subparsers(dest="action", required=True)
     pn = pjs.add_parser("new", help="登记一个项目")
@@ -206,6 +218,24 @@ def cmd_send(con, a) -> str:
     return _with_warning("已转给 %s" % a.ticket)
 
 
+def cmd_board(con, a) -> str:
+    from . import board
+    return board.send_board(con, a.message, a.chat, a.all)
+
+
+def cmd_hello(con, a) -> str:
+    from . import board
+    return board.send_hello(con, a.message)
+
+
+def cmd_example(con, a) -> str:
+    from . import board
+    say = board.example(a.key)
+    if say is None:
+        raise LookupMiss()
+    return say
+
+
 def cmd_lookup(con, a) -> str:
     tid = core.lookup(con, a.message)
     if not tid:
@@ -217,7 +247,8 @@ def cmd_report(con, a) -> str:
     if not a.ticket:
         raise core.TicketError("缺少 --ticket（或环境变量 TICKETD_TICKET）")
     run = core.read_run_script(core.get(con, a.ticket)["workdir"], a.run) if a.run else None
-    core.add_report(con, a.ticket, a.status, a.summary, a.artifact, a.ask, run=run)
+    core.add_report(con, a.ticket, a.status, a.summary, a.artifact, a.ask, run=run,
+                    auth_error=a.need_user_auth)
     return "已记录 %s 的汇报：%s" % (a.ticket, a.status)
 
 
@@ -466,6 +497,7 @@ def cmd_doctor(con, a) -> str:
     lines = [line for _, line in doctor_checks(con, dm=getattr(a, "dm", False))]
     bad = sum(1 for line in lines if line.startswith("❌"))
     lines.insert(0, "配置自检：%s" % ("没有发现问题" if not bad else "%d 个问题" % bad))
+    lines.append(db.version_line(con))  # 不进 doctor_checks：控制台心跳读那里的检查项 id
     return "\n".join(lines)
 
 
@@ -631,6 +663,10 @@ def cmd_stats(con, a) -> str:
     if a.backfill:
         out.append("补了 %d 张老工单的成本" % metrics.backfill_costs(con))
     out.append(metrics.stats(con, a.days))
+    keep = config.retention_days()
+    if keep and a.days > keep:
+        out.append("注：过程记录（事件、进度汇报、已发出的消息）只保留最近 %d 天（TICKETD_RETENTION_DAYS），"
+                   "更早的不在上面的统计里" % keep)
     return "\n".join(out)
 
 
@@ -674,7 +710,7 @@ def cmd_show(con, a) -> str:
 COMMANDS = {
     "new": cmd_new, "send": cmd_send, "lookup": cmd_lookup, "report": cmd_report,
     "stop": cmd_stop, "hold": cmd_hold, "release": cmd_release, "restart": cmd_restart, "approve": cmd_approve, "grant": cmd_grant,
-    "project": cmd_project, "ls": cmd_ls, "show": cmd_show, "stats": cmd_stats, "doctor": cmd_doctor,
+    "project": cmd_project, "ls": cmd_ls, "board": cmd_board, "hello": cmd_hello, "example": cmd_example, "show": cmd_show, "stats": cmd_stats, "doctor": cmd_doctor,
     "telemetry": cmd_telemetry, "update": cmd_update, "enroll": cmd_enroll, "console": cmd_console, "diag": cmd_diag,
     "setup": cmd_setup, "bridge": cmd_bridge,
 }
@@ -716,8 +752,12 @@ def main(argv=None) -> int:
             if args.status == "ready" and archive:
                 _check_project_result(workdir, archive)
             run = core.read_run_script(workdir, args.run) if args.run else None
-            core.write_spool(spool, args.status, args.summary, args.artifact, args.ask, run)
+            core.write_spool(spool, args.status, args.summary, args.artifact, args.ask, run,
+                             auth_error=args.need_user_auth)
             print("已记录汇报：%s" % args.status)
+            if args.need_user_auth:
+                print("缺飞书用户授权的情况已登记：ticketd 会私信用户授权链接，用户点完后这张单会自动接着做，"
+                      "你现在结束本轮即可，不用让用户回复。")
             if run:
                 print("沙箱外执行的申请已登记（%s）。现在结束本轮：用户批准后 ticketd 会执行它，"
                       "退出码和输出会作为下一轮的输入交给你。" % run["path"])

@@ -8,7 +8,7 @@
 - `ticketd/`：派单服务（Python 3.9 标准库，零依赖）。`config.py` 是所有配置的唯一来源。
 - `bin/ticket`、`bin/ticketd`：入口脚本，默认用 `/usr/bin/python3`（`TICKETD_PYTHON` 可改）。
 - `launchd/`、`systemd/`：macOS / Linux 的服务模板，由 `scripts/install.sh` 渲染。
-- 平台差异只放在 `ticketd/host.py`、`ticketd/procs.py`、`ticketd/perms.py`、`ticketd/bridge.py`（bridge 服务和重启窗口）和 `scripts/install.sh` / `uninstall.sh`（spec §3.1、§13）；原生 Windows 另有 `ticketd/winapi.py`（ctypes）、`winsvc.py`（托管）、`wininstall.py` 和 `scripts/windows/`（spec §3.2），Windows 分支的用例在 `tests/test_windows.py`（真调系统接口的只在 CI 的 windows-latest 上跑）。改这些地方时两个平台的分支都要有单测：Python 里 mock `host.system()`，脚本用 `tests/test_install.py` 的假 `uname` / `launchctl` / `systemctl`。macOS 的行为不能顺带改掉。
+- 平台差异只放在 `ticketd/host.py`、`ticketd/procs.py`、`ticketd/perms.py`、`ticketd/bridge.py`（bridge 服务和重启窗口）和 `scripts/install.sh` / `uninstall.sh`（spec §3.1、§13）；原生 Windows 另有 `ticketd/winapi.py`（ctypes）、`winsvc.py`（托管）、`wininstall.py` 和 `scripts/windows/`（spec §3.2），Windows 分支的用例在 `tests/test_windows.py`（真调系统接口的只在 CI 的 windows-latest 上跑）。每个平台分支都点名（`host.is_darwin()` / `is_linux()` / `is_windows()`），不写「不是 Linux 就当 Mac」，没实现的平台 `raise host.unsupported(...)`；文件锁、fd 路径、进程组这类 POSIX 调用只在 `host.py`（`launcher.py` 例外）。`tests/test_platform.py` 静态检查这两条（P2-2）。改这些地方时两个平台的分支都要有单测：Python 里 mock `host.system()`，脚本用 `tests/test_install.py` 的假 `uname` / `launchctl` / `systemctl`。macOS 的行为不能顺带改掉。
 - `prompts/worker.md`：worker 的系统提示；`ticketd/worker.py` 里的 `ASSIGNMENT` 是每轮的任务卡。
 - `workspace/`：bridge 工作区的 `CLAUDE.md` 模板和个人覆盖示例。
 - `docs/spec.md`：设计规格。行为以它为准；改了行为要在对应章节写「调整」，说明改了什么、为什么。
@@ -29,7 +29,7 @@
 发版包里的 bridge 由本仓库 `bridge/` 下的源码构建（TypeScript，pnpm；T0112 起，spec §13「源码并入仓库」）。原来的 fork 和上游都不再跟进。
 - bridge 的改动直接改 `bridge/`，测试先行：`cd bridge && pnpm install && pnpm test && pnpm typecheck`（CI 的 `bridge` 任务在 ubuntu 和 macOS 上跑）。沙箱里 `tests/integration/ui/server.test.ts` 的 12 个用例要在本机监听端口，会失败，属环境限制；在 bridge 驱动的会话里跑时先清掉 `LARK_CHANNEL*`、`LARKSUITE_CLI_CONFIG_DIR`，否则 2 个用例会读到本机的 profile。
 - 不改编译产物；发版时 `scripts/build_bridge.py --ref <tag> --out <目录>` 从这个 tag 已提交的 `bridge/` 构建，`release.py release --bridge <目录>` 核对它的 `commit` 就是 `<tag>:bridge` 的树对象号。`bridge/` 源码本身不进发版包。
-- ticketd 读 bridge 日志里的几类事件判断它在线和空闲（`ticketd/bridge.py` 的 `ONLINE_EVENTS`、`STARTED_EVENT`、`ACTIVITY_PHASES`；并发池的 `pool acquired/released` 带 `active`）。改 bridge 的日志时别改掉这些。
+- ticketd 读 bridge 日志里的几类事件判断它在线和空闲、统计快速通道和主会话成本、认主人，全部列在 `contracts/bridge-log.json`（P1-1）。改 bridge 的日志时先看这份：`bridge/tests/unit/contracts/` 会查契约里的事件和字段还在不在，`tests/test_contracts.py` 查 ticketd 的常量。心跳的枚举和清单版本在 `contracts/heartbeat.json`，控制台按它校验。
 - `bridge/LICENSE`（上游 MIT 版权声明）和 `NOTICE.md` 要留着。
 - 上游以后的修复不会自动过来；需要时手工挑着搬，提交说明里写清来源。
 

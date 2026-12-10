@@ -11,10 +11,10 @@ from __future__ import annotations
 
 import ctypes
 import os
-import sys
+from . import host as _host
 from typing import Dict, Optional, Tuple
 
-WINDOWS = sys.platform == "win32"
+WINDOWS = _host.real_is_windows()  # 本机真实环境：ctypes 的 windll 只在真 Windows 上有
 
 CREATE_SUSPENDED = 0x00000004
 CREATE_NEW_PROCESS_GROUP = 0x00000200

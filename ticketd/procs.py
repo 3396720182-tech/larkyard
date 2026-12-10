@@ -35,7 +35,7 @@ def spawn(args, job_key: str, **kw) -> subprocess.Popen:
     它以后起的子孙进程（含脱离父进程的后台进程）都在里面。Windows 上 args[0] 按 env 里的 PATH 解析成完整路径
     （CreateProcess 不认 PATH 上的 .cmd，也不看传给子进程的 PATH）。"""
     if not host.is_windows():
-        return subprocess.Popen(args, start_new_session=True, **kw)
+        return subprocess.Popen(args, **host.spawn_group_kwargs(), **kw)
     from . import winapi
     args = host.argv(args, (kw.get("env") or os.environ).get("PATH"))
     name = job_name(job_key)
@@ -68,7 +68,7 @@ def signal_group(pid: int, sig: int, fallback: bool = True) -> None:
                 pass
         return
     try:
-        os.killpg(pid, sig)
+        host.kill_group(pid, sig)
         return
     except (ProcessLookupError, PermissionError):
         pass
@@ -110,6 +110,8 @@ def command_line(pid: int) -> str:
         except OSError:
             return ""
         return os.fsdecode(raw).replace("\0", " ").strip()
+    if not host.is_darwin():
+        raise host.unsupported("读进程命令行")
     try:
         return subprocess.run(["ps", "-p", str(pid), "-o", "command="], capture_output=True, text=True).stdout
     except OSError:
@@ -124,6 +126,8 @@ def is_gone(pid: int) -> bool:
     if host.is_linux():
         st = _proc_stat(pid)
         return st is None or st[0] in ("Z", "X")
+    if not host.is_darwin():
+        raise host.unsupported("查进程状态")
     stat = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True,
                           timeout=5).stdout.strip()
     return not stat or stat.startswith("Z")
@@ -135,6 +139,8 @@ def scan(spool: str) -> Tuple[Set[int], Set[int]]:
     Linux：PID 1 或 ticketd 自己的某个祖先进程，见 _linux_scan）、没有控制终端的。"""
     if host.is_linux():
         return _linux_scan(spool)
+    if not host.is_darwin():
+        raise host.unsupported("扫描进程")
     out = subprocess.run(["ps", "-axE", "-o", "pid=,ppid=,tty=,command="], capture_output=True, text=True,
                          errors="replace", timeout=10, env=_utf8_env()).stdout
     needle = "TICKETD_SPOOL=" + spool
@@ -167,6 +173,8 @@ def cwd_within(pids: Iterable[int], workdir: str) -> Set[int]:
             if path == root or path.startswith(root + "/"):
                 found.add(pid)
         return found
+    if not host.is_darwin():
+        raise host.unsupported("查进程当前目录")
     out = subprocess.run(["/usr/sbin/lsof", "-nP", "-a", "-u", str(os.getuid()), "-d", "cwd",
                           "-p", ",".join(str(p) for p in sorted(pids)), "-Fpn"],
                          capture_output=True, text=True, errors="replace", timeout=10, env=_utf8_env()).stdout
@@ -190,7 +198,7 @@ def tree(root: int) -> List[Tuple[int, float, float]]:
             from . import winapi
             table = winapi.process_table()
         else:
-            table = _linux_table() if host.is_linux() else _darwin_table()
+            table = _linux_table() if host.is_linux() else _darwin_table() if host.is_darwin() else {}
     except Exception:
         return []
     kids: Dict[int, List[int]] = {}

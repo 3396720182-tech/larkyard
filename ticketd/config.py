@@ -151,6 +151,13 @@ def video_folder() -> str:
     return _env("TICKETD_VIDEO_FOLDER", "")
 
 
+def group_doc_perm() -> str:
+    """群聊里的工单：导入的云文档、传到云空间的视频默认给本群加什么权限（T0081）。
+    edit = 群成员可编辑（默认），view = 只读，off = 不共享（只有你自己能打开）。认不出的值按 edit。"""
+    v = _env("TICKETD_GROUP_DOC_PERM", "edit").strip().lower()
+    return v if v in ("edit", "view", "off") else "edit"
+
+
 def model() -> str:
     return _env("TICKETD_MODEL", "")
 
@@ -226,6 +233,21 @@ def card_heartbeat() -> float:
 def round_card_delay() -> float:
     """追问等后续轮次跑了多久还没出结果，才给这一轮另发一张状态卡（秒）。短的轮次只推结果。"""
     return float(_env("TICKETD_ROUND_CARD_DELAY", "120"))
+
+
+def done_ping() -> bool:
+    """结果覆盖到状态卡上（编辑不推送提醒）后，做完（ready）/ 做不成（failed）也另推一行提醒（T0137）。
+    off / 0 / false / no 关掉，回到只有需要用户回答时才另推。"""
+    return _env("TICKETD_DONE_PING", "on").strip().lower() not in ("off", "0", "false", "no")
+
+
+def done_ping_after() -> float:
+    """做完提醒的门槛（秒）：从用户最近一条消息算起不到这么久结果就送到了，不推（用户多半还在看）。
+    写错时按默认值：它在发件箱记账的路上，抛异常会让结果一直发不完。"""
+    try:
+        return max(0.0, float(_env("TICKETD_DONE_PING_AFTER", "120")))
+    except ValueError:
+        return 120.0
 
 
 def stall_seconds() -> float:
@@ -312,6 +334,21 @@ def bridge_idle_minutes() -> int:
         return max(0, int(_env("TICKETD_BRIDGE_IDLE_MINUTES", "15")))
     except ValueError:
         return 15
+
+
+def retention_days() -> int:
+    """过程记录保留多少天（平台路线图 P1-4，ticketd/prune.py）：守护进程每天清一次更早的、上一轮及以前的
+    已发出消息、进度汇报和事件。终态汇报和你说过的话（inputs）不删。0 = 不清理；小于 30 按 30（大于卡片能编辑的
+    14 天和各处 7 天的窗口）；写错或没设按 90。"""
+    try:
+        n = int(_env("TICKETD_RETENTION_DAYS", "90").strip())
+    except ValueError:
+        return 90
+    if n == 0:
+        return 0
+    if n < 0:
+        return 90
+    return max(30, n)
 
 
 def update_probation() -> int:

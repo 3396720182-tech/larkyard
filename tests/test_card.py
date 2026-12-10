@@ -245,6 +245,135 @@ class CardTest(TicketdTestCase):
         sent = self.pushed()
         self.assertEqual(sent[0][sent[0].index("--text") + 1].splitlines()[0], "⚠️ T0001 需要你决定：缺 ~/x 的写权限")
 
+    # ---------- 做完提醒（T0137）：结果覆盖到卡上不推送，做完 / 做不成另推一行 ----------
+    def finish(self, status, summary, ask=None, waited=600, round_secs=None):
+        """用户 waited 秒前派单、跑一轮交终态汇报、结果覆盖到状态卡上，返回另推的文字（没推为 None）。
+        round_secs：这一轮本身跑了多久（默认和 waited 一样，即派单后马上开跑）。"""
+        self._n = getattr(self, "_n", 0) + 1
+        tid = self.new_ticket(message="om_req_%d" % self._n)
+        now = time.time()
+        self.con.execute("UPDATE inputs SET created_at=? WHERE ticket_id=?", (now - waited, tid))
+        self.refresh(now - waited)
+        self.run_state(tid, now - (waited if round_secs is None else round_secs))
+        before = len(self.pushed())
+        self.core.add_report(self.con, tid, status, summary, ask=ask)
+        self.flush()
+        self.assertEqual(self.lark.patched[-1][0], self.t(tid)["card_message_id"])  # 结果覆盖在卡上
+        self.flush()
+        sent = self.pushed()[before:]
+        self.assertLessEqual(len(sent), 1)
+        self.target = sent[0][sent[0].index("--message-id") + 1] if sent else None  # 提醒回复的是哪条消息
+        return sent[0][sent[0].index("--text") + 1] if sent else None
+
+    def test_done_ping_for_ready(self):
+        self.assertEqual(self.finish("ready", "海报 4 张出好了，推荐第 2 张。共用时 12 分钟"),
+                         "✅ T0001 好了：海报 4 张出好了，推荐第 2 张\n点上面的卡片看结果，引用这条可追问")
+        self.assertEqual(self.core.lookup(self.con, "om_fake_1"), "T0001")  # 引用提醒可以追问
+        # 回复在状态卡下面（聊天往下走了也点一下就到结果），不回复用户最近那条消息
+        self.assertEqual(self.target, self.t("T0001")["card_message_id"])
+
+    def test_ask_ping_still_replies_to_users_message(self):
+        # 需要你回答的提醒不变：仍回复用户最近一条消息
+        self.finish("blocked", "缺权限", ask="能放开吗？")
+        self.assertEqual(self.target, "om_req_1")
+
+    def test_done_ping_failed(self):
+        self.assertEqual(self.finish("failed", "对方接口一直超时。试了 3 次"),
+                         "❌ T0001 没做成：对方接口一直超时\n点上面的卡片看结果，引用这条可追问")
+
+    def test_done_ping_headline_is_short_and_has_no_code(self):
+        msg = self.finish("ready", "改好了 `src/a.py` 里的登录重试逻辑，另外顺手把三个相关的单测也一起补上并全部跑通了。")
+        head = msg.splitlines()[0]
+        self.assertTrue(head.startswith("✅ T0001 好了："))
+        self.assertNotIn("`", head)
+        self.assertLessEqual(len(head) - len("✅ T0001 好了："), 40)
+
+    def test_done_ping_text_edge_cases(self):
+        from ticketd import templates
+        self.assertEqual(templates.ping_message("T1", "ready", "```\nx = 1\n```", None, done=True),
+                         "✅ T1 好了\n点上面的卡片看结果，引用这条可追问")  # 只有代码：不把代码当结论
+        self.assertEqual(templates.ping_message("T1", "failed", "", None, done=True).splitlines()[0], "❌ T1 没做成")
+        self.assertIsNone(templates.ping_message("T1", "ready", "好了", None))  # 调用方没放行：不推
+
+    def test_no_done_ping_for_quick_rounds(self):
+        # 派单后不到 2 分钟就有结果：用户多半还在看，不推
+        self.assertIsNone(self.finish("ready", "好了", waited=60))
+        self.assertIsNone(self.finish("failed", "做不到", waited=60))
+
+    def test_done_ping_counts_from_users_message_not_round_start(self):
+        # 排队 / 故障等待了很久、这一轮本身只跑了 30 秒：用户早就走开了，照样推
+        self.assertTrue(self.finish("ready", "好了", waited=900, round_secs=30).startswith("✅ T0001 好了：好了"))
+
+    def test_no_done_ping_for_waiting_or_dropped(self):
+        self.assertIsNone(self.finish("waiting", "等对方审批"))
+        self.assertIsNone(self.finish("dropped", "不属于本单", ask="另开一单更合适"))
+
+    def test_done_ping_off_switch(self):
+        os.environ["TICKETD_DONE_PING"] = "off"
+        self.assertIsNone(self.finish("ready", "好了"))
+        # 需要你回答的提醒不受开关影响
+        self.assertTrue(self.finish("blocked", "缺权限", ask="能放开吗？").startswith("⚠️ T0002 需要你决定：能放开吗？"))
+
+    def test_done_ping_threshold_configurable(self):
+        os.environ["TICKETD_DONE_PING_AFTER"] = "0"
+        self.assertIsNotNone(self.finish("ready", "好了", waited=5))
+
+    def test_bad_threshold_falls_back_and_never_blocks_delivery(self):
+        os.environ["TICKETD_DONE_PING_AFTER"] = "2m"
+        self.assertIsNone(self.finish("ready", "好了", waited=60))  # 按默认 120 秒
+        self.assertIsNotNone(self.finish("ready", "好了", waited=600))
+        self.assertEqual(self.con.execute("SELECT COUNT(*) FROM outbox WHERE status<>'sent'").fetchone()[0], 0)
+
+    def test_done_ping_counts_until_delivery_not_report(self):
+        # 汇报时才 60 秒，但结果拖了 10 分钟才覆盖到卡上（传大视频、断网）：用户早已走开，照推
+        tid = self.new_ticket(message="om_late")
+        now = time.time()
+        self.con.execute("UPDATE inputs SET created_at=? WHERE ticket_id=?", (now - 660, tid))
+        self.refresh(now - 660)
+        self.run_state(tid, now - 660)
+        self.core.add_report(self.con, tid, "ready", "好了")
+        self.con.execute("UPDATE reports SET created_at=? WHERE ticket_id=?", (now - 600, tid))
+        self.flush()
+        self.flush()
+        self.assertEqual(len(self.pushed()), 1)
+
+    def test_one_done_ping_per_user_message(self):
+        # 同一轮里改口又交了一份终态：卡片再覆盖一次，但不再推第二行
+        self.assertIsNotNone(self.finish("ready", "第一版"))
+        n = len(self.pushed())
+        self.core.add_report(self.con, "T0001", "ready", "改一下")
+        self.flush()
+        self.flush()
+        self.assertIn("改一下", json.dumps(self.lark.patched[-1][1], ensure_ascii=False))
+        self.assertEqual(len(self.pushed()), n)
+        # 用户追问之后的新结果照常推（追问在前两份汇报之后）
+        self.con.execute("UPDATE reports SET created_at=? WHERE ticket_id='T0001'", (time.time() - 700,))
+        self.core.add_input(self.con, "T0001", "followup", "再改改", "om_follow")
+        self.con.execute("UPDATE inputs SET status='delivered', created_at=? WHERE source_message_id='om_follow'",
+                         (time.time() - 600,))
+        self.core.add_report(self.con, "T0001", "ready", "第三版")
+        self.flush()
+        self.flush()
+        self.assertEqual(len(self.pushed()), n + 1)
+
+    def test_asks_still_ping_even_when_quick(self):
+        self.assertTrue(self.finish("blocked", "缺权限", ask="能放开吗？", waited=10).startswith("⚠️ "))
+        self.assertTrue(self.finish("ready", "好了", ask="要不要顺便改 B？", waited=10).startswith(
+            "✅ T0002 完成 · 👉 需要你：要不要顺便改 B？"))
+
+    def test_no_done_ping_when_result_sent_as_new_message(self):
+        tid = self.new_ticket()
+        now = time.time()
+        self.con.execute("UPDATE inputs SET created_at=? WHERE ticket_id=?", (now - 600, tid))
+        self.con.execute("UPDATE tickets SET card_wanted=0 WHERE id=?", (tid,))  # 没有状态卡
+        self.run_state(tid, now - 600)
+        self.core.add_report(self.con, tid, "ready", "好了")
+        self.flush()
+        self.flush()
+        sent = self.pushed()
+        self.assertEqual(len(sent), 1)  # 只有结果本身（新消息自带提醒）
+        self.assertIn("interactive", sent[0])
+
     def test_patch_permanent_failure_falls_back_to_new_message(self):
         tid = self.new_ticket()
         t0 = time.time()
@@ -325,7 +454,7 @@ class CardTest(TicketdTestCase):
         self.refresh()
         self.run_state(tid, time.time())
         self.core.add_report(self.con, tid, "dropped", "复现不了")  # 不带 --ask：不推消息
-        self.core.touch(self.con, tid, state="idle")
+        self.con.execute("UPDATE tickets SET state='idle', updated_at=? WHERE id=?", (time.time(), tid))
         self.refresh(time.time() + 20)
         c = self.lark.patched[-1][1]
         self.assertEqual(c["header"]["template"], "grey")
@@ -438,6 +567,168 @@ class CardTest(TicketdTestCase):
         self.refresh(time.time() + 20)
         self.assertEqual(self.t(tid)["card_wanted"], 0)
 
+    # ---------- 卡上写明在等什么（T0143 块 4） ----------
+    def request_run(self, tid, script="echo hi\n"):
+        """worker 报 blocked 带 --run：卡上应写「等你批准」。返回申请编号。"""
+        self.core.add_report(self.con, tid, "blocked", "要在沙箱外跑一下", run={"path": "r.sh", "script": script})
+        return self.core.pending_run(self.con, tid)["id"]
+
+    def test_pending_run_says_waiting_for_approval(self):
+        tid = self.new_ticket()
+        t0 = time.time()
+        self.refresh(t0)
+        self.run_state(tid, t0)
+        rid = self.request_run(tid)
+        self.con.execute("UPDATE tickets SET state='idle' WHERE id=?", (tid,))
+        v = self.card.view(self.con, self.t(tid), t0 + 10)
+        self.assertEqual(v["label"], "👉 等你批准：沙箱外执行 R%d" % rid)
+        self.assertIn("回复此卡「执行」", v["wait_note"])
+        self.assertIn("R%d" % rid, v["wait_note"])
+
+    def test_running_run_says_script_is_running(self):
+        tid = self.new_ticket()
+        t0 = time.time()
+        self.refresh(t0)
+        self.run_state(tid, t0)
+        rid = self.request_run(tid)
+        self.con.execute("UPDATE runs SET status='running', started_at=? WHERE id=?", (t0 + 10, rid))
+        self.con.execute("UPDATE tickets SET state='running', last_step=? WHERE id=?",
+                         ("沙箱外执行 R%d" % rid, tid))
+        v = self.card.view(self.con, self.t(tid), t0 + 10 + 180)
+        self.assertEqual(v["label"], "⚙️ 沙箱外脚本在跑：R%d" % rid)
+        self.assertIn("3 分钟", v["wait_note"])
+
+    def test_queued_behind_another_ticket_names_it(self):
+        tid = self.new_ticket()
+        other = self.new_ticket(message="om_other")
+        t0 = time.time()
+        self.refresh(t0)
+        d = str(self.tmp / "shared")
+        self.con.execute("INSERT INTO grants VALUES(?,?,?)", (tid, d, t0))
+        self.con.execute("INSERT INTO locks VALUES(?,?)", (d, other))
+        self.con.execute("UPDATE tickets SET state='queued' WHERE id=?", (tid,))
+        v = self.card.view(self.con, self.t(tid), t0 + 10)
+        self.assertEqual(v["label"], "🕒 排队中：等 %s 释放目录" % other)
+        self.assertIn(other, v["wait_note"])
+        self.assertIn("shared", v["wait_note"])
+
+    def test_queued_without_overlap_stays_plain(self):
+        tid = self.new_ticket()
+        t0 = time.time()
+        self.refresh(t0)
+        self.con.execute("UPDATE tickets SET state='queued' WHERE id=?", (tid,))
+        v = self.card.view(self.con, self.t(tid), t0 + 10)
+        self.assertEqual(v["label"], "🕒 排队中")
+        self.assertIsNone(v["wait_note"])
+
+    def test_wait_label_changes_the_key_so_the_card_refreshes(self):
+        """这些状态要进 key，否则状态变了卡不刷新。"""
+        tid = self.new_ticket()
+        t0 = time.time()
+        self.refresh(t0)
+        self.run_state(tid, t0)
+        rid = self.request_run(tid)
+        self.con.execute("UPDATE tickets SET state='idle' WHERE id=?", (tid,))
+        waiting = self.card.view(self.con, self.t(tid), t0 + 10)["key"]
+        self.con.execute("UPDATE runs SET status='running', started_at=? WHERE id=?", (t0 + 11, rid))
+        self.con.execute("UPDATE tickets SET state='running' WHERE id=?", (tid,))
+        running = self.card.view(self.con, self.t(tid), t0 + 12)["key"]
+        self.assertNotEqual(waiting, running)
+
+    def test_show_displays_the_wait_note(self):
+        """ticket show 和卡共用 view()。"""
+        import argparse
+        from ticketd import cli
+        tid = self.new_ticket()
+        t0 = time.time()
+        self.refresh(t0)
+        self.run_state(tid, t0)
+        self.request_run(tid)
+        self.con.execute("UPDATE tickets SET state='idle' WHERE id=?", (tid,))
+        out = cli.cmd_show(self.con, argparse.Namespace(ticket=tid))
+        self.assertIn("等你批准", out)
+
+    def deliver_run_result(self, tid, t0):
+        """worker 报 blocked 带 --run，结果卡覆盖到状态卡上（卡片随之收起）。返回申请编号。"""
+        self.run_state(tid, t0)
+        rid = self.request_run(tid)
+        self.flush()
+        return rid
+
+    def wait_notes(self, card):
+        return [e["text"]["content"] for e in card["body"]["elements"]
+                if e.get("element_id") == self.card.WAIT_NOTE_ID]
+
+    def test_wait_note_lands_on_the_delivered_result_card(self):
+        """结果卡已经覆盖上去（卡片收起）后，仍要在它末尾写明在等什么，且不动结果本身。"""
+        tid = self.new_ticket()
+        t0 = time.time()
+        self.refresh(t0)
+        rid = self.deliver_run_result(tid, t0)
+        self.con.execute("UPDATE tickets SET state='idle' WHERE id=?", (tid,))
+        n = len(self.lark.patched)
+        self.refresh(t0 + 60)
+        self.assertEqual(len(self.lark.patched), n + 1)
+        c = self.lark.patched[-1][1]
+        self.assertEqual(c["header"]["subtitle"]["content"], "👉 等你批准：沙箱外执行 R%d" % rid)
+        self.assertEqual(self.wait_notes(c), ["👉 等你批准：沙箱外执行 R%d（回复此卡「执行」）" % rid])
+        # 结果里的脚本面板还在：这张卡是在已发出的那份上改的，不是重渲染
+        self.assertTrue(any(e.get("tag") == "collapsible_panel" for e in c["body"]["elements"]))
+
+    def test_wait_note_is_replaced_not_stacked(self):
+        tid = self.new_ticket()
+        t0 = time.time()
+        self.refresh(t0)
+        rid = self.deliver_run_result(tid, t0)
+        self.con.execute("UPDATE tickets SET state='idle' WHERE id=?", (tid,))
+        self.refresh(t0 + 60)
+        self.con.execute("UPDATE runs SET status='running', started_at=? WHERE id=?", (t0 + 120, rid))
+        self.con.execute("UPDATE tickets SET state='running', updated_at=? WHERE id=?", (t0 + 120, tid))
+        self.refresh(t0 + 300)
+        c = self.lark.patched[-1][1]
+        self.assertEqual(self.wait_notes(c), ["⚙️ 沙箱外脚本在跑：R%d · 已跑 3 分钟" % rid])
+        self.assertEqual(c["header"]["subtitle"]["content"], "⚙️ 沙箱外脚本在跑：R%d" % rid)
+
+    def test_queued_behind_lock_shown_on_delivered_card(self):
+        tid = self.new_ticket()
+        other = self.new_ticket(message="om_other")
+        t0 = time.time()
+        self.refresh(t0)
+        rid = self.deliver_run_result(tid, t0)
+        d = str(self.tmp / "shared")
+        self.con.execute("UPDATE runs SET status='done' WHERE id=?", (rid,))
+        self.con.execute("INSERT INTO grants VALUES(?,?,?)", (tid, d, t0))
+        self.con.execute("INSERT INTO locks VALUES(?,?)", (d, other))
+        self.con.execute("UPDATE tickets SET state='queued', updated_at=? WHERE id=?", (t0 + 200, tid))
+        self.refresh(t0 + 210)
+        c = self.lark.patched[-1][1]
+        self.assertEqual(c["header"]["subtitle"]["content"], "🕒 排队中：等 %s 释放目录" % other)
+        self.assertIn("shared", self.wait_notes(c)[0])
+
+    def test_stopped_or_held_does_not_ask_for_approval(self):
+        """已停止 / 已暂停时批准会被拒（core.approve 要求 idle/failed）：卡上不写「等你批准」。"""
+        for verb in ("stop", "hold"):
+            tid = self.new_ticket(message="om_%s" % verb)
+            t0 = time.time()
+            self.run_state(tid, t0)
+            self.request_run(tid)
+            getattr(self.core, verb)(self.con, tid)
+            v = self.card.view(self.con, self.t(tid), t0 + 10)
+            self.assertNotIn("等你批准", v["label"])
+            self.assertIsNone(v["wait_note"])
+
+    def test_delivered_card_untouched_when_nothing_to_wait_for(self):
+        tid = self.new_ticket()
+        t0 = time.time()
+        self.refresh(t0)
+        self.run_state(tid, t0)
+        self.core.add_report(self.con, tid, "ready", "好了")
+        self.flush()
+        n = len(self.lark.patched)
+        self.con.execute("UPDATE tickets SET state='idle', updated_at=? WHERE id=?", (t0 + 60, tid))
+        self.refresh(t0 + 70)
+        self.assertEqual(len(self.lark.patched), n)
+
     def test_one_bad_ticket_does_not_block_others(self):
         a = self.new_ticket(message="om_a")
         b = self.new_ticket(message="om_b")
@@ -506,7 +797,7 @@ class CardTest(TicketdTestCase):
         tid = self.new_ticket()
         t0 = time.time()
         self.refresh(t0)
-        self.core.touch(self.con, tid, state="stopped")
+        self.con.execute("UPDATE tickets SET state='stopped', updated_at=? WHERE id=?", (time.time(), tid))
         self.refresh(t0 + 20)
         n = len(self.lark.patched)
         self.con.execute("UPDATE tickets SET updated_at=? WHERE id=?", (t0 + 30, tid))  # 只是 pid 之类变了

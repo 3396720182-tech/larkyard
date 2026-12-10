@@ -27,7 +27,9 @@ EVENT_LABELS = {
     "run_approved": "批准沙箱外执行", "delivery_dead": "结果没送达", "media_stuck": "媒体任务卡住",
     "card_giveup": "状态卡放弃", "compact": "压缩会话", "compact_failed": "压缩会话失败",
     "project_merge_failed": "档案合并失败", "project_set": "改工单归属", "project_set_failed": "改工单归属失败",
-    "project_status_skipped": "档案现状未替换", "project_brief_failed": "任务卡读不了档案",
+    "project_set_same": "改归属到原项目", "project_status_skipped": "档案现状未替换", "project_brief_failed": "任务卡读不了档案",
+    "bg_missed": "漏看后台任务结果、补一轮",
+    "session_lost": "会话找不到了、自动换新会话",
 }
 PROJECT_LINE_KINDS = ("project_merge", "project_sections_missing")  # 已在「项目档案」一行里统计，事件行不再列
 
@@ -280,7 +282,8 @@ def stats(con, days: float = 7, now: Optional[float] = None) -> str:
              " GROUP BY outcome ORDER BY n DESC", since)
     if outs:
         names = dict(templates.LABELS, retry="🔁 临时故障重试", stopped="⏹️ 被停止", held="⏸️ 被暂停",
-                     idle="空闲", running="运行中", compact="🗜️ 压缩会话", compact_failed="压缩会话失败")
+                     idle="空闲", running="运行中", compact="🗜️ 压缩会话", compact_failed="压缩会话失败",
+                     handoff="🔀 改归属交接")
         lines.append("每轮结果：" + "，".join("%s %d" % (names.get(o["outcome"], o["outcome"]), o["n"]) for o in outs))
     top = q("SELECT r.ticket_id, SUM(r.cost_usd) c, t.title FROM rounds r JOIN tickets t ON t.id=r.ticket_id"
             " WHERE r.ended_at>=? GROUP BY r.ticket_id ORDER BY c DESC LIMIT 3", since)
@@ -307,8 +310,9 @@ def stats(con, days: float = 7, now: Optional[float] = None) -> str:
     if fails:
         lines.append("失败 %d 次，最近：%s" % (len(fails), "；".join(
             "%s %s" % (f["ticket_id"], templates.short(f["summary"], 40)) for f in fails[:3])))
-    ev = q("SELECT kind, COUNT(*) n FROM events WHERE created_at>=? GROUP BY kind ORDER BY n DESC", since)
-    ev = [e for e in ev if e["kind"] not in ("run_requested", "run_approved") + DETAIL_KINDS + PROJECT_LINE_KINDS]
+    ev = q("SELECT kind, COUNT(*) n FROM events WHERE created_at>=? GROUP BY kind ORDER BY n DESC, kind", since)
+    # state：每轮两条的状态变化（states.move），留给时间线和诊断，统计里列出来只会刷屏（P1-7）
+    ev = [e for e in ev if e["kind"] not in ("run_requested", "run_approved", "state") + DETAIL_KINDS + PROJECT_LINE_KINDS]
     if ev:
         lines.append("事件：" + "，".join("%s %d" % (EVENT_LABELS.get(e["kind"], e["kind"]), e["n"]) for e in ev))
     bridge = bridge_costs(since)
@@ -391,7 +395,8 @@ def fast_path_counts(since: float) -> tuple:
                     continue
             except ValueError:
                 pass  # 没有能读的时间：按日志文件的日期算
-            mid = d.get("msgId") or line
+            # 顶层 msgId 来自 bridge 的 trace 上下文；调用处自己传的那份撞了保留键，被改名成 _msgId（contracts/bridge-log.json）
+            mid = d.get("msgId") or d.get("_msgId") or line
             if d.get("event") == "larkyard-fast-path":
                 fast.add(mid)
             elif d.get("event") == "queued":
@@ -419,9 +424,10 @@ def bridge_costs(since: float) -> List[tuple]:
             chat = d.get("chatId")
             if not chat:
                 continue
-            if d.get("event") == "enter":
+            key = (d.get("phase"), d.get("event"))  # 只认契约里的两种（comment/enter 是文档评论，不是聊天）
+            if key == ("intake", "enter"):
                 kinds[chat] = d.get("chatType")
-            elif d.get("event") == "usage" and isinstance(d.get("costUsd"), (int, float)):
+            elif key == ("agent", "usage") and isinstance(d.get("costUsd"), (int, float)):
                 last[chat] = float(d["costUsd"])
     out, groups = [], 0
     for chat, cost in sorted(last.items(), key=lambda x: -x[1]):

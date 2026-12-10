@@ -411,6 +411,112 @@ class UserAuthTest(TicketdTestCase):
             self.ua.wait_link = orig
         self.assertIsNotNone(self.ua.live_link(self.con))
 
+    # ---------- worker 缺用户授权：发链接、授权后自动续做（T0143 块 2） ----------
+    WORKER_ERR = ("rc=3 " + json.dumps({"ok": False, "identity": "user", "error": {
+        "type": "authorization", "subtype": "missing_scope", "code": 99991679,
+        "message": "missing required scope(s)", "hint": "run `lark-cli auth login --scope ...`",
+        "missing_scopes": ["im:message:readonly", "docx:document:readonly"]}}, ensure_ascii=False))
+
+    def test_missing_scopes_read_from_the_real_error(self):
+        self.assertEqual(self.ua.classify(self.WORKER_ERR), "auth")
+        self.assertEqual(self.ua.missing_scopes(self.WORKER_ERR),
+                         ["im:message:readonly", "docx:document:readonly"])
+        self.assertEqual(self.ua.missing_scopes("看不出 scope 的报错"), [])
+
+    def test_worker_blocked_marks_need_and_remembers_the_ticket(self):
+        tid = self.new_ticket()
+        self.assertTrue(self.ua.mark_worker_blocked(self.con, tid, self.WORKER_ERR))
+        self.assertEqual(self.ua.load(self.con)["state"], "scope")
+        self.assertTrue(self.metrics.kv_get(self.con, self.ua.NEED_KEY))
+        self.assertEqual(self.ua.waiting_tickets(self.con), [tid])
+        # 同一张单重复报不重复记；另一张单排在后面
+        self.ua.mark_worker_blocked(self.con, tid, self.WORKER_ERR)
+        other = self.new_ticket(message="om_other")
+        self.ua.mark_worker_blocked(self.con, other, self.WORKER_ERR)
+        self.assertEqual(self.ua.waiting_tickets(self.con), [tid, other])
+        # 不是授权类的报错不记
+        self.assertFalse(self.ua.mark_worker_blocked(self.con, tid, "rc=1 磁盘满了"))
+
+    def test_link_carries_the_scopes_the_worker_needs(self):
+        tid = self.new_ticket()
+        self.set_auth("missing")
+        self.ua.mark_worker_blocked(self.con, tid, self.WORKER_ERR)
+        self.assertEqual(self.ua.step(self.con), "link_sent")
+        login = [a for a in self.sent() if a[:2] == ["auth", "login"]][-1]
+        scopes = set(login[login.index("--scope") + 1].split())
+        self.assertTrue(set(self.ua.SCOPES) <= scopes)       # 原来那一组照旧带上
+        self.assertIn("im:message:readonly", scopes)          # worker 缺的也带上
+        self.assertIn("docx:document:readonly", scopes)
+        link = json.loads(self.metrics.kv_get(self.con, self.ua.LINK_KEY))
+        self.assertIn("im:message:readonly", link["scopes"])
+
+    def test_worker_link_is_not_throttled_by_resend_after(self):
+        """这种情况用户正卡着等，不受 30 分钟节流限制。"""
+        tid = self.new_ticket()
+        self.set_auth("missing")
+        self.ua.step(self.con)                                  # 装好后的那一次
+        self.metrics.kv_set(self.con, self.ua.LINK_KEY, "")      # 没点，过期了
+        self.metrics.kv_set(self.con, self.ua.LAST_KEY, str(time.time()))
+        self.ua.mark_worker_blocked(self.con, tid, self.WORKER_ERR)
+        self.assertEqual(self.ua.step(self.con), "link_sent")
+        self.assertEqual(len(self.link_rows()), 2)
+
+    def test_live_link_is_not_resent_but_the_ticket_still_waits(self):
+        tid = self.new_ticket()
+        self.set_auth("missing")
+        self.assertEqual(self.ua.step(self.con), "link_sent")
+        n = len(self.link_rows())
+        self.ua.mark_worker_blocked(self.con, tid, self.WORKER_ERR)
+        self.assertEqual(len(self.link_rows()), n)               # 有没过期的链接：不重发
+        self.assertEqual(self.ua.waiting_tickets(self.con), [tid])
+
+    def test_authorized_resumes_the_waiting_tickets(self):
+        tid = self.new_ticket()
+        self.set_auth("missing")
+        self.ua.mark_worker_blocked(self.con, tid, self.WORKER_ERR)
+        self.assertEqual(self.ua.step(self.con), "link_sent")
+        self.assertEqual(self.ua.step(self.con), "authorized:ok")   # 用户点了同意
+        rows = self.con.execute("SELECT kind, text FROM inputs WHERE ticket_id=? AND kind='auth_ok'",
+                                (tid,)).fetchall()
+        self.assertEqual(len(rows), 1)
+        self.assertIn("已授权", rows[0]["text"])
+        self.assertIn("重试", rows[0]["text"])
+        self.assertEqual(self.ua.waiting_tickets(self.con), [])     # 续过的不再留在等待列表
+        self.assertIn("auth_ok", self.core.USER_INPUT_KINDS)
+
+    def test_held_or_stopped_tickets_are_not_resumed(self):
+        """暂停要一直保持：用户停掉 / 暂停的单不自动续。"""
+        held = self.new_ticket()
+        stopped = self.new_ticket(message="om_stopped")
+        self.set_auth("missing")
+        for t in (held, stopped):
+            self.ua.mark_worker_blocked(self.con, t, self.WORKER_ERR)
+        self.core.hold(self.con, held)
+        self.core.stop(self.con, stopped)
+        self.ua.step(self.con)
+        self.assertEqual(self.ua.step(self.con), "authorized:ok")
+        n = self.con.execute("SELECT COUNT(*) FROM inputs WHERE kind='auth_ok'").fetchone()[0]
+        self.assertEqual(n, 0)
+        self.assertEqual(self.ua.waiting_tickets(self.con), [])
+
+    def test_blocked_reason_tells_the_user_nothing_to_reply(self):
+        text = self.ua.worker_blocked_reason(self.WORKER_ERR)
+        self.assertIn("缺飞书用户授权", text)
+        self.assertIn("已私信你授权链接", text)
+        self.assertIn("自动接着做", text)
+
+    def test_worker_and_daemon_share_one_lark_cli_profile(self):
+        """授权了 worker 才用得上：worker 子进程的 lark-cli 配置必须和守护进程查的是同一份。"""
+        from ticketd import worker
+        os.environ["LARKSUITE_CLI_CONFIG_DIR"] = str(self.tmp / "profiles" / "claude" / "lark-cli")
+        os.environ["LARK_CHANNEL_PROFILE"] = "claude"
+        tid = self.new_ticket()
+        env = worker.worker_env(self.core.get(self.con, tid))
+        self.assertEqual(env["LARKSUITE_CLI_CONFIG_DIR"], os.environ["LARKSUITE_CLI_CONFIG_DIR"])
+        self.assertEqual(env["LARK_CHANNEL_PROFILE"], "claude")
+        # 守护进程这边：环境里已有配置目录时不另找一份（_env 返回 None = 用当前环境）
+        self.assertIsNone(self.ua._env())
+
     # ---------- 守护进程节流 ----------
     def test_lane_throttle(self):
         runs = []
