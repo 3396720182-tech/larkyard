@@ -95,13 +95,15 @@ def _strip_mention(text: str) -> str:
     return t
 
 
+_ALL_COMMANDS = sorted(((w, kind) for kind, words in COMMANDS for w in words), key=lambda x: -len(x[0]))
+
+
 def _command(text: str):
-    for kind, words in COMMANDS:
-        for w in words:
-            if text.startswith(w):
-                rest = text[len(w):]
-                if rest and re.match(_SEP, rest):
-                    return kind, rest
+    for w, kind in _ALL_COMMANDS:   # 长的先比：「生成视频」不能被「生视频」抢先匹配
+        if text.startswith(w):
+            rest = text[len(w):]
+            if rest and re.match(_SEP, rest):
+                return kind, rest
     for kind, words in COLON_ONLY.items():
         for w in words:
             if text.startswith(w) and text[len(w):len(w) + 1] in (":", "："):
@@ -139,13 +141,39 @@ def _param(kind: str, word: str):
     return None
 
 
+# 自然说法（用户 12-10：「帮我生成雨夜霓虹街道，一个人撑伞走过的视频」）。整句必须是这个形状：
+#   [帮我|给我|请]? (生成|做|画|来) [一个|一张|一段|一条|个|张|段|条]? <内容> 的 (视频|图|图片|照片|音频|配乐|音效)[。！!]?
+# 只在句首指令没认出来时才看；结尾必须正好是「的视频」这类词（「视频脚本」「视频的分镜」不认）；问句、内容里带
+# 「脚本 / 方案 / 分镜 / 提示词 / 文案」的都不认。和 bridge 的 direct-gen.ts 一致
+_NATURAL = re.compile(
+    r"^(?:帮我|给我|请)?(?:生成|做|画|来)(?:一个|一张|一段|一条|个|张|段|条)?(?P<body>.+?)的"
+    r"(?P<what>视频|短片|图片|图|照片|海报|音频|配乐|音效)[。！!]?$")
+_NATURAL_KIND = {"视频": "video", "短片": "video", "图片": "image", "图": "image", "照片": "image", "海报": "image",
+                 "音频": "audio", "配乐": "audio", "音效": "audio"}
+_NATURAL_NOT = re.compile(r"脚本|方案|分镜|提示词|文案|大纲|剧本|稿|[?？]")
+
+
+def _natural(text: str) -> Optional[tuple]:
+    if _NATURAL_NOT.search(text) or "\n" in text:
+        return None
+    m = _NATURAL.match(text)
+    if not m:
+        return None
+    body = m.group("body").strip()
+    if not body or body in ("个", "张", "段", "条"):
+        return None
+    return _NATURAL_KIND[m.group("what")], " " + body
+
+
 def parse(text: str) -> Optional[dict]:
-    """一条消息是不是直出请求：是就返回 {kind, prompt, model, ...参数}，不是返回 None。只认句首的指令。"""
+    """一条消息是不是直出请求：是就返回 {kind, prompt, model, ...参数}，不是返回 None。
+    先认句首的指令（/图 /视频 …）；认不出时才看自然说法（「帮我生成……的视频」），自然说法的条件更严。"""
     t = _strip_mention(text)
-    hit = _command(t)
+    hit = _command(t) or _natural(t)
     if not hit:
         return None
     kind, rest = hit
+    rest = re.sub(r"^[\s:：]+", "", rest)   # 指令后面的分隔符（空白 / 冒号）不进提示词
     out = dict(DEFAULTS[kind], kind=kind)
     words = rest.strip().split()
     # 开头：模型、参数

@@ -50,6 +50,47 @@ class ParseTest(TicketdTestCase):
         self.assertIsNone(P("```python\nprint(1)\n```"))
         self.assertIsNone(P("```PLAIN_TEXT\n帮我看看这段\n```"))
 
+    def test_natural_requests(self):
+        """自然说法（用户 12-10：「帮我生成雨夜霓虹街道，一个人撑伞走过的视频」）：开头是请求动词、结尾是「的视频 / 的图」，
+        中间原样当提示词。条件比句首指令严，拿不准的都不认，不干扰指令的判定。"""
+        for text, kind, prompt in (
+            ("帮我生成雨夜霓虹街道，一个人撑伞走过的视频", "video", "雨夜霓虹街道，一个人撑伞走过"),
+            ("生成一个雨夜霓虹街道的视频", "video", "雨夜霓虹街道"),
+            ("帮我生成一张橘猫趴在窗台上的图", "image", "橘猫趴在窗台上"),
+            ("给我生成一只逆光橘猫的图片", "image", "一只逆光橘猫"),
+            ("帮我生成一段雨声的音频", "audio", "雨声"),
+            ("帮我做一个产品开箱的视频。", "video", "产品开箱"),
+        ):
+            r = P(text)
+            self.assertIsNotNone(r, text)
+            self.assertEqual((r["kind"], r["prompt"]), (kind, prompt), text)
+
+    def test_natural_requests_that_are_not_direct(self):
+        for text in (
+            "帮我生成一份视频脚本",          # 要的是文字
+            "帮我生成雨夜街道的视频脚本",
+            "帮我生成一个视频的分镜",
+            "帮我生成生图的提示词",
+            "帮我生成一个视频方案",
+            "怎么生成雨夜街道的视频",          # 提问
+            "能不能帮我生成雨夜街道的视频？",
+            "帮我生成雨夜街道的视频？",
+            "帮我看看这个视频",              # 不是请求动词
+            "雨夜街道的视频",                # 没有请求动词
+            "帮我生成的视频",                # 中间没有内容
+            "帮我生成视频",
+            "我昨天帮他生成了一个视频",
+        ):
+            self.assertIsNone(P(text), text)
+
+    def test_commands_unchanged_by_natural_path(self):
+        self.assertEqual(P("/视频 帮我生成一份脚本的视频")["prompt"], "帮我生成一份脚本的视频")   # 指令优先，内容原样
+        self.assertEqual(P("生成视频：雨夜")["prompt"], "雨夜")
+
+    def test_separator_not_in_prompt(self):
+        for t in ("/视频：雨夜", "/视频: 雨夜", "生成视频：雨夜", "生图: 雨夜", "/图\t雨夜", "画：雨夜"):
+            self.assertEqual(P(t)["prompt"], "雨夜", t)
+
     def test_leading_mention_is_stripped(self):
         self.assertEqual(P("@机器人 /图 一只猫")["prompt"], "一只猫")
 
