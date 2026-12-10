@@ -10,7 +10,7 @@ import uuid
 from pathlib import Path
 from typing import Iterable, List, Optional
 
-from . import config, db, states, templates
+from . import config, db, host, states, templates
 
 STATUSES = ("ready", "blocked", "failed", "dropped", "waiting", "progress")
 

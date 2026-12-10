@@ -242,16 +242,11 @@ def git_bash() -> str:
 # ---------- 平台专有的系统调用（平台路线图 P2-2：调用方只用这几个函数） ----------
 def file_lock(f, blocking: bool = True) -> bool:
     """给打开的文件加独占锁（跨进程）。blocking=False 时拿不到立即返回 False。
-    POSIX 用 flock；Windows 用 msvcrt.locking 锁第一个字节（LK_LOCK 只重试 10 秒，阻塞时这里一直等）。"""
+    POSIX 用 flock；Windows 用 msvcrt.locking 锁第一个字节（LK_LOCK 只重试 10 秒，阻塞时这里一直等）。
+    用哪套系统接口看本机真实环境（real_is_windows），不跟着测试 mock 的 system() 走：在 macOS 上模拟 Windows 的
+    测试照样能拿锁（Windows 分支原来的 FileLock 就是按 sys.platform 选的）。"""
     fd = f.fileno() if hasattr(f, "fileno") else f
-    if is_darwin() or is_linux():
-        import fcntl
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
-        except BlockingIOError:
-            return False
-        return True
-    if is_windows():
+    if real_is_windows():
         import msvcrt
         import time
         while True:
@@ -263,16 +258,18 @@ def file_lock(f, blocking: bool = True) -> bool:
                 if not blocking:
                     return False
                 time.sleep(0.05)
-    raise unsupported("文件锁")
+    system()  # 不支持的平台在这里报错
+    import fcntl
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
+    except BlockingIOError:
+        return False
+    return True
 
 
 def file_unlock(f) -> None:
     fd = f.fileno() if hasattr(f, "fileno") else f
-    if is_darwin() or is_linux():
-        import fcntl
-        fcntl.flock(fd, fcntl.LOCK_UN)
-        return
-    if is_windows():
+    if real_is_windows():
         import msvcrt
         os.lseek(fd, 0, os.SEEK_SET)
         try:
@@ -280,7 +277,9 @@ def file_unlock(f) -> None:
         except OSError:
             pass
         return
-    raise unsupported("文件锁")
+    system()
+    import fcntl
+    fcntl.flock(fd, fcntl.LOCK_UN)
 
 
 class FileLock:

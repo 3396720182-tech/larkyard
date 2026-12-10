@@ -81,6 +81,12 @@ class WindowsNotImplementedTest(TicketdTestCase):
             with self.assertRaises(host.UnsupportedPlatform):
                 procs.cwd_within([os.getpid()], str(self.tmp))
 
+    def test_file_lock_follows_the_real_host(self):
+        """锁用哪套系统接口看本机真实环境：在 macOS / Linux 上模拟 Windows 的测试照样能拿锁（不去 import msvcrt）。"""
+        with WIN, open(self.tmp / "lk", "w") as f:
+            self.assertTrue(host.file_lock(f, blocking=False))
+            host.file_unlock(f)
+
     def test_posix_helpers(self):
         with WIN:
             with self.assertRaises(host.UnsupportedPlatform):
