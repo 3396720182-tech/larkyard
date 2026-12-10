@@ -55,6 +55,17 @@ MODELS = {
               ("seedance2.0", "seedance-2.0")),
     "audio": (("seedaudio1.5", AUDIO_ALIAS),),
 }
+# 别名 → 方舟带日期的模型 ID。网关只收带日期的 ID（console/gateway/rules.py MODEL_RE；12-10 真机传别名被拒），
+# 和控制台 console/skills/gen-image/lib/models.mjs、console/gateway/prices.py 的 SEED_MODELS 一致
+ARK_IDS = {
+    "seedream-5.5": "doubao-seedream-5-5-261028", "seedream-5.0-pro": "doubao-seedream-5-0-pro-260628",
+    "seedream-5.0-flash": "doubao-seedream-5-0-flash-260915", "seedream-5.0-lite": "doubao-seedream-5-0-260128",
+    "seedream-4.5": "doubao-seedream-4-5-251128",
+    "seedance-2.5": "doubao-seedance-2-5-260628", "seedance-2.5-flash": "doubao-seedance-2-5-flash-261115",
+    "seedance-2.0": "doubao-seedance-2-0-260128", "seedance-2.0-fast": "doubao-seedance-2-0-fast-260128",
+    "seedance-2.0-mini": "doubao-seedance-2-0-mini-260615",
+    AUDIO_ALIAS: AUDIO_MODEL,
+}
 LABELS = {"seedream-5.5": "Seedream 5.5", "seedream-5.0-pro": "Seedream 5.0 Pro", "seedream-5.0-flash": "Seedream 5.0 Flash",
           "seedream-5.0-lite": "Seedream 5.0", "seedream-4.5": "Seedream 4.5", "seedance-2.5": "Seedance 2.5",
           "seedance-2.5-flash": "Seedance 2.5 Flash", "seedance-2.0": "Seedance 2.0",
@@ -191,7 +202,7 @@ def summary(req: dict) -> str:
 
 # ---------- 请求体（和 gen-image 的 raw / buildVideoBody / buildAudioBody 写法一致） ----------
 def image_body(req: dict, refs: List[str]) -> dict:
-    body = {"model": req["model"], "prompt": req["prompt"], "size": IMAGE_SIZES[req["ratio"]],
+    body = {"model": ARK_IDS[req["model"]], "prompt": req["prompt"], "size": IMAGE_SIZES[req["ratio"]],
             "response_format": "url", "watermark": False}
     if req["count"] > 1:
         body["sequential_image_generation"] = "auto"
@@ -209,7 +220,7 @@ def video_body(req: dict, first_frame: Optional[str]) -> dict:
         content.append({"type": "image_url", "image_url": {"url": first_frame}, "role": "first_frame"})
         if req["model"].startswith("seedance-2.5"):
             ratio = "adaptive"   # 2.5 系列带首帧只收 adaptive（画幅跟首帧）
-    return {"model": req["model"], "content": content, "resolution": req["resolution"], "ratio": ratio,
+    return {"model": ARK_IDS[req["model"]], "content": content, "resolution": req["resolution"], "ratio": ratio,
             "duration": req["duration"], "generate_audio": False, "watermark": False}
 
 

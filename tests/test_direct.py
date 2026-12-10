@@ -102,10 +102,25 @@ class ParseTest(TicketdTestCase):
         self.assertEqual(direct.summary(P("/图 猫 x2")), "Seedream 5.5 · 1:1 · 2 张")
 
 
+# 网关只收带日期的模型 ID（console/gateway/rules.py 的 MODEL_RE；12-10 真机：传别名被拒「要写带日期的模型名」）
+GATEWAY_MODEL_RE = r"^doubao-[a-z0-9]+(?:-[a-z0-9]+){0,8}-[0-9]{6}(?:[0-9]{2})?$"
+
+
 class BodyTest(TicketdTestCase):
+    def test_every_model_alias_maps_to_a_dated_id(self):
+        aliases = {a for pairs in direct.MODELS.values() for _, a in pairs} | {v["model"] for v in direct.DEFAULTS.values()}
+        for a in sorted(aliases):
+            self.assertRegex(direct.ARK_IDS[a], GATEWAY_MODEL_RE, a)
+
+    def test_bodies_use_dated_ids(self):
+        self.assertRegex(direct.image_body(P("/图 猫"), refs=[])["model"], GATEWAY_MODEL_RE)
+        self.assertRegex(direct.video_body(P("/视频 猫"), first_frame=None)["model"], GATEWAY_MODEL_RE)
+        self.assertRegex(direct.audio_body(P("/配音 猫"), video=None)["model"], GATEWAY_MODEL_RE)
+        self.assertEqual(direct.video_body(P("/视频 猫"), first_frame=None)["model"], "doubao-seedance-2-5-260628")
+
     def test_image_body(self):
         b = direct.image_body(P("/图 9:16 猫"), refs=[])
-        self.assertEqual(b["model"], "seedream-5.5")
+        self.assertEqual(b["model"], "doubao-seedream-5-5-261028")
         self.assertEqual(b["prompt"], "猫")
         self.assertEqual(b["size"], direct.IMAGE_SIZES["9:16"])
         self.assertNotIn("image", b)
@@ -115,7 +130,8 @@ class BodyTest(TicketdTestCase):
     def test_video_body_text_only(self):
         b = direct.video_body(P("/视频 猫"), first_frame=None)
         self.assertEqual(b["content"], [{"type": "text", "text": "猫"}])
-        self.assertEqual((b["model"], b["ratio"], b["duration"], b["resolution"]), ("seedance-2.5", "16:9", 5, "480p"))
+        self.assertEqual((b["model"], b["ratio"], b["duration"], b["resolution"]),
+                         ("doubao-seedance-2-5-260628", "16:9", 5, "480p"))
         self.assertIs(b["generate_audio"], False)   # Seedance 2.x 默认带声音，要显式关
 
     def test_video_body_first_frame_on_25_uses_adaptive(self):
@@ -193,6 +209,9 @@ class FakeGateway:
         self.calls.append({"method": method, "url": url, "body": body, "idem": idem})
         if self.fail:
             raise direct.GatewayError(self.fail[0], self.fail[1])
+        import re as _re
+        if isinstance(body, dict) and "model" in body and not _re.fullmatch(GATEWAY_MODEL_RE, body["model"]):
+            raise direct.GatewayError("GatewayRequestRejected", "model：要写带日期的模型名（不收 ep- 接入点）")
         if url.endswith("/images/generations"):
             n = body.get("max_images", 1) if body.get("sequential_image_generation") == "auto" else 1
             return {"data": [{"url": "https://cdn/x%d.png" % i} for i in range(n)]}
