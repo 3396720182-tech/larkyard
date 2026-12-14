@@ -26,6 +26,8 @@ PROMPT_MAX = 2000
 IMAGE_MAX_COUNT = 4
 REF_MAX_BYTES = 10 * 1024 * 1024
 RESPONSE_LIMIT = 1024 * 1024   # 网关只回 JSON（图片、视频是下载地址），1MB 足够
+SUBMIT_TIMEOUT = 60   # 建视频任务最多等多久（网关等方舟也是 60 秒）
+SUBMIT_GRACE = 90     # 守护进程续提交前至少等这么久：ticket direct 的那次提交这时一定已经结束（成功、失败或被杀）
 
 IMAGE_MODEL, VIDEO_MODEL = "seedream-5.5", "seedance-2.5"   # 用户 12-10 定：视频默认 2.5 · 16:9 · 5 秒 · 480p
 AUDIO_MODEL, AUDIO_ALIAS = "doubao-seed-audio-1-5-261128", "seed-audio-1.5"
@@ -249,7 +251,8 @@ def video_body(req: dict, first_frame: Optional[str]) -> dict:
         if req["model"].startswith("seedance-2.5"):
             ratio = "adaptive"   # 2.5 系列带首帧只收 adaptive（画幅跟首帧）
     return {"model": ARK_IDS[req["model"]], "content": content, "resolution": req["resolution"], "ratio": ratio,
-            "duration": req["duration"], "generate_audio": False, "watermark": False}
+            "duration": req["duration"], "generate_audio": False, "watermark": False,
+            "return_last_frame": True}   # 尾帧当视频消息的封面（飞书的视频消息必须带封面）
 
 
 def audio_body(req: dict, video: Optional[str]) -> dict:
@@ -365,18 +368,29 @@ def _say(con, job: dict, text: str, media: Optional[dict] = None) -> None:
                  json.dumps(media, ensure_ascii=False) if media else None, db.now()))
 
 
-def _finish(con, job: dict, status: str, error: Optional[str] = None) -> None:
-    con.execute("UPDATE direct_jobs SET status=?, error=?, finished_at=? WHERE id=?",
-                (status, error, db.now(), job["id"]))
+def _finish(con, job: dict, status: str, error: Optional[str] = None) -> bool:
+    """收尾；已经收过尾（done / failed）的不再改，返回 False。bridge 调起的 ticket direct 和守护进程的 VideoLane
+    可能同时碰同一行（12-11 真机：一边判了失败、另一边又拿到任务号），以先收尾的为准。"""
+    cur = con.execute("UPDATE direct_jobs SET status=?, error=?, finished_at=? WHERE id=? AND status NOT IN ('done','failed')",
+                      (status, error, db.now(), job["id"]))
+    if not cur.rowcount:
+        return False
     metrics.record(con, metrics.SYSTEM_TICKET, "direct", "%s %s" % (job["kind"], status), code=job["kind"],
                    seconds=db.now() - job["created_at"])
+    return True
 
 
 def _fail(con, job: dict, e: Exception) -> None:
     text = e.text if isinstance(e, GatewayError) else str(e)
     with db.tx(con):
-        _say(con, job, "直出失败：%s" % text)
-        _finish(con, job, "failed", text[:500])
+        if _finish(con, job, "failed", text[:500]):
+            _say(con, job, "直出失败：%s" % text)
+
+
+def _set_running(con, job: dict, task_id: str) -> None:
+    """拿到任务号：只从 submitting 改成 running（已经收尾的不动）。"""
+    con.execute("UPDATE direct_jobs SET status='running', task_id=? WHERE id=? AND status='submitting'",
+                (task_id, job["id"]))
 
 
 def run(con, job: dict) -> None:
@@ -424,11 +438,11 @@ def run(con, job: dict) -> None:
             with db.tx(con):   # 请求键先落库：提交途中守护进程被杀，下次用同一个键续提交，网关不重复记账
                 con.execute("UPDATE direct_jobs SET status='submitting', idem=? WHERE id=?", (idem, job["id"]))
             data = _request("POST", base + "/contents/generations/tasks", token, video_body(req, first), idem=idem,
-                            timeout=60)
+                            timeout=SUBMIT_TIMEOUT)
             if not data.get("id"):
                 raise GatewayError("NoResult", "网关成功返回但没有任务号")
             with db.tx(con):
-                con.execute("UPDATE direct_jobs SET status='running', task_id=? WHERE id=?", (data["id"], job["id"]))
+                _set_running(con, job, data["id"])
     except Exception as e:  # noqa: BLE001  任何失败都原样告诉用户，不重试
         _fail(con, job, e)
 
@@ -467,14 +481,19 @@ class VideoLane:
 
     def _one(self, con, base, token, job) -> None:
         if job["status"] == "submitting":
+            # 续提交只接手「提交方已经没了」的行：ticket direct 自己的提交最多等 SUBMIT_TIMEOUT 秒，没到就别碰——
+            # 网关对同一个键的并发提交回 409「还在提交中」，12-11 真机就是这样给用户发了一句假的「直出失败」
+            if self.clock() - job["created_at"] < SUBMIT_GRACE:
+                return
             req = json.loads(job["params_json"])
             refs = req.get("refs") or []
             data = _request("POST", base + "/contents/generations/tasks", token,
-                            video_body(req, _data_uri(refs[0]) if refs else None), idem=job["idem"], timeout=60)
+                            video_body(req, _data_uri(refs[0]) if refs else None), idem=job["idem"],
+                            timeout=SUBMIT_TIMEOUT)
             if not data.get("id"):
                 raise GatewayError("NoResult", "网关成功返回但没有任务号")
             with db.tx(con):
-                con.execute("UPDATE direct_jobs SET status='running', task_id=? WHERE id=?", (data["id"], job["id"]))
+                _set_running(con, job, data["id"])
             return
         data = _request("GET", base + "/contents/generations/tasks/" + job["task_id"], token, timeout=30)
         st = data.get("status")
@@ -485,6 +504,12 @@ class VideoLane:
             out = workdir() / _safe(job["message_id"])
             out.mkdir(parents=True, exist_ok=True)
             f = _download(url, out / "视频.mp4")
+            cover = (data.get("content") or {}).get("last_frame_url")
+            if cover:
+                try:   # 封面：和视频同名的图（outbox.find_cover 认这个），下载失败只是退成文件消息
+                    _download(cover, out / "视频.jpeg")
+                except Exception:  # noqa: BLE001
+                    pass
             with db.tx(con):
                 _say(con, job, "🎬 视频好了（%s）" % summary(json.loads(job["params_json"])), {"video": str(f), "direct": 1})
                 _finish(con, job, "done")

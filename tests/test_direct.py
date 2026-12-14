@@ -262,7 +262,8 @@ class FakeGateway:
             self.video_polls += 1
             if self.video_polls < 2:
                 return {"id": "cgt-1", "status": "running"}
-            return {"id": "cgt-1", "status": "succeeded", "content": {"video_url": "https://cdn/v.mp4"}}
+            return {"id": "cgt-1", "status": "succeeded", "content": {"video_url": "https://cdn/v.mp4",
+                                                                      "last_frame_url": "https://cdn/v-last.jpeg"}}
         if url.endswith("/contents/generations"):
             return {"content": {"audios": [{"url": "https://cdn/a.mp3"}]}}
         raise AssertionError(url)
@@ -315,6 +316,8 @@ class RunTest(TicketdTestCase):
         self.assertEqual(self.job("om_2")["status"], "done")
         self.assertTrue(any(r["media"] and "video" in r["media"] for r in self.outbox()))
         self.assertEqual(sum(1 for c in self.gw.calls if c["url"].endswith("/tasks")), 1)   # 只提交一次
+        self.assertIs(self.gw.calls[0]["body"]["return_last_frame"], True)
+        self.assertTrue((direct.workdir() / "om_2" / "视频.jpeg").exists())   # 尾帧当封面，和视频同名
 
     def test_video_resumes_after_restart(self):
         j = direct.accept(self.con, message_id="om_3", chat_id="oc_1", sender="ou_owner", text="/视频 雨夜街道")
@@ -323,6 +326,36 @@ class RunTest(TicketdTestCase):
             direct.VideoLane(clock=lambda: 10 ** 9).tick(self.con)   # 每次都是新起的守护进程
         self.assertEqual(self.job("om_3")["status"], "done")
         self.assertEqual(sum(1 for c in self.gw.calls if c["url"].endswith("/tasks")), 1)
+
+    def submitting(self, mid):
+        """ticket direct 已把请求键落库、还没拿到任务号（正在提交，或者提交途中被杀）。"""
+        j = direct.accept(self.con, message_id=mid, chat_id="oc_1", sender="ou_owner", text="/视频 雨夜街道")
+        self.con.execute("UPDATE direct_jobs SET status='submitting', idem='direct-aaaaaaaaaaaaaaaaaaaaaaaa' WHERE id=?",
+                         (j["id"],))
+        return j
+
+    def test_lane_leaves_a_fresh_submit_alone(self):
+        # 12-11 真机：守护进程在 ticket direct 提交途中又用同一个键提交，网关回 409，用户收到假的「直出失败」
+        j = self.submitting("om_6")
+        direct.VideoLane(clock=lambda: j["created_at"] + 5).tick(self.con)
+        self.assertEqual(self.gw.calls, [])
+        self.assertEqual(self.job("om_6")["status"], "submitting")
+        self.assertEqual(self.outbox(), [])
+
+    def test_lane_resumes_an_abandoned_submit(self):
+        j = self.submitting("om_7")
+        direct.VideoLane(clock=lambda: j["created_at"] + direct.SUBMIT_GRACE + 1).tick(self.con)
+        self.assertEqual(self.gw.calls[0]["idem"], "direct-aaaaaaaaaaaaaaaaaaaaaaaa")   # 同一个键续提交
+        self.assertEqual(self.job("om_7")["status"], "running")
+
+    def test_late_task_id_does_not_revive_a_failed_job(self):
+        j = self.submitting("om_8")
+        direct._fail(self.con, j, direct.GatewayError("GatewayConflict", "x"))
+        with self.con:
+            direct._set_running(self.con, j, "cgt-late")
+        self.assertEqual(self.job("om_8")["status"], "failed")
+        direct._fail(self.con, j, direct.GatewayError("Other", "y"))   # 第二次失败不再发一句
+        self.assertEqual(sum(1 for r in self.outbox() if r["text"].startswith("直出失败")), 1)
 
     def test_audio(self):
         j = direct.accept(self.con, message_id="om_4", chat_id="oc_1", sender="ou_owner", text="/配音 雨声")
@@ -337,6 +370,68 @@ class RunTest(TicketdTestCase):
         self.assertEqual(len(self.gw.calls), 1)
         self.assertIn("本月积分已用完（剩 0 / 2000）", self.outbox()[-1]["text"])
         self.assertEqual(self.job("om_5")["status"], "failed")
+
+
+class SendTest(TicketdTestCase):
+    """直出结果经真的发件箱 + 假 lark-cli 发出（12-11 真机：5.3MB 的图被 lark-cli 的 5MB 限制拒，行直接 dead、用户只看到回执）。"""
+
+    def setUp(self):
+        super().setUp()
+        from ticketd import metrics, outbox
+        self.outbox, self.metrics = outbox, metrics
+        self.dir = direct.workdir() / "om_1"
+        self.dir.mkdir(parents=True)
+
+    def sent(self):
+        p = self.tmp / "lark.log"
+        return [json.loads(x) for x in p.read_text(encoding="utf-8").splitlines()] if p.exists() else []
+
+    def enqueue(self, media):
+        self.con.execute("INSERT INTO outbox(ticket_id, reply_to, text, media_json, created_at) VALUES(?,?,?,?,?)",
+                         (self.metrics.SYSTEM_TICKET, "om_1", "", json.dumps(media, ensure_ascii=False), time.time()))
+
+    def row(self):
+        return self.con.execute("SELECT * FROM outbox ORDER BY id DESC LIMIT 1").fetchone()
+
+    def png(self, size):
+        f = self.dir / "图-1.png"
+        f.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\0" * (size - 8))
+        return f
+
+    def test_image_over_5mb_goes_through_image_key(self):
+        self.enqueue({"image": str(self.png(int(5.5 * 1024 * 1024)))})
+        for _ in range(3):
+            self.outbox.flush(self.con)
+        self.assertEqual(self.row()["status"], "sent")
+        calls = self.sent()
+        self.assertEqual(calls[0][:3], ["im", "images", "create"])
+        reply = calls[1]
+        self.assertEqual(reply[reply.index("--image") + 1], "img_fake_1")
+
+    def test_permanent_failure_tells_the_user(self):
+        f = self.png(11 * 1024 * 1024)   # 超过飞书 im/v1/images 的 10MB：发送前的检查就不过，永久失败
+        self.enqueue({"image": str(f)})
+        for _ in range(3):
+            self.outbox.flush(self.con)
+        r = self.row()
+        self.assertEqual(r["status"], "sent")
+        text = self.sent()[-1]
+        body = text[text.index("--text") + 1]
+        self.assertIn("直出的图没能发到飞书", body)
+        self.assertIn(str(f), body)
+
+    def test_video_goes_as_video_with_last_frame_cover(self):
+        v = self.dir / "视频.mp4"
+        v.write_bytes(b"\0\0\0\x18ftypmp42" + b"\0" * 64)
+        (self.dir / "视频.jpeg").write_bytes(b"\xff\xd8\xff" + b"\0" * 64)
+        self.enqueue({"video": str(v), "direct": 1})
+        for _ in range(3):
+            self.outbox.flush(self.con)
+        self.assertEqual(self.row()["status"], "sent")
+        call = self.sent()[-1]
+        self.assertEqual(call[call.index("--video") + 1], "./video.mp4")
+        self.assertEqual(call[call.index("--video-cover") + 1], "./cover.jpeg")
+        self.assertNotIn("--file", call)
 
 
 class CliTest(TicketdTestCase):
