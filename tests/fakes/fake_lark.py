@@ -20,6 +20,22 @@ if fail_file and Path(fail_file).exists():
             err = {"type": "validation", "code": 230001, "message": "boom"}
         sys.stderr.write("[lark-cli] [WARN] something\n" + json.dumps({"ok": False, "error": err}, indent=2) + "\n")
         sys.exit(4)
+if args[:2] in (["im", "+messages-reply"], ["im", "+messages-send"]) and "--image" in args:
+    # 真 lark-cli（1.0.86）：--image 给本地路径时自己先查大小，超过 5MB 直接拒（image_key 不查）
+    img = args[args.index("--image") + 1]
+    if not img.startswith("img_") and Path(img).is_file() and Path(img).stat().st_size > 5 * 1024 * 1024:
+        sys.stderr.write(json.dumps({"ok": False, "error": {"type": "validation", "subtype": "invalid_argument",
+                                     "message": "image size %.1f MB exceeds limit (max 5MB)" % (
+                                         Path(img).stat().st_size / 1024 / 1024), "param": "--image"}}) + "\n")
+        sys.exit(2)
+if args[:2] in (["im", "+messages-reply"], ["im", "+messages-send"]) and "--file" in args \
+        and args[args.index("--file") + 1].lower().endswith(".mp4"):
+    # 真飞书（12-11）：mp4 按文件消息发回 230055，视频要用 --video + --video-cover（先记下调用再拒）
+    with Path(os.environ["FAKE_LARK_LOG"]).open("a", encoding="utf-8") as f:
+        f.write(json.dumps(args, ensure_ascii=False) + "\n")
+    sys.stderr.write(json.dumps({"ok": False, "error": {"type": "api", "subtype": "unknown", "code": 230055,
+                                 "message": "The type of file upload does not match the type of message being sent."}}) + "\n")
+    sys.exit(1)
 log = Path(os.environ["FAKE_LARK_LOG"])
 with log.open("a", encoding="utf-8") as f:
     f.write(json.dumps(args, ensure_ascii=False) + "\n")

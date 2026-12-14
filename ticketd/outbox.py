@@ -576,22 +576,38 @@ def _send_direct_media(r, m: dict, idem: str) -> Tuple[bool, str, bool]:
     root = str(direct.workdir())
     kind = "image" if m.get("image") else "file" if m.get("file") else "video"
     path = m.get(kind)
-    limit = MAX_VIDEO_BYTES if kind != "image" else MAX_IMAGE_BYTES
+    if kind == "video":
+        # 和工单的视频同一条路：--video + 同名封面（direct 存了网关给的尾帧）。12-11 真机：mp4 按 --file 发，
+        # 飞书回 230055「上传的文件类型和消息类型不符」，重试也一样
+        return send_video(r["reply_to"], path, root, idem)
+    limit = MAX_IMAGE_BYTES if kind == "image" else MAX_VIDEO_BYTES
     try:
         data = _read_workdir_file(path, root, limit)
-        if kind == "video" and not _is_mp4(data):
-            raise OSError("文件头不是 mp4")
     except OSError as e:
         return False, "直出结果不能发送（%s）：%s" % (path, e), True
-    ext = os.path.splitext(path)[1].lower() or {"image": ".png", "file": ".bin", "video": ".mp4"}[kind]
+    ext = os.path.splitext(path)[1].lower() or {"image": ".png", "file": ".bin"}[kind]
     with tempfile.TemporaryDirectory(prefix="ticketd-direct-") as d:
         name = kind + ext
         with open(os.path.join(d, name), "wb") as f:
             f.write(data)
         cmd = [config.lark_bin()] + _target_args(r["reply_to"]) + ["--idempotency-key", idem]
-        # 视频不另做封面：退成文件消息，飞书里同样能点开预览（工单的视频有 worker 截的封面，直出没有）
-        cmd += ["--image" if kind == "image" else "--file", "./" + name]
+        if kind == "image":
+            # --image 给本地路径时 lark-cli 自己限 5MB（Seedream 2K 原图 5.3～5.8MB 就被拒）；和结果卡一样
+            # 先传 im/v1/images（上限 10MB）拿 image_key，再按 key 发
+            ok, key, permanent = upload_image(os.path.join(d, name))
+            if not ok:
+                return False, "上传图片失败：%s" % key, permanent
+            cmd += ["--image", key]
+        else:   # 音频（mp3）：附件消息
+            cmd += ["--file", "./" + name]
         return _run_lark(cmd, cwd=d, timeout=VIDEO_TIMEOUT if kind != "image" else 60)
+
+
+def _direct_fallback_text(m: dict, info: str) -> str:
+    """直出结果永久发不出去时改发的文字：系统行（_ticketd）彻底没送达不会私信主人，不说一声用户只看到回执。"""
+    kind = "image" if m.get("image") else "file" if m.get("file") else "video"
+    return "直出的%s没能发到飞书（%s），文件在这台电脑上：%s" % (
+        {"image": "图", "file": "文件", "video": "视频"}[kind], short_error(info), m.get(kind))
 
 
 def _run_lark(cmd, field: str = "message_id", cwd: Optional[str] = None, timeout: float = 30) -> Tuple[bool, str, bool]:
@@ -637,7 +653,15 @@ def _send_row(r, sender, card_sender, con, video_sender=None, card_patcher=None,
         con.execute("UPDATE outbox SET media_json='' WHERE id=?", (r["id"],))
         media = ""
     if media and _direct_media(media):
-        return _send_direct_media(r, json.loads(media), idem)
+        m = json.loads(media)
+        ok, info, permanent = _send_direct_media(r, m, idem)
+        if ok or not permanent or _reply_gone(info):
+            return ok, info, permanent
+        # 文件不合格或飞书永久拒收：改发文字说明文件在哪（写回 text，兜底文字重试时发的是这句）
+        alert("outbox %d 直出结果发送失败，改发文字：%s" % (r["id"], info))
+        text = _direct_fallback_text(m, info)
+        con.execute("UPDATE outbox SET media_json='', text=? WHERE id=?", (text, r["id"]))
+        return sender(r["reply_to"], text, idem + "-t")
     if media:
         t = con.execute("SELECT workdir FROM tickets WHERE id=?", (r["ticket_id"],)).fetchone()
         video, wd = json.loads(media)["video"], t["workdir"] if t else None
