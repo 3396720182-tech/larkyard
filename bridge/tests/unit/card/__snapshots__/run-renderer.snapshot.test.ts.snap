@@ -256,6 +256,7 @@ exports[`run card renderer snapshots > renders active and completed thinking 2`]
       },
       {
         "content": "final answer",
+        "element_id": "stream_md",
         "tag": "markdown",
       },
     ],
@@ -318,6 +319,7 @@ exports[`run card renderer snapshots > renders done, error, interrupted, and idl
     "elements": [
       {
         "content": "partial",
+        "element_id": "stream_md",
         "tag": "markdown",
       },
       {
@@ -343,6 +345,7 @@ exports[`run card renderer snapshots > renders done, error, interrupted, and idl
     "elements": [
       {
         "content": "partial",
+        "element_id": "stream_md",
         "tag": "markdown",
       },
       {

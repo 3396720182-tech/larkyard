@@ -172,8 +172,39 @@ function panelHeader(titleMd: string): object {
   };
 }
 
+/**
+ * Feishu auto-links bare URLs inside a card's markdown, and the generated
+ * link target is not the original URL: query strings (OAuth device-flow
+ * links, security-challenge links) arrive at the user truncated or
+ * rewritten, so the link they tap does not work. Wrapping each bare URL in
+ * a fenced code span keeps it copyable verbatim. URLs already inside a
+ * markdown link or code span are left untouched.
+ */
+export function protectBareUrls(content: string): string {
+  const URLish = /https?:\/\/[^\s<>)\]]+/g;
+  let out = '';
+  let cursor = 0;
+  const fence = /```[\s\S]*?```|`[^`\n]*`/g;
+  for (const span of content.matchAll(fence)) {
+    out += rewriteBareUrls(content.slice(cursor, span.index), URLish);
+    out += span[0];
+    cursor = span.index + span[0].length;
+  }
+  return out + rewriteBareUrls(content.slice(cursor), URLish);
+}
+
+function rewriteBareUrls(segment: string, URLish: RegExp): string {
+  return segment.replace(URLish, (raw, offset) => {
+    const before = segment.slice(Math.max(0, offset - 2), offset);
+    if (before.endsWith('](')) return raw;
+    const trail = raw.match(/[.,;:!?，。；：！？]+$/)?.[0] ?? '';
+    const url = raw.slice(0, raw.length - trail.length);
+    return '`' + url + '`' + trail;
+  });
+}
+
 function markdown(content: string): object {
-  return { tag: 'markdown', content };
+  return { tag: 'markdown', content: protectBareUrls(content), element_id: 'stream_md' };
 }
 
 function noteMd(content: string): object {
