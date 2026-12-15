@@ -1,6 +1,6 @@
 import { maskEmails } from './mask-email';
 import type { Block, RunState, ToolEntry } from './run-state';
-import { toolHeaderText } from './tool-render';
+import { actionText, toolHeaderText } from './tool-render';
 
 /**
  * Render `RunState` as plain markdown text — used in `messageReply: 'text'`
@@ -28,7 +28,7 @@ export function renderText(state: RunState): string {
   } else if (state.terminal === 'error' && state.errorMsg) {
     parts.push(`⚠️ agent 失败:${state.errorMsg}`);
   } else if (state.terminal === 'running' && state.footer) {
-    parts.push(footerLine(state.footer));
+    parts.push(footerLine(state));
   }
 
   // Strip raw emails so the Feishu tenant audit doesn't reject the message
@@ -54,8 +54,12 @@ function toolLine(tool: ToolEntry): string {
   return `> ${toolHeaderText(tool)}`;
 }
 
-function footerLine(status: 'thinking' | 'tool_running' | 'streaming'): string {
-  if (status === 'thinking') return '_🧠 正在思考…_';
-  if (status === 'tool_running') return '_🧰 正在调用工具…_';
-  return '_✍️ 正在输出…_';
+function footerLine(state: RunState): string {
+  const latest = [...state.blocks].reverse().find((b) => b.kind === 'tool');
+  if (state.footer === 'tool_running' && latest?.kind === 'tool' && latest.tool.status === 'running') {
+    return `_${actionText(latest.tool)}…_`;
+  }
+  if (state.footer === 'thinking') return '_正在思考…_';
+  if (state.footer === 'tool_running') return '_正在调用工具…_';
+  return '_正在输出…_';
 }
