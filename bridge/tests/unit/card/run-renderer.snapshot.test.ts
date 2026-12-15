@@ -91,7 +91,8 @@ describe('run card renderer snapshots', () => {
     }) as {
       body?: { elements?: Array<{ tag?: string; behaviors?: Array<{ value?: Record<string, unknown> }> }> };
     };
-    const button = card.body?.elements?.find((element) => element.tag === 'button');
+    // 页脚的状态行也是一个按钮（放旋转图标用），它没有 behaviors；终止按钮是带回调的那个
+    const button = card.body?.elements?.find((element) => element.tag === 'button' && element.behaviors);
 
     expect(button?.behaviors?.[0]?.value).toEqual({
       cmd: 'stop',

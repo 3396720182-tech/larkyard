@@ -6,13 +6,13 @@ exports[`run card renderer snapshots > collapses consecutive tools while preserv
     "elements": [
       {
         "border": {
-          "color": "blue",
-          "corner_radius": "5px",
+          "color": "grey",
+          "corner_radius": "8px",
         },
         "elements": [
           {
-            "content": "- ✅ **Bash** — pwd
-- ✅ **Read** — /repo/a.ts",
+            "content": "- ✅ 运行 pwd
+- ✅ 读 a.ts",
             "tag": "markdown",
             "text_size": "notation",
           },
@@ -26,24 +26,25 @@ exports[`run card renderer snapshots > collapses consecutive tools while preserv
           },
           "icon_expanded_angle": -180,
           "icon_position": "follow_text",
+          "padding": "4px 0px 4px 0px",
           "title": {
-            "content": "☕ **2 个工具调用**",
+            "content": "**2 个工具调用**",
             "tag": "markdown",
           },
           "vertical_align": "center",
         },
-        "padding": "8px 8px 8px 8px",
+        "padding": "4px 8px 4px 8px",
         "tag": "collapsible_panel",
-        "vertical_spacing": "8px",
+        "vertical_spacing": "4px",
       },
       {
         "border": {
-          "color": "grey",
+          "color": "blue",
           "corner_radius": "5px",
         },
         "elements": [
           {
-            "content": "**File** \`/repo/a.ts\`
+            "content": "\`/repo/a.ts\`
 
 _运行中…_",
             "tag": "markdown",
@@ -53,26 +54,36 @@ _运行中…_",
         "expanded": true,
         "header": {
           "icon": {
+            "color": "blue",
             "size": "16px 16px",
             "tag": "standard_icon",
-            "token": "down-small-ccm_outlined",
+            "token": "loading_outlined",
           },
           "icon_expanded_angle": -180,
-          "icon_position": "follow_text",
+          "icon_position": "left",
+          "padding": "4px 0px 4px 0px",
           "title": {
-            "content": "⏳ **Edit** — /repo/a.ts",
+            "content": "改 a.ts",
             "tag": "markdown",
           },
           "vertical_align": "center",
         },
         "padding": "8px 8px 8px 8px",
         "tag": "collapsible_panel",
-        "vertical_spacing": "8px",
+        "vertical_spacing": "4px",
       },
       {
-        "content": "🧰 正在调用工具",
-        "tag": "markdown",
-        "text_size": "notation",
+        "icon": {
+          "tag": "standard_icon",
+          "token": "edit_outlined",
+        },
+        "tag": "button",
+        "text": {
+          "content": "改 a.ts",
+          "tag": "plain_text",
+        },
+        "type": "primary_text",
+        "width": "fill",
       },
       {
         "behaviors": [
@@ -83,9 +94,11 @@ _运行中…_",
             },
           },
         ],
+        "margin": "4px 0px 0px 0px",
+        "size": "small",
         "tag": "button",
         "text": {
-          "content": "⏹ 终止",
+          "content": "终止",
           "tag": "plain_text",
         },
         "type": "danger",
@@ -95,7 +108,22 @@ _运行中…_",
   "config": {
     "streaming_mode": true,
     "summary": {
-      "content": "正在调用工具",
+      "content": "改 a.ts",
+    },
+  },
+  "header": {
+    "icon": {
+      "tag": "standard_icon",
+      "token": "loading_outlined",
+    },
+    "subtitle": {
+      "content": "正在回复",
+      "tag": "plain_text",
+    },
+    "template": "blue",
+    "title": {
+      "content": "改 a.ts",
+      "tag": "plain_text",
     },
   },
   "schema": "2.0",
@@ -108,14 +136,14 @@ exports[`run card renderer snapshots > collapses consecutive tools while preserv
     "elements": [
       {
         "border": {
-          "color": "blue",
-          "corner_radius": "5px",
+          "color": "grey",
+          "corner_radius": "8px",
         },
         "elements": [
           {
-            "content": "- ✅ **Bash** — pwd
-- ✅ **Read** — /repo/a.ts
-- ✅ **Edit** — /repo/a.ts",
+            "content": "- ✅ 运行 pwd
+- ✅ 读 a.ts
+- ✅ 改 a.ts",
             "tag": "markdown",
             "text_size": "notation",
           },
@@ -129,15 +157,16 @@ exports[`run card renderer snapshots > collapses consecutive tools while preserv
           },
           "icon_expanded_angle": -180,
           "icon_position": "follow_text",
+          "padding": "4px 0px 4px 0px",
           "title": {
-            "content": "☕ **3 个工具调用（已结束）**",
+            "content": "**3 个工具调用（已结束）**",
             "tag": "markdown",
           },
           "vertical_align": "center",
         },
-        "padding": "8px 8px 8px 8px",
+        "padding": "4px 8px 4px 8px",
         "tag": "collapsible_panel",
-        "vertical_spacing": "8px",
+        "vertical_spacing": "4px",
       },
     ],
   },
@@ -145,6 +174,17 @@ exports[`run card renderer snapshots > collapses consecutive tools while preserv
     "streaming_mode": false,
     "summary": {
       "content": "已完成",
+    },
+  },
+  "header": {
+    "subtitle": {
+      "content": "用了 3 个工具",
+      "tag": "plain_text",
+    },
+    "template": "green",
+    "title": {
+      "content": "已完成",
+      "tag": "plain_text",
     },
   },
   "schema": "2.0",
@@ -170,26 +210,37 @@ exports[`run card renderer snapshots > renders active and completed thinking 1`]
         "expanded": true,
         "header": {
           "icon": {
+            "color": "blue",
             "size": "16px 16px",
             "tag": "standard_icon",
-            "token": "down-small-ccm_outlined",
+            "token": "loading_outlined",
           },
           "icon_expanded_angle": -180,
-          "icon_position": "follow_text",
+          "icon_position": "left",
+          "padding": "4px 0px 4px 0px",
           "title": {
-            "content": "🧠 **思考中**",
+            "content": "**正在思考**",
             "tag": "markdown",
           },
           "vertical_align": "center",
         },
         "padding": "8px 8px 8px 8px",
         "tag": "collapsible_panel",
-        "vertical_spacing": "8px",
+        "vertical_spacing": "4px",
       },
       {
-        "content": "🧠 正在思考",
-        "tag": "markdown",
-        "text_size": "notation",
+        "icon": {
+          "color": "blue",
+          "tag": "standard_icon",
+          "token": "loading_outlined",
+        },
+        "tag": "button",
+        "text": {
+          "content": "正在思考",
+          "tag": "plain_text",
+        },
+        "type": "primary_text",
+        "width": "fill",
       },
       {
         "behaviors": [
@@ -200,9 +251,11 @@ exports[`run card renderer snapshots > renders active and completed thinking 1`]
             },
           },
         ],
+        "margin": "4px 0px 0px 0px",
+        "size": "small",
         "tag": "button",
         "text": {
-          "content": "⏹ 终止",
+          "content": "终止",
           "tag": "plain_text",
         },
         "type": "danger",
@@ -212,7 +265,22 @@ exports[`run card renderer snapshots > renders active and completed thinking 1`]
   "config": {
     "streaming_mode": true,
     "summary": {
-      "content": "思考中",
+      "content": "正在思考",
+    },
+  },
+  "header": {
+    "icon": {
+      "tag": "standard_icon",
+      "token": "loading_outlined",
+    },
+    "subtitle": {
+      "content": "正在回复",
+      "tag": "plain_text",
+    },
+    "template": "blue",
+    "title": {
+      "content": "正在思考",
+      "tag": "plain_text",
     },
   },
   "schema": "2.0",
@@ -240,23 +308,25 @@ exports[`run card renderer snapshots > renders active and completed thinking 2`]
           "icon": {
             "size": "16px 16px",
             "tag": "standard_icon",
-            "token": "down-small-ccm_outlined",
+            "token": "emoji_outlined",
           },
           "icon_expanded_angle": -180,
-          "icon_position": "follow_text",
+          "icon_position": "left",
+          "padding": "4px 0px 4px 0px",
           "title": {
-            "content": "🧠 **思考完成，点击查看**",
+            "content": "**思考完成，点击查看**",
             "tag": "markdown",
           },
           "vertical_align": "center",
         },
         "padding": "8px 8px 8px 8px",
         "tag": "collapsible_panel",
-        "vertical_spacing": "8px",
+        "vertical_spacing": "4px",
       },
       {
         "content": "final answer",
         "tag": "markdown",
+        "text_size": "normal",
       },
     ],
   },
@@ -264,6 +334,17 @@ exports[`run card renderer snapshots > renders active and completed thinking 2`]
     "streaming_mode": false,
     "summary": {
       "content": "已完成",
+    },
+  },
+  "header": {
+    "subtitle": {
+      "content": "回复完成",
+      "tag": "plain_text",
+    },
+    "template": "green",
+    "title": {
+      "content": "已完成",
+      "tag": "plain_text",
     },
   },
   "schema": "2.0",
@@ -287,6 +368,17 @@ exports[`run card renderer snapshots > renders done, error, interrupted, and idl
       "content": "已完成",
     },
   },
+  "header": {
+    "subtitle": {
+      "content": "回复完成",
+      "tag": "plain_text",
+    },
+    "template": "green",
+    "title": {
+      "content": "已完成",
+      "tag": "plain_text",
+    },
+  },
   "schema": "2.0",
 }
 `;
@@ -308,6 +400,17 @@ exports[`run card renderer snapshots > renders done, error, interrupted, and idl
       "content": "出错",
     },
   },
+  "header": {
+    "subtitle": {
+      "content": "process failed",
+      "tag": "plain_text",
+    },
+    "template": "red",
+    "title": {
+      "content": "出错",
+      "tag": "plain_text",
+    },
+  },
   "schema": "2.0",
 }
 `;
@@ -319,6 +422,7 @@ exports[`run card renderer snapshots > renders done, error, interrupted, and idl
       {
         "content": "partial",
         "tag": "markdown",
+        "text_size": "normal",
       },
       {
         "content": "_⏹ 已被中断_",
@@ -333,6 +437,17 @@ exports[`run card renderer snapshots > renders done, error, interrupted, and idl
       "content": "已中断",
     },
   },
+  "header": {
+    "subtitle": {
+      "content": "回复被中断",
+      "tag": "plain_text",
+    },
+    "template": "grey",
+    "title": {
+      "content": "已中断",
+      "tag": "plain_text",
+    },
+  },
   "schema": "2.0",
 }
 `;
@@ -344,6 +459,7 @@ exports[`run card renderer snapshots > renders done, error, interrupted, and idl
       {
         "content": "partial",
         "tag": "markdown",
+        "text_size": "normal",
       },
       {
         "content": "_⏱ 15 分钟无响应,已自动终止_",
@@ -358,6 +474,17 @@ exports[`run card renderer snapshots > renders done, error, interrupted, and idl
       "content": "已超时",
     },
   },
+  "header": {
+    "subtitle": {
+      "content": "15 分钟无响应",
+      "tag": "plain_text",
+    },
+    "template": "red",
+    "title": {
+      "content": "已超时",
+      "tag": "plain_text",
+    },
+  },
   "schema": "2.0",
 }
 `;
@@ -367,9 +494,18 @@ exports[`run card renderer snapshots > renders initial running state 1`] = `
   "body": {
     "elements": [
       {
-        "content": "🧠 正在思考",
-        "tag": "markdown",
-        "text_size": "notation",
+        "icon": {
+          "color": "blue",
+          "tag": "standard_icon",
+          "token": "loading_outlined",
+        },
+        "tag": "button",
+        "text": {
+          "content": "正在思考",
+          "tag": "plain_text",
+        },
+        "type": "primary_text",
+        "width": "fill",
       },
       {
         "behaviors": [
@@ -380,9 +516,11 @@ exports[`run card renderer snapshots > renders initial running state 1`] = `
             },
           },
         ],
+        "margin": "4px 0px 0px 0px",
+        "size": "small",
         "tag": "button",
         "text": {
-          "content": "⏹ 终止",
+          "content": "终止",
           "tag": "plain_text",
         },
         "type": "danger",
@@ -392,7 +530,22 @@ exports[`run card renderer snapshots > renders initial running state 1`] = `
   "config": {
     "streaming_mode": true,
     "summary": {
-      "content": "思考中",
+      "content": "正在思考",
+    },
+  },
+  "header": {
+    "icon": {
+      "tag": "standard_icon",
+      "token": "loading_outlined",
+    },
+    "subtitle": {
+      "content": "正在回复",
+      "tag": "plain_text",
+    },
+    "template": "blue",
+    "title": {
+      "content": "正在思考",
+      "tag": "plain_text",
     },
   },
   "schema": "2.0",
@@ -402,17 +555,17 @@ exports[`run card renderer snapshots > renders initial running state 1`] = `
 exports[`run card renderer snapshots > renders markdown text mode without card-only controls 1`] = `
 "Answer
 
-> ✅ **Bash** — pwd
+> ✅ 运行 pwd
 
 Done
 
-_✍️ 正在输出…_"
+_正在输出…_"
 `;
 
 exports[`run card renderer snapshots > renders markdown text mode without card-only controls 2`] = `
 "Answer
 
-> ✅ **Bash** — pwd
+> ✅ 运行 pwd
 
 Done
 
@@ -422,7 +575,7 @@ _⏹ 已被中断_"
 exports[`run card renderer snapshots > renders markdown text mode without card-only controls 3`] = `
 "Answer
 
-> ✅ **Bash** — pwd
+> ✅ 运行 pwd
 
 Done
 
@@ -437,13 +590,12 @@ exports[`run card renderer snapshots > renders tool running, done, and error sta
     "elements": [
       {
         "border": {
-          "color": "grey",
+          "color": "blue",
           "corner_radius": "5px",
         },
         "elements": [
           {
-            "content": "**Command**
-\`\`\`bash
+            "content": "\`\`\`bash
 pwd
 \`\`\`
 
@@ -455,26 +607,36 @@ _运行中…_",
         "expanded": false,
         "header": {
           "icon": {
+            "color": "blue",
             "size": "16px 16px",
             "tag": "standard_icon",
-            "token": "down-small-ccm_outlined",
+            "token": "loading_outlined",
           },
           "icon_expanded_angle": -180,
-          "icon_position": "follow_text",
+          "icon_position": "left",
+          "padding": "4px 0px 4px 0px",
           "title": {
-            "content": "⏳ **Bash** — pwd",
+            "content": "运行 pwd",
             "tag": "markdown",
           },
           "vertical_align": "center",
         },
         "padding": "8px 8px 8px 8px",
         "tag": "collapsible_panel",
-        "vertical_spacing": "8px",
+        "vertical_spacing": "4px",
       },
       {
-        "content": "🧰 正在调用工具",
-        "tag": "markdown",
-        "text_size": "notation",
+        "icon": {
+          "tag": "standard_icon",
+          "token": "terminal_outlined",
+        },
+        "tag": "button",
+        "text": {
+          "content": "运行 pwd",
+          "tag": "plain_text",
+        },
+        "type": "primary_text",
+        "width": "fill",
       },
       {
         "behaviors": [
@@ -485,9 +647,11 @@ _运行中…_",
             },
           },
         ],
+        "margin": "4px 0px 0px 0px",
+        "size": "small",
         "tag": "button",
         "text": {
-          "content": "⏹ 终止",
+          "content": "终止",
           "tag": "plain_text",
         },
         "type": "danger",
@@ -497,7 +661,22 @@ _运行中…_",
   "config": {
     "streaming_mode": true,
     "summary": {
-      "content": "正在调用工具",
+      "content": "运行 pwd",
+    },
+  },
+  "header": {
+    "icon": {
+      "tag": "standard_icon",
+      "token": "loading_outlined",
+    },
+    "subtitle": {
+      "content": "正在回复",
+      "tag": "plain_text",
+    },
+    "template": "blue",
+    "title": {
+      "content": "运行 pwd",
+      "tag": "plain_text",
     },
   },
   "schema": "2.0",
@@ -511,16 +690,14 @@ exports[`run card renderer snapshots > renders tool running, done, and error sta
       {
         "border": {
           "color": "grey",
-          "corner_radius": "5px",
+          "corner_radius": "8px",
         },
         "elements": [
           {
-            "content": "**Command**
-\`\`\`bash
+            "content": "\`\`\`bash
 pwd
 \`\`\`
 
-**Output**
 \`\`\`
 /repo
 \`\`\`",
@@ -533,19 +710,20 @@ pwd
           "icon": {
             "size": "16px 16px",
             "tag": "standard_icon",
-            "token": "down-small-ccm_outlined",
+            "token": "terminal_outlined",
           },
           "icon_expanded_angle": -180,
-          "icon_position": "follow_text",
+          "icon_position": "left",
+          "padding": "4px 0px 4px 0px",
           "title": {
-            "content": "✅ **Bash** — pwd",
+            "content": "✅ 运行 pwd",
             "tag": "markdown",
           },
           "vertical_align": "center",
         },
-        "padding": "8px 8px 8px 8px",
+        "padding": "4px 8px 4px 8px",
         "tag": "collapsible_panel",
-        "vertical_spacing": "8px",
+        "vertical_spacing": "4px",
       },
     ],
   },
@@ -553,6 +731,17 @@ pwd
     "streaming_mode": false,
     "summary": {
       "content": "已完成",
+    },
+  },
+  "header": {
+    "subtitle": {
+      "content": "用了 1 个工具",
+      "tag": "plain_text",
+    },
+    "template": "green",
+    "title": {
+      "content": "已完成",
+      "tag": "plain_text",
     },
   },
   "schema": "2.0",
@@ -570,9 +759,8 @@ exports[`run card renderer snapshots > renders tool running, done, and error sta
         },
         "elements": [
           {
-            "content": "**File** \`/missing.ts\`
+            "content": "\`/missing.ts\`
 
-**Error**
 \`\`\`
 ENOENT
 \`\`\`",
@@ -585,19 +773,20 @@ ENOENT
           "icon": {
             "size": "16px 16px",
             "tag": "standard_icon",
-            "token": "down-small-ccm_outlined",
+            "token": "file_outlined",
           },
           "icon_expanded_angle": -180,
-          "icon_position": "follow_text",
+          "icon_position": "left",
+          "padding": "4px 0px 4px 0px",
           "title": {
-            "content": "❌ **Read** — /missing.ts",
+            "content": "❌ 读 missing.ts",
             "tag": "markdown",
           },
           "vertical_align": "center",
         },
         "padding": "8px 8px 8px 8px",
         "tag": "collapsible_panel",
-        "vertical_spacing": "8px",
+        "vertical_spacing": "4px",
       },
     ],
   },
@@ -605,6 +794,17 @@ ENOENT
     "streaming_mode": false,
     "summary": {
       "content": "已完成",
+    },
+  },
+  "header": {
+    "subtitle": {
+      "content": "用了 1 个工具",
+      "tag": "plain_text",
+    },
+    "template": "green",
+    "title": {
+      "content": "已完成",
+      "tag": "plain_text",
     },
   },
   "schema": "2.0",
