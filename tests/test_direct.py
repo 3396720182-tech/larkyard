@@ -433,6 +433,28 @@ class SendTest(TicketdTestCase):
         self.assertEqual(call[call.index("--video-cover") + 1], "./cover.jpeg")
         self.assertNotIn("--file", call)
 
+    def test_image_falls_back_to_file_when_upload_is_down(self):
+        # 12-18 真机：im/v1/images 对任何图都回 40009，按文件消息发不受影响
+        os.environ["FAKE_LARK_IMAGE_FAIL"] = json.dumps(
+            {"type": "api", "code": 40009, "message": "internal server error"})
+        self.enqueue({"image": str(self.png(1024))})
+        for _ in range(3):
+            self.outbox.flush(self.con)
+        self.assertEqual(self.row()["status"], "sent")
+        call = self.sent()[-1]
+        self.assertTrue(call[call.index("--file") + 1].endswith(".png"))
+        self.assertNotIn("--image", call)
+
+    def test_image_upload_rejection_is_not_retried_as_file(self):
+        os.environ["FAKE_LARK_IMAGE_FAIL"] = json.dumps(
+            {"type": "validation", "code": 234001, "message": "image type not supported"})
+        self.enqueue({"image": str(self.png(1024))})
+        self.outbox.flush(self.con)
+        self.assertEqual(self.row()["status"], "sent")
+        text = self.sent()[-1]
+        self.assertIn("直出的图没能发到飞书", text[text.index("--text") + 1])   # 图本身被拒：不改发文件，走文字兜底
+        self.assertNotIn("--file", self.sent()[-1])   # 图本身被拒：不改发文件，走文字兜底
+
 
 class CliTest(TicketdTestCase):
     def setUp(self):
