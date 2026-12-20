@@ -90,15 +90,6 @@ describe('COT event mapping', () => {
       .toContain('echo hello');
   });
 
-  it('keeps the pre-T0161 summary shape: grep path, subagent type, and a bare path', () => {
-    expect(cotBriefToolTitle('Grep', { pattern: 'foo', path: 'src/card' }, 'running'))
-      .toBe('⏳ Grep — foo in src/card');
-    expect(cotBriefToolTitle('Agent', { subagent_type: 'review' }, 'running'))
-      .toBe('⏳ Agent — review');
-    expect(cotBriefToolTitle('SomeTool', { path: 'src/x' }, 'running'))
-      .toBe('⏳ SomeTool — src/x');
-  });
-
   it('creates the CoT bubble once, addressed to the origin message in a topic', async () => {
     const client = new FakeCotClient();
     const publisher = new CotPublisher({

@@ -59,7 +59,7 @@ export interface SecretsConfig {
 
 /**
  * How replies are rendered in IM chats:
- *   - `card`: full interactive card (tool panels, 终止 button, footer status)
+ *   - `card`: full interactive card (tool panels, ⏹ button, footer status)
  *   - `markdown`: lightweight streaming markdown card (typewriter, no buttons)
  *   - `text`: plain markdown post sent once at run completion (no streaming)
  *

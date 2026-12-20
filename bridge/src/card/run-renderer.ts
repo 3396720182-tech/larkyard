@@ -1,9 +1,6 @@
 import { deepMaskEmails } from './mask-email';
-import type { Block, RunState, ToolEntry } from './run-state';
-import { actionText, toolBodyMd, toolHeaderText } from './tool-render';
-
-/** 飞书 standard_icon 里唯一会旋转的图标：卡片没有 CSS 动画，等待中的动效靠它。 */
-const SPIN = { token: 'loading_outlined' };
+import type { Block, FooterStatus, RunState, ToolEntry } from './run-state';
+import { toolBodyMd, toolHeaderText } from './tool-render';
 
 const REASONING_MAX = 1500;
 const COLLAPSE_TOOL_THRESHOLD = 3;
@@ -51,7 +48,7 @@ export function renderCard(state: RunState, options: RunCardRenderOptions = {}):
   }
 
   if (state.terminal === 'running') {
-    if (state.footer) elements.push(footerStatus(state));
+    if (state.footer) elements.push(footerStatus(state.footer));
     elements.push(stopButton(options));
   }
 
@@ -63,9 +60,6 @@ export function renderCard(state: RunState, options: RunCardRenderOptions = {}):
       streaming_mode: state.terminal === 'running',
       summary: { content: summaryText(state) },
     },
-    // 卡片顶部的色条：进行中蓝色、完成绿色、出错红色。subtitle 写当前这一步，
-    // 卡片折叠成一行时也能看到进度。
-    header: cardHeader(state),
     body: { elements },
   });
 }
@@ -104,60 +98,22 @@ function renderToolGroup(tools: ToolEntry[], finalized: boolean): object[] {
 }
 
 function reasoningPanel(content: string, active: boolean): object {
-  const title = active ? '**正在思考**' : '**思考完成，点击查看**';
+  const title = active ? '🧠 **思考中**' : '🧠 **思考完成，点击查看**';
   return collapsiblePanel({
     title,
     expanded: active,
     border: 'grey',
-    // 思考还在进行时标题前放旋转图标；想完了换成静态的大脑图标
-    icon: active ? SPIN : { token: 'emoji_outlined' },
     body: truncate(content, REASONING_MAX),
   });
 }
 
 function toolPanel(tool: ToolEntry, expanded: boolean): object {
   return collapsiblePanel({
-    title: panelTitle(tool),
+    title: toolHeaderText(tool),
     expanded,
-    quiet: tool.status === 'done',
-    border: tool.status === 'error' ? 'red' : tool.status === 'running' ? 'blue' : 'grey',
-    // 进行中：旋转图标表示还在跑；做完了换成这一步自己的图标（读文件、跑命令各不相同）
-    icon: tool.status === 'running' ? SPIN : { token: toolIconToken(tool) },
+    border: tool.status === 'error' ? 'red' : 'grey',
     body: toolBodyMd(tool) || '_无输出_',
   });
-}
-
-/** 工具种类对应的图标。只有 loading_outlined 会转，其余都是静态的。 */
-function toolIconToken(tool: ToolEntry): string {
-  switch (tool.name) {
-    case 'Bash':
-    case 'command_execution':
-      return 'terminal_outlined';
-    case 'Read':
-      return 'file_outlined';
-    case 'Edit':
-    case 'MultiEdit':
-    case 'NotebookEdit':
-      return 'edit_outlined';
-    case 'Write':
-      return 'note_outlined';
-    case 'Grep':
-    case 'Glob':
-      return 'search_outlined';
-    case 'WebSearch':
-    case 'WebFetch':
-      return 'browser_outlined';
-    case 'Agent':
-    case 'Task':
-      return 'member_outlined';
-    default:
-      return 'tool_outlined';
-  }
-}
-
-/** 进行中的工具标题不带状态符号（符号由旋转图标承担）；结束的带 ✅ / ❌。 */
-function panelTitle(tool: ToolEntry): string {
-  return tool.status === 'running' ? actionText(tool) : toolHeaderText(tool);
 }
 
 /**
@@ -174,25 +130,23 @@ function panelTitle(tool: ToolEntry): string {
  */
 function collapsedToolSummary(tools: ToolEntry[], finalized: boolean): object {
   const suffix = finalized ? '（已结束）' : '';
-  const title = `**${tools.length} 个工具调用${suffix}**`;
+  const title = `☕ **${tools.length} 个工具调用${suffix}**`;
   const headerList = tools.map((t) => `- ${toolHeaderText(t)}`).join('\n');
-  return collapsiblePanel({
-    title,
+  return {
+    tag: 'collapsible_panel',
     expanded: false,
-    border: 'grey',
-    quiet: true,
-    body: headerList,
-  });
+    header: panelHeader(title),
+    border: { color: 'blue', corner_radius: '5px' },
+    vertical_spacing: '8px',
+    padding: '8px 8px 8px 8px',
+    elements: [{ tag: 'markdown', content: headerList, text_size: 'notation' }],
+  };
 }
 
 interface PanelOpts {
   title: string;
   expanded: boolean;
   border: 'grey' | 'red' | 'blue';
-  /** 标题左侧的图标。进行中的面板传旋转的 loading，代替标题里的静态符号。 */
-  icon?: { token: string };
-  /** 已经结束的步骤：浅色边框、收紧内边距，让正在进行的那一步更突出。 */
-  quiet?: boolean;
   body: string;
 }
 
@@ -200,33 +154,26 @@ function collapsiblePanel(opts: PanelOpts): object {
   return {
     tag: 'collapsible_panel',
     expanded: opts.expanded,
-    header: panelHeader(opts.title, opts.icon),
-    border: { color: opts.quiet ? 'grey' : opts.border, corner_radius: opts.quiet ? '8px' : '5px' },
-    vertical_spacing: '4px',
-    padding: opts.quiet ? '4px 8px 4px 8px' : '8px 8px 8px 8px',
+    header: panelHeader(opts.title),
+    border: { color: opts.border, corner_radius: '5px' },
+    vertical_spacing: '8px',
+    padding: '8px 8px 8px 8px',
     elements: [{ tag: 'markdown', content: opts.body, text_size: 'notation' }],
   };
 }
 
-function panelHeader(titleMd: string, icon?: { token: string }): object {
-  const spinning = icon?.token === SPIN.token;
+function panelHeader(titleMd: string): object {
   return {
     title: { tag: 'markdown', content: titleMd },
     vertical_align: 'center',
-    padding: '4px 0px 4px 0px',
-    icon: {
-      tag: 'standard_icon',
-      token: icon?.token ?? 'down-small-ccm_outlined',
-      size: '16px 16px',
-      ...(spinning ? { color: 'blue' } : {}),
-    },
-    icon_position: icon ? 'left' : 'follow_text',
+    icon: { tag: 'standard_icon', token: 'down-small-ccm_outlined', size: '16px 16px' },
+    icon_position: 'follow_text',
     icon_expanded_angle: -180,
   };
 }
 
 function markdown(content: string): object {
-  return { tag: 'markdown', content, text_size: 'normal' };
+  return { tag: 'markdown', content };
 }
 
 function noteMd(content: string): object {
@@ -241,45 +188,20 @@ function stopButton(options: RunCardRenderOptions): object {
   }
   return {
     tag: 'button',
-    text: { tag: 'plain_text', content: '终止' },
+    text: { tag: 'plain_text', content: '⏹ 终止' },
     type: 'danger',
-    size: 'small',
-    margin: '4px 0px 0px 0px',
     behaviors: [{ type: 'callback', value }],
   };
 }
 
-function footerStatus(state: RunState): object {
-  return statusRow(footerText(state), footerIcon(state));
-}
-
-/** 页脚图标：思考和输出时转圈，调用工具时换成这一步的图标。 */
-function footerIcon(state: RunState): string {
-  if (state.footer !== 'tool_running') return SPIN.token;
-  const latest = latestTool(state);
-  return latest?.status === 'running' ? toolIconToken(latest) : SPIN.token;
-}
-
-/** 页脚的一行状态：图标加一句话。
- * 卡片里能挂 standard_icon 的只有按钮和面板头，所以用一个无边框按钮来放图标。
- * 不给它 behaviors：按钮一点就回传，回传进 dispatcher 会被当成一条命令，状态行不该这样。
- * 图标跟着这一步走：思考和写回复用旋转的 loading，调用工具用这一步自己的图标。 */
-function statusRow(text: string, token: string = SPIN.token): object {
-  return {
-    tag: 'button',
-    text: { tag: 'plain_text', content: text },
-    type: 'primary_text',
-    width: 'fill',
-    icon: { tag: 'standard_icon', token, ...(token === SPIN.token ? { color: 'blue' } : {}) },
-  };
-}
-
-function latestTool(state: RunState): ToolEntry | undefined {
-  for (let i = state.blocks.length - 1; i >= 0; i--) {
-    const b = state.blocks[i];
-    if (b?.kind === 'tool') return b.tool;
-  }
-  return undefined;
+function footerStatus(status: Exclude<FooterStatus, null>): object {
+  const text =
+    status === 'thinking'
+      ? '🧠 正在思考'
+      : status === 'tool_running'
+        ? '🧰 正在调用工具'
+        : '✍️ 正在输出';
+  return noteMd(text);
 }
 
 function summaryText(state: RunState): string {
@@ -287,41 +209,9 @@ function summaryText(state: RunState): string {
   if (state.terminal === 'idle_timeout') return '已超时';
   if (state.terminal === 'error') return '出错';
   if (state.terminal === 'done') return '已完成';
-  return footerText(state);
-}
-
-/** 卡片标题：色条按结果分，大字写当前这一步，小字写「正在回复」或结果概要。 */
-function cardHeader(state: RunState): object {
-  const running = state.terminal === 'running';
-  const template = state.terminal === 'error' || state.terminal === 'idle_timeout' ? 'red'
-    : state.terminal === 'interrupted' ? 'grey'
-    : state.terminal === 'done' ? 'green' : 'blue';
-  return {
-    title: { tag: 'plain_text', content: running ? footerText(state) : summaryText(state) },
-    subtitle: { tag: 'plain_text', content: subtitleText(state) },
-    template,
-    ...(running ? { icon: { tag: 'standard_icon', token: SPIN.token } } : {}),
-  };
-}
-
-/** 标题下面的一行小字：进行中是固定的「正在回复」，结束了写做了多少步。 */
-function subtitleText(state: RunState): string {
-  if (state.terminal === 'running') return '正在回复';
-  const tools = state.blocks.filter((b) => b.kind === 'tool').length;
-  if (state.terminal === 'error') return state.errorMsg ? truncate(state.errorMsg, 60) : '回复失败';
-  if (state.terminal === 'interrupted') return '回复被中断';
-  if (state.terminal === 'idle_timeout') return `${state.idleTimeoutMinutes ?? 0} 分钟无响应`;
-  return tools > 0 ? `用了 ${tools} 个工具` : '回复完成';
-}
-
-/** 页脚和卡片摘要共用的一句话：进行中的工具说正在做的那一步，其余按状态。 */
-function footerText(state: RunState): string {
-  if (state.footer === 'tool_running') {
-    const latest = latestTool(state);
-    return latest?.status === 'running' ? actionText(latest) : '正在调用工具';
-  }
+  if (state.footer === 'tool_running') return '正在调用工具';
   if (state.footer === 'streaming') return '正在输出';
-  return '正在思考';
+  return '思考中';
 }
 
 function truncate(s: string, max: number): string {
