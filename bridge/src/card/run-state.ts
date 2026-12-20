@@ -101,7 +101,10 @@ export function reduce(state: RunState, evt: AgentEvent): RunState {
           },
         };
       });
-      return { ...state, blocks };
+      // 这一步做完了：页脚回到「正在思考」，直到下一步或正文开始。
+      // 否则工具结果之后、下一次思考之前，卡片会一直停在「正在调用工具」。
+      const stillRunning = blocks.some((b) => b.kind === 'tool' && b.tool.status === 'running');
+      return { ...state, blocks, footer: stillRunning ? 'tool_running' : 'thinking' };
     }
 
     case 'error': {
