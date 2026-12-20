@@ -316,10 +316,14 @@ def run_purpose(script: str) -> str:
 
 
 def run_prior_line(run: dict) -> str:
-    """和之前批准过的脚本比对的一句提示（只是提示，仍要用户批准）；没有可比的返回空串。"""
+    """和之前批准过的脚本比对的一句提示；没有可比的返回空串。
+    本单批过内容相同的已经自动批准（kind=auto），这里说明为什么没再问；其余两种仍要用户批准。"""
     p = run.get("prior")
     if not p:
         return ""
+    if p.get("kind") == "auto":
+        return "与本单 R%s（%s 批准）内容一致，已自动开始执行；它调用的其他文件不在比对范围内" % (
+            p["id"], time.strftime("%m-%d", time.localtime(p["approved_at"])))
     if p.get("kind") == "same":
         return "脚本内容与 %s 的 R%s（%s 批准）完全一致；它调用的其他文件不在比对范围内" % (p["ticket_id"], p["id"],
                                                   time.strftime("%m-%d", time.localtime(p["approved_at"])))

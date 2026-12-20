@@ -131,11 +131,18 @@ class RunPriorApprovalTest(TicketdTestCase):
         r1 = self.request(a, "d.sh", "echo x\n")
         self.approve_latest(a)
         r2 = self.request(a, "d.sh", "echo x\n")
-        self.approve_latest(a)
+        # 本单批过内容相同的：不再问，直接标成已批准，卡片说明原因
+        self.assertIsNone(self.core.pending_run(self.con, a))
+        run = self.con.execute("SELECT status, approved_at FROM runs WHERE id=?", (r2,)).fetchone()
+        self.assertEqual(run["status"], "approved")
+        self.assertIsNotNone(run["approved_at"])
+        self.assertIn("与本单 R%d" % r1, self.last_outbox()["text"])
+        self.assertIn("已自动开始执行", self.last_outbox()["text"])
+        self.assertNotIn("完全一致", self.last_outbox()["text"])
+        # 再来一次仍指向最近一次批准
         r3 = self.request(a, "d.sh", "echo x\n")
         self.assertIn("R%d（" % r2, self.last_outbox()["text"])
-        self.assertNotIn("R%d（" % r1, self.last_outbox()["text"])
-        self.assertEqual(self.core.pending_run(self.con, a)["id"], r3)
+        self.assertEqual(self.con.execute("SELECT status FROM runs WHERE id=?", (r3,)).fetchone()["status"], "approved")
 
     def test_same_path_changed_script_same_ticket(self):
         a = self.new_ticket(message="om_1")
@@ -168,6 +175,26 @@ class RunPriorApprovalTest(TicketdTestCase):
             self.assertNotIn("完全一致", s)
             self.assertNotIn("同名但内容有改动", s)
         self.assertEqual(self.core.pending_run(self.con, b)["status"], "pending")
+
+    def test_changed_script_same_ticket_still_asks(self):
+        """内容变了一个字就不自动批：自动批准只认逐字节相同。"""
+        a = self.new_ticket(message="om_1")
+        self.request(a, "deploy.sh", "echo v1\n")
+        self.approve_latest(a)
+        r2 = self.request(a, "deploy.sh", "echo v1\necho more\n")
+        run = self.core.pending_run(self.con, a)
+        self.assertEqual((run["id"], run["status"]), (r2, "pending"))
+        self.assertNotIn("已自动开始执行", self.last_outbox()["text"])
+
+    def test_auto_approve_skipped_when_ticket_not_runnable(self):
+        """暂停着的单不自动批：和 ticket approve 的状态检查一致，放开后由用户决定。"""
+        a = self.new_ticket(message="om_1")
+        self.request(a, "deploy.sh", "echo v1\n")
+        self.approve_latest(a)
+        self.con.execute("UPDATE tickets SET state='held' WHERE id=?", (a,))
+        r2 = self.request(a, "deploy.sh", "echo v1\n")
+        run = self.core.pending_run(self.con, a)
+        self.assertEqual((run["id"], run["status"], run["approved_at"]), (r2, "pending", None))
 
 
 class RunExecutionTest(TicketdTestCase):
