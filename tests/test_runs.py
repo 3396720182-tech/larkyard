@@ -93,7 +93,7 @@ class RunRequestTest(TicketdTestCase):
 
 
 class RunPriorApprovalTest(TicketdTestCase):
-    """申请卡上提示「和之前批准过的脚本一致 / 同名但有改动」；只是提示，批准流程不变。"""
+    """只有本单批准过的相同脚本可以复用批准。"""
 
     def setUp(self):
         super().setUp()
@@ -137,12 +137,65 @@ class RunPriorApprovalTest(TicketdTestCase):
         self.assertEqual(run["status"], "approved")
         self.assertIsNotNone(run["approved_at"])
         self.assertIn("与本单 R%d" % r1, self.last_outbox()["text"])
-        self.assertIn("已自动开始执行", self.last_outbox()["text"])
+        self.assertIn("已自动批准", self.last_outbox()["text"])
         self.assertNotIn("完全一致", self.last_outbox()["text"])
         # 再来一次仍指向最近一次批准
         r3 = self.request(a, "d.sh", "echo x\n")
         self.assertIn("R%d（" % r2, self.last_outbox()["text"])
         self.assertEqual(self.con.execute("SELECT status FROM runs WHERE id=?", (r3,)).fetchone()["status"], "approved")
+
+    def running_round(self):
+        from ticketd.scheduler import Running
+        tid = self.new_ticket(message="om_round_%d" % self.con.total_changes)
+        first = self.request(tid, "job.sh", "echo ok")
+        self.approve_latest(tid)
+        self.con.execute("UPDATE runs SET status='done' WHERE id=?", (first,))
+        self.con.execute("UPDATE tickets SET state='running' WHERE id=?", (tid,))
+        mark = self.con.execute("SELECT MAX(id) FROM reports").fetchone()[0]
+        proc = subprocess.CompletedProcess([], 0)
+        return Running(proc, tid, self.core.get(self.con, tid)["workdir"], [], mark, 0, 0)
+
+    def test_auto_approve_only_latest_after_clean_exit(self):
+        from ticketd.scheduler import Scheduler
+        r = self.running_round()
+        tid = r.ticket_id
+        self.request(tid, "job.sh", "echo ok")
+        last = self.request(tid, "job.sh", "echo ok")
+        self.assertEqual(self.core.pending_run(self.con, tid)["id"], last)
+        for msg in self.last_outbox():
+            self.assertIn("本轮正常结束", msg)
+            self.assertNotIn("已自动", msg)
+            self.assertNotIn(self.core.RUN_DEFAULT_ASK, msg)
+            self.assertNotIn("需要你决定", msg)
+        from ticketd import card, outbox
+        self.con.execute("UPDATE tickets SET card_message_id='om_test' WHERE id=?", (tid,))
+        view = card.view(self.con, self.core.get(self.con, tid), time.time())
+        self.assertNotIn("等你批准", view["label"])
+        row = self.con.execute("SELECT * FROM outbox ORDER BY id DESC LIMIT 1").fetchone()
+        self.assertEqual(outbox._ping(self.con, row, "om_test"), (None, None))
+        Scheduler(self.con)._settle(r)
+        rows = self.con.execute("SELECT status FROM runs ORDER BY id").fetchall()
+        self.assertEqual([row[0] for row in rows], ["done", "superseded", "approved"])
+
+    def test_failed_or_superseded_request_does_not_auto_approve(self):
+        from ticketd.scheduler import Scheduler
+        for case in ("exit", "model", "changed", "held"):
+            with self.subTest(case=case):
+                r = self.running_round()
+                tid = r.ticket_id
+                self.request(tid, "job.sh", "echo ok")
+                if case == "exit":
+                    r.proc.returncode = 1
+                elif case == "model":
+                    r.result = {"is_error": True, "result": "failed"}
+                elif case == "held":
+                    self.con.execute("UPDATE tickets SET state='held' WHERE id=?", (tid,))
+                else:
+                    self.request(tid, "job.sh", "echo changed")
+                Scheduler(self.con)._settle(r)
+                self.assertIsNotNone(self.core.pending_run(self.con, tid))
+                self.assertIsNone(self.con.execute(
+                    "SELECT id FROM runs WHERE ticket_id=? AND status='approved'", (tid,)).fetchone())
 
     def test_same_path_changed_script_same_ticket(self):
         a = self.new_ticket(message="om_1")
@@ -184,7 +237,7 @@ class RunPriorApprovalTest(TicketdTestCase):
         r2 = self.request(a, "deploy.sh", "echo v1\necho more\n")
         run = self.core.pending_run(self.con, a)
         self.assertEqual((run["id"], run["status"]), (r2, "pending"))
-        self.assertNotIn("已自动开始执行", self.last_outbox()["text"])
+        self.assertNotIn("已自动批准", self.last_outbox()["text"])
 
     def test_auto_approve_skipped_when_ticket_not_runnable(self):
         """暂停着的单不自动批：和 ticket approve 的状态检查一致，放开后由用户决定。"""
@@ -195,6 +248,7 @@ class RunPriorApprovalTest(TicketdTestCase):
         r2 = self.request(a, "deploy.sh", "echo v1\n")
         run = self.core.pending_run(self.con, a)
         self.assertEqual((run["id"], run["status"], run["approved_at"]), (r2, "pending", None))
+        self.assertNotIn("已自动", self.last_outbox()["text"])
 
 
 class RunExecutionTest(TicketdTestCase):
@@ -254,6 +308,18 @@ class RunExecutionTest(TicketdTestCase):
         self.assertIn("退出码：0", card)
         self.assertIn("hello-from-outside", card)
         self.wait(lambda: self.state(tid) == "idle" and tid not in self.sched.running, self.sched)
+
+    def test_repeated_request_runs_once_after_worker_exits(self):
+        tid = self.request("echo repeat-ok")
+        first = self.core.approve(self.con, tid)
+        self.wait(lambda: self.core.last_report(self.con, tid)["status"] == "ready"
+                  and self.state(tid) == "idle", self.sched)
+        self.core.send_followup(self.con, tid, "om_repeat", "再做一次 [[fake:run_request]]")
+        self.wait(lambda: self.run_row()["id"] > first and self.run_row()["status"] == "done", self.sched)
+        self.wait(lambda: self.state(tid) == "idle" and self.core.last_report(self.con, tid)["status"] == "ready",
+                  self.sched)
+        self.assertEqual(self.con.execute("SELECT count(*) FROM runs").fetchone()[0], 2)
+        self.assertIn("repeat-ok", self.core.last_report(self.con, tid)["summary"])
 
     def test_run_gets_user_env(self):  # issue #19：沙箱外执行的脚本和 worker 用同一套补充环境
         os.environ["TICKETD_WORKER_ENV"] = "LY_EXTRA"

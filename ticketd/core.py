@@ -579,23 +579,37 @@ def _drop_claimed(dfd: int, claimed: str, name: str) -> None:
             pass
 
 
-def _prior_run(con: sqlite3.Connection, ticket_id: str, run_id: int, run: dict) -> Optional[dict]:
-    """和之前批准过的脚本比对。本单自己批过内容逐字节相同的，返回 kind=auto：调用方直接标成已批准，不再问用户
-    （同一张单里同一段脚本反复批是用户抱怨最多的一类，T0091 一张单为同一个截图脚本批了 4 次）。
-    别的单批过相同内容的仍只做提示（kind=same）：别的单批的是别的事，不替这张单做主。
-    本单批过同名脚本但内容变了的，提示看完再批（kind=changed）。"""
-    own = con.execute("SELECT id, approved_at FROM runs WHERE ticket_id=? AND script=? AND approved_at IS NOT NULL"
-                      " AND id<>? ORDER BY approved_at DESC, id DESC LIMIT 1",
-                      (ticket_id, run["script"], run_id)).fetchone()
-    if own:
-        return {"kind": "auto", "id": own["id"], "ticket_id": ticket_id, "approved_at": own["approved_at"]}
+def _prior_run(con: sqlite3.Connection, ticket_id: str, run: dict) -> Optional[dict]:
+    """本单的相同脚本优先。其他工单的批准仅供提示。"""
     same = con.execute("SELECT id, ticket_id, approved_at FROM runs WHERE script=? AND approved_at IS NOT NULL"
-                       " AND id<>? ORDER BY approved_at DESC, id DESC LIMIT 1", (run["script"], run_id)).fetchone()
+                       " ORDER BY (ticket_id=?) DESC, approved_at DESC, id DESC LIMIT 1",
+                       (run["script"], ticket_id)).fetchone()
     if same:
-        return {"kind": "same", "id": same["id"], "ticket_id": same["ticket_id"], "approved_at": same["approved_at"]}
-    old = con.execute("SELECT id FROM runs WHERE ticket_id=? AND path=? AND approved_at IS NOT NULL AND id<>?"
-                      " ORDER BY approved_at DESC, id DESC LIMIT 1", (ticket_id, run["path"], run_id)).fetchone()
+        return dict(same, kind="same")
+    old = con.execute("SELECT id FROM runs WHERE ticket_id=? AND path=? AND approved_at IS NOT NULL"
+                      " ORDER BY approved_at DESC, id DESC LIMIT 1", (ticket_id, run["path"])).fetchone()
     return {"kind": "changed", "id": old["id"]} if old else None
+
+
+def _approve_run(con, ticket_id, run_id, prior_id=None):
+    now = db.now()
+    con.execute("UPDATE runs SET status='approved', approved_at=? WHERE id=?", (now, run_id))
+    detail = "R%d" % run_id
+    if prior_id is not None:
+        detail += " 与本单 R%d 内容一致，自动批准" % prior_id
+    con.execute("INSERT INTO events(ticket_id, kind, detail, created_at) VALUES(?,?,?,?)",
+                (ticket_id, "run_approved", detail, now))
+    touch(con, ticket_id, retry_at=0, auto_halted=0)
+
+
+def approve_repeat_after_round(con, ticket_id, report_id):
+    """仅由正常收尾事务调用。旧申请已被后续终态汇报取代。"""
+    row = con.execute(
+        "SELECT r.id, p.id FROM runs r JOIN runs p ON p.ticket_id=r.ticket_id AND p.script=r.script"
+        " WHERE r.ticket_id=? AND r.report_id=? AND r.status='pending' AND p.approved_at IS NOT NULL"
+        " ORDER BY p.approved_at DESC, p.id DESC LIMIT 1", (ticket_id, report_id)).fetchone()
+    if row:
+        _approve_run(con, ticket_id, row[0], row[1])
 
 
 def add_report(con: sqlite3.Connection, ticket_id: str, status: str, summary: str,
@@ -603,8 +617,6 @@ def add_report(con: sqlite3.Connection, ticket_id: str, status: str, summary: st
                auth_error: Optional[str] = None) -> None:
     _validate_report(status, summary, run, auth_error)
     arts = list(artifacts)
-    if run is not None and not ask:
-        ask = RUN_DEFAULT_ASK
     if auth_error is not None:
         # worker 缺飞书用户授权（T0143）：记成没授权、要求马上发链接、把这张单记进等授权的列表。
         # 不是授权类报错时按普通 blocked 处理（ask 保持 worker 自己写的）
@@ -624,6 +636,15 @@ def _add_report(con, ticket_id, status, summary, arts, ask, run) -> None:
     with db.tx(con):
         t = get(con, ticket_id)
         now = db.now()
+        if run is not None:
+            prior = _prior_run(con, ticket_id, run)
+            if prior and prior.get("ticket_id") == ticket_id:
+                if t["state"] in ("idle", "failed"):
+                    prior["kind"] = "auto"
+                elif t["state"] == "running":
+                    prior["kind"] = "after_round"
+            if not ask and not (prior and prior["kind"] in ("auto", "after_round")):
+                ask = RUN_DEFAULT_ASK
         rid = con.execute("INSERT INTO reports(ticket_id, status, summary, artifacts_json, ask, created_at)"
                           " VALUES(?,?,?,?,?,?)",
                           (ticket_id, status, summary, json.dumps(arts, ensure_ascii=False), ask, now)).lastrowid
@@ -633,17 +654,11 @@ def _add_report(con, ticket_id, status, summary, arts, ask, run) -> None:
         if run is not None:
             run_id = con.execute("INSERT INTO runs(ticket_id, report_id, path, script, created_at) VALUES(?,?,?,?,?)",
                                  (ticket_id, rid, run["path"], run["script"], now)).lastrowid
-            prior = _prior_run(con, ticket_id, run_id, run)
-            # 本单之前批准过内容逐字节相同的脚本：直接执行，不再问一次。内容变了、或只是别的单批过的，仍待批准。
-            # 工单不在 idle / failed（还在跑、暂停着）时不自动批：和 ticket approve 的状态检查一致，留着等用户。
-            if prior and prior["kind"] == "auto" and t["state"] in ("idle", "failed"):
-                con.execute("UPDATE runs SET status='approved', approved_at=? WHERE id=?", (now, run_id))
-                con.execute("INSERT INTO events(ticket_id, kind, detail, created_at) VALUES(?,?,?,?)",
-                            (ticket_id, "run_approved", "R%d 与本单 R%d 内容一致，自动批准" % (run_id, prior["id"]), now))
-                touch(con, ticket_id, retry_at=0, auto_halted=0)
             run = dict(run, id=run_id, timeout=config.run_timeout(), prior=prior)
             con.execute("INSERT INTO events(ticket_id, kind, detail, created_at) VALUES(?,?,?,?)",
                         (ticket_id, "run_requested", "R%d %s" % (run_id, run["path"]), now))
+            if prior and prior["kind"] == "auto":
+                _approve_run(con, ticket_id, run_id, prior["id"])
         msg = templates.report_message(ticket_id, status, summary, arts, ask, run)
         if not msg:
             return
@@ -834,10 +849,7 @@ def approve(con: sqlite3.Connection, ticket_id: str) -> int:
             raise TicketError("%s 没有待批准的沙箱外执行" % ticket_id)
         if t["state"] not in ("idle", "failed"):
             raise TicketError("%s 当前状态为 %s，不能执行（先放开或恢复）" % (ticket_id, t["state"]))
-        con.execute("UPDATE runs SET status='approved', approved_at=? WHERE id=?", (db.now(), run["id"]))
-        con.execute("INSERT INTO events(ticket_id, kind, detail, created_at) VALUES(?,?,?,?)",
-                    (ticket_id, "run_approved", "R%d" % run["id"], db.now()))
-        touch(con, ticket_id, retry_at=0, auto_halted=0)
+        _approve_run(con, ticket_id, run["id"])
     return run["id"]
 
 

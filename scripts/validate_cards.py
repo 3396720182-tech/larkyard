@@ -51,6 +51,10 @@ def samples():
                               [wd + "/结果.md"], core.RUN_DEFAULT_ASK, ["写代码"], 600, run=run)
     out.append(("结果卡 申请执行", templates.with_badge(templates.with_doc_links(
         c, [("结果", "https://example.feishu.cn/docx/abc")]), "内部版 0.3.0")))
+    for kind in ("auto", "after_round"):
+        repeat = dict(run, id=2, prior={"kind": kind, "id": 1, "approved_at": 1700000000})
+        out.append(("结果卡 " + kind, templates.result_card(
+            tid, t()["title"], wd, "blocked", "重复执行", [], None, [], 60, run=repeat)))
     # 长 / 带技术内容的摘要和问题：正文只露第一句，其余收进「详情」（T0057）
     out.append(("结果卡 长摘要折叠", templates.result_card(
         tid, t()["title"], wd, "blocked", "卡在连不上数据库。改了 `ticketd/x.py`，跑了 `make test`，日志见 ~/x/y.log",

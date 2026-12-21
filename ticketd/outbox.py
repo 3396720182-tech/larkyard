@@ -854,6 +854,10 @@ def _ping(con, r, message_id: str) -> Tuple[Optional[str], Optional[str]]:
                       (r["report_id"],)).fetchone()
     if not rep:
         return None, None
+    # 普通脚本申请必有审批问题。复用批准的申请不再另发“需要你决定”。
+    if rep["status"] == "blocked" and not rep["ask"] and con.execute(
+            "SELECT 1 FROM runs WHERE ticket_id=? AND report_id=?", (r["ticket_id"], r["report_id"])).fetchone():
+        return None, None
     done = (config.done_ping() and rep["status"] in templates.DONE_PING
             and _done_ping_due(con, r["ticket_id"], r["report_id"], rep["created_at"]))
     text = templates.ping_message(r["ticket_id"], rep["status"], rep["summary"], rep["ask"], done=done)

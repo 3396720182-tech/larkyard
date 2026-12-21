@@ -1053,14 +1053,16 @@ class Scheduler:
         self.log(r.workdir, "未交汇报就结束了本轮，但本轮的 %d 个后台任务已经结束：交给下一轮接着做" % len(r.bg_done))
         return True
 
-    def _close_round(self, tid: str, last_status: str) -> None:
+    def _close_round(self, tid: str, last_status: str, clean_report_id: Optional[int] = None) -> None:
         """交上终态汇报的一轮正常收尾（_settle 和重启恢复共用）。记「已恢复」和改状态在一个事务里，
         中间崩了不会留下半截（平台路线图 P0-7）。"""
         with db.tx(self.con):
             # 交上汇报了：模型接口是通的。之前在故障等待里的，记一条「已恢复」（控制台出错记录：持续多久、已恢复，T0109）
             metrics.end_outage(self.con, tid, "recovered")
-            states.move(self.con, tid, "fail" if last_status == "failed" else "finish",
-                        pid=None, retries=0, retry_at=0, outage_since=None, bg_wait=None)
+            moved = states.move(self.con, tid, "fail" if last_status == "failed" else "finish",
+                                pid=None, retries=0, retry_at=0, outage_since=None, bg_wait=None)
+            if moved and clean_report_id is not None:
+                core.approve_repeat_after_round(self.con, tid, clean_report_id)
 
     def _settle(self, r: Running) -> None:
         tid = r.ticket_id
@@ -1109,7 +1111,9 @@ class Scheduler:
             states.move(self.con, tid, "finish", pid=None, retries=0, retry_at=0, outage_since=None)
             return
         if reports:
-            self._close_round(tid, reports[-1]["status"])
+            last = reports[-1]
+            clean = last["status"] == "blocked" and code == 0 and not (r.result and r.result.get("is_error"))
+            self._close_round(tid, last["status"], last["id"] if clean else None)
             return
         stderr_text = _read_from(Path(r.workdir) / ".stderr.log", r.stderr_offset)
         err = worker.result_error_text(r.result)
