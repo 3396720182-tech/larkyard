@@ -101,7 +101,7 @@ def _with_wait_note(card: dict, v: dict) -> dict:
     return card
 
 
-def _run_wait(con, tid: str, now: float):
+def _run_wait(con, tid: str, now: float, state: str):
     """沙箱外执行通道现在卡在哪一头（T0143）：等用户批准，还是脚本正在跑。
     返回 (label, 卡上写的一行, 颜色) 或 None。只看最新那一份申请。"""
     row = con.execute("SELECT id, status, started_at FROM runs WHERE ticket_id=? AND status IN ('pending','running')"
@@ -109,6 +109,8 @@ def _run_wait(con, tid: str, now: float):
     if row is None:
         return None
     if row["status"] == "pending":
+        if state == "running":
+            return ("⏳ 等本轮结束", "本轮结束后处理沙箱外执行申请 R%d" % row["id"], "blue")
         return ("👉 等你批准：沙箱外执行 R%d" % row["id"],
                 "👉 等你批准：沙箱外执行 R%d（回复此卡「执行」）" % row["id"], "orange")
     ran = now - (row["started_at"] or now)
@@ -199,7 +201,7 @@ def view(con, t, now: float) -> dict:
     # 卡上写明现在在等什么（T0143）：等批准 / 脚本在跑 / 排队等别的单释放目录。
     # 这几种情况原来都显示通用的 label（「需要你决定」「排队中」），用户看不出在等什么。
     # 已停止 / 已暂停的单不写：那时批准会被拒（core.approve 要求 idle/failed），别让用户白点
-    wait = None if state in ("stopped", "held") else _run_wait(con, tid, now)
+    wait = None if state in ("stopped", "held") else _run_wait(con, tid, now, state)
     if wait is None and state not in ("stopped", "held") and (state == "queued" or pending) \
             and not v["queued_note"]:
         wait = _lock_wait(con, tid)

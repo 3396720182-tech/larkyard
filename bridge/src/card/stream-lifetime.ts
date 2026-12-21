@@ -48,6 +48,8 @@ function summarize(content: string): string {
 export interface StreamSessionOptions {
   now?: () => number;
   abandoned?: () => boolean;
+  /** 只在换卡时生成不含临时状态的旧卡正文。 */
+  renderFrozen?: () => string;
 }
 
 interface LiveCard {
@@ -108,13 +110,15 @@ export class StreamSession {
     if (age < ROLLOVER_MS && this.card.written === content && streaming === this.card.streaming) {
       return;
     }
+    const rollover = age >= ROLLOVER_MS;
+    const snapshot = rollover && !final && this.opts.renderFrozen ? this.opts.renderFrozen() : content;
     try {
-      await this.push(this.card, content, streaming);
+      await this.push(this.card, snapshot, streaming);
     } catch (err) {
       log.warn('stream', 'update-failed', { err: err instanceof Error ? err.message : String(err) });
     }
     // 长时间没有事件时旧卡可能已经过期。即使最后一次写旧卡失败也尝试换卡。
-    if (age >= ROLLOVER_MS) await this.rollover(this.card, content, !final);
+    if (rollover) await this.rollover(this.card, content, !final);
   }
 
   /** 与 SDK 一样合并短时间内的全量快照。写入串行执行，不阻塞 agent 事件。 */

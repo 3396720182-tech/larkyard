@@ -923,8 +923,10 @@ class Scheduler:
     def _settle_compact(self, r: Running) -> None:
         """压缩轮结束：不看汇报、不消耗输入。
         - 成功：ctx_tokens 清零，下一个 tick 投递这一轮的输入。
-        - 临时故障（网络、429、5xx）/ 账户级故障（余额、认证）：保留 ctx_tokens（下次仍先压缩），按普通轮次的规则退避重试或进入
-          故障等待，不拿着几十万 token 的上下文去续做——那一轮多半也会失败，就算成功也是在烧钱。
+        - 临时故障（网络、429、5xx）：保留 ctx_tokens（下次仍先压缩），按普通轮次的规则退避重试或进入故障等待，
+          不拿着几十万 token 的上下文去续做——那一轮多半也会失败，就算成功也是在烧钱。
+        - 账户级故障（余额不足、认证失败）：保留 ctx_tokens，停在 waiting 并停止自动调度，不排重试。
+          这类重试不会自己好，每 15 分钟空跑一次只是在等（T0173 连失败 24 次）；用户处理好后回复「继续」再压。
         - 其他（确定性）失败：清零后照常续做，不卡工单；结果卡上会提示会话没能压缩（core.add_report）。"""
         tid = r.ticket_id
         err = worker.result_error_text(r.result)
@@ -953,15 +955,27 @@ class Scheduler:
             metrics.record(self.con, tid, "model_error", "", code=worker.error_code(
                 err, r.last_text, stderr_text, result_event=r.result))
         detail = worker._short(err or r.last_text or stderr_text or "没有看到 compact_boundary", 200)
-        if t["state"] == "running" and (acct or transient):
+        if t["state"] == "running" and acct:
+            # 账户级故障（余额不足、认证失败）重试不会好，每 15 分钟空跑一次压缩只是在等（T0173：失败 24 次）。
+            # 保留 ctx_tokens，停在 waiting，等用户充值后回复「继续」再压；不排 retry_at，不再自动重试。
+            metrics.record(self.con, tid, "compact_failed", "等用户处理：" + detail)
+            metrics.record(self.con, tid, "outage_start", "模型接口%s：%s" % (acct, detail),
+                           code="balance" if "余额" in acct else "auth")
+            core.add_report(self.con, tid, "waiting", "模型接口%s，会话没能压缩：%s" % (acct, detail),
+                            ask="处理好之后引用这条消息回复「继续」，我会先压缩会话再接着做")
+            states.move(self.con, tid, "finish", pid=None, auto_halted=1)
+            self.log(r.workdir, "会话压缩遇到%s，不再自动重试，等用户回复「继续」" % acct)
+            return
+        if t["state"] == "running" and transient:
+            # 临时故障（网络、429、5xx）会自己好：保留 ctx_tokens，按普通轮次退避重试，短重试用完进故障等待。
+            # 不拿着几十万 token 的上下文去续做——那一轮多半也会失败，成功了也是在烧钱。
             metrics.record(self.con, tid, "compact_failed", "稍后重试压缩：" + detail)
             delays = config.retry_delays()
-            if transient and t["retries"] < len(delays):
+            if t["retries"] < len(delays):
                 self._schedule_retry(r, t, delays[t["retries"]], add_input=False)
                 self.log(r.workdir, "会话压缩遇到临时故障，%.0fs 后重试压缩（不拿大上下文硬续做）" % delays[t["retries"]])
             else:
-                self._outage(r, t, "模型接口%s" % acct if acct else "网络或模型接口故障", detail, bool(acct),
-                             add_input=False)
+                self._outage(r, t, "网络或模型接口故障", detail, False, add_input=False)
             return
         core.touch(self.con, tid, ctx_tokens=0)
         states.move(self.con, tid, "finish")
@@ -1039,14 +1053,16 @@ class Scheduler:
         self.log(r.workdir, "未交汇报就结束了本轮，但本轮的 %d 个后台任务已经结束：交给下一轮接着做" % len(r.bg_done))
         return True
 
-    def _close_round(self, tid: str, last_status: str) -> None:
+    def _close_round(self, tid: str, last_status: str, clean_report_id: Optional[int] = None) -> None:
         """交上终态汇报的一轮正常收尾（_settle 和重启恢复共用）。记「已恢复」和改状态在一个事务里，
         中间崩了不会留下半截（平台路线图 P0-7）。"""
         with db.tx(self.con):
             # 交上汇报了：模型接口是通的。之前在故障等待里的，记一条「已恢复」（控制台出错记录：持续多久、已恢复，T0109）
             metrics.end_outage(self.con, tid, "recovered")
-            states.move(self.con, tid, "fail" if last_status == "failed" else "finish",
-                        pid=None, retries=0, retry_at=0, outage_since=None, bg_wait=None)
+            moved = states.move(self.con, tid, "fail" if last_status == "failed" else "finish",
+                                pid=None, retries=0, retry_at=0, outage_since=None, bg_wait=None)
+            if moved and clean_report_id is not None:
+                core.approve_repeat_after_round(self.con, tid, clean_report_id)
 
     def _settle(self, r: Running) -> None:
         tid = r.ticket_id
@@ -1095,7 +1111,9 @@ class Scheduler:
             states.move(self.con, tid, "finish", pid=None, retries=0, retry_at=0, outage_since=None)
             return
         if reports:
-            self._close_round(tid, reports[-1]["status"])
+            last = reports[-1]
+            clean = last["status"] == "blocked" and code == 0 and not (r.result and r.result.get("is_error"))
+            self._close_round(tid, last["status"], last["id"] if clean else None)
             return
         stderr_text = _read_from(Path(r.workdir) / ".stderr.log", r.stderr_offset)
         err = worker.result_error_text(r.result)

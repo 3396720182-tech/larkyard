@@ -90,8 +90,13 @@ export function reduce(state: RunState, evt: AgentEvent): RunState {
     }
 
     case 'tool_result': {
+      let stillRunning = false;
       const blocks = state.blocks.map((b) => {
-        if (b.kind !== 'tool' || b.tool.id !== evt.id) return b;
+        if (b.kind !== 'tool') return b;
+        if (b.tool.id !== evt.id) {
+          if (b.tool.status === 'running') stillRunning = true;
+          return b;
+        }
         return {
           ...b,
           tool: {
@@ -101,9 +106,6 @@ export function reduce(state: RunState, evt: AgentEvent): RunState {
           },
         };
       });
-      // 这一步做完了：页脚回到「正在思考」，直到下一步或正文开始。
-      // 否则工具结果之后、下一次思考之前，卡片会一直停在「正在调用工具」。
-      const stillRunning = blocks.some((b) => b.kind === 'tool' && b.tool.status === 'running');
       return { ...state, blocks, footer: stillRunning ? 'tool_running' : 'thinking' };
     }
 

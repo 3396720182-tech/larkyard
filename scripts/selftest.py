@@ -330,7 +330,8 @@ def test_ticket(h: Harness):
 def test_run(h: Harness):
     tid = h.new("这是沙箱外执行通道的自检。在工单目录里写一个脚本 selftest.sh，内容只有一行：echo SELFTEST-RUN-OK。"
                 "然后按提示词里「需要在沙箱外做的事」申请执行它：ticket report --status blocked --summary "
-                "\"申请执行自检脚本\" --run selftest.sh，然后结束本轮。拿到执行结果后，执行 ticket report --status ready，"
+                "\"申请执行自检脚本\" --run selftest.sh，立刻结束第一轮。这一轮只允许提交这一次 blocked，不要自行运行或预测结果。"
+                "第二轮收到 ticketd 发来的「沙箱外执行结果」后，才执行 ticket report --status ready，"
                 "summary 里原样写上脚本的输出。")
     if not h.pump(lambda: h.core.pending_run(h.con, tid) is not None and h.idle(tid), 300):
         rep = h.final(tid)

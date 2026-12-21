@@ -595,12 +595,29 @@ def _send_direct_media(r, m: dict, idem: str) -> Tuple[bool, str, bool]:
             # --image 给本地路径时 lark-cli 自己限 5MB（Seedream 2K 原图 5.3～5.8MB 就被拒）；和结果卡一样
             # 先传 im/v1/images（上限 10MB）拿 image_key，再按 key 发
             ok, key, permanent = upload_image(os.path.join(d, name))
-            if not ok:
+            if ok:
+                cmd += ["--image", key]
+            elif _image_upload_down(key):
+                # 飞书的图片上传接口自身故障（12-18 起 im/v1/images 对任何图都回 40009）：改发文件消息，
+                # 飞书里要下载才能看，但收得到；接口恢复后自动回到内嵌图片
+                cmd += ["--file", "./" + name]
+            else:
                 return False, "上传图片失败：%s" % key, permanent
-            cmd += ["--image", key]
         else:   # 音频（mp3）：附件消息
             cmd += ["--file", "./" + name]
         return _run_lark(cmd, cwd=d, timeout=VIDEO_TIMEOUT if kind != "image" else 60)
+
+
+def _image_upload_down(info: str) -> bool:
+    """图片上传失败是飞书侧的故障（5xx，含 40009 internal server error），不是这张图的问题。"""
+    err = _parse_error(info)
+    err = err.get("error") if isinstance(err.get("error"), dict) else err
+    code = err.get("code")
+    if isinstance(code, int) and code == 40009 and err.get("message") == "internal server error":
+        return True
+    if isinstance(code, str) and code.isdigit():
+        return 500 <= int(code) <= 599
+    return False
 
 
 def _direct_fallback_text(m: dict, info: str) -> str:
@@ -836,6 +853,10 @@ def _ping(con, r, message_id: str) -> Tuple[Optional[str], Optional[str]]:
     rep = con.execute("SELECT status, summary, ask, created_at FROM reports WHERE id=?",
                       (r["report_id"],)).fetchone()
     if not rep:
+        return None, None
+    # 普通脚本申请必有审批问题。复用批准的申请不再另发“需要你决定”。
+    if rep["status"] == "blocked" and not rep["ask"] and con.execute(
+            "SELECT 1 FROM runs WHERE ticket_id=? AND report_id=?", (r["ticket_id"], r["report_id"])).fetchone():
         return None, None
     done = (config.done_ping() and rep["status"] in templates.DONE_PING
             and _done_ping_due(con, r["ticket_id"], r["report_id"], rep["created_at"]))

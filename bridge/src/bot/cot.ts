@@ -1,6 +1,7 @@
 import type { AgentEvent } from '../agent/types';
 import type { CotMessagesMode, TenantBrand } from '../config/schema';
 import { log } from '../core/logger';
+import { toolHeaderText } from '../card/tool-render';
 import type { RunState } from '../card/run-state';
 
 const ENDPOINTS: Record<TenantBrand, string> = {
@@ -404,47 +405,7 @@ export function cotBriefToolTitle(
   input: unknown,
   status: 'running' | 'done' | 'error' = 'running',
 ): string {
-  const icon = status === 'done' ? '✅' : status === 'error' ? '❌' : '⏳';
-  const summary = cotToolSummary(name, input);
-  return summary ? `${icon} ${name} — ${summary}` : `${icon} ${name}`;
-}
-
-/** 过程消息标题里的摘要：工具名后面跟一截输入，让人知道在动什么。 */
-function cotToolSummary(name: string, input: unknown): string {
-  if (!input || typeof input !== 'object') return '';
-  const rec = input as Record<string, unknown>;
-  const pick = (k: string, max = 80): string => {
-    const v = rec[k];
-    if (typeof v !== 'string') return '';
-    const one = v.replace(/\s+/g, ' ').trim();
-    return one.length > max ? `${one.slice(0, max)}…` : one;
-  };
-  switch (name) {
-    case 'Bash':
-    case 'command_execution':
-      return pick('command');
-    case 'Read':
-    case 'Edit':
-    case 'Write':
-    case 'NotebookEdit':
-      return pick('file_path');
-    case 'Grep': {
-      const pat = pick('pattern', 40);
-      const where = pick('path', 30);
-      return where ? `${pat} in ${where}` : pat;
-    }
-    case 'Glob':
-      return pick('pattern', 40);
-    case 'WebFetch':
-      return pick('url');
-    case 'WebSearch':
-      return pick('query', 60);
-    case 'Agent':
-    case 'Task':
-      return pick('description') || pick('subagent_type');
-    default:
-      return pick('command') || pick('file_path') || pick('path') || pick('query');
-  }
+  return toolHeaderText({ id: 'cot-tool', name, input, status }).replace(/\*\*/g, '');
 }
 
 function cotToolIcon(name: string): string {
