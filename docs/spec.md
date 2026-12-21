@@ -734,6 +734,8 @@ ticketd 读 bridge 日志、控制台校验 ticketd 的心跳，以前两边各�
 - `release.py release`：tag 里有 `bridge/` 时必须给 `--bridge`，`BRIDGE.json` 的 `commit` 必须等于这个 tag 的 `bridge/` 树对象号；更早的 tag 照旧按它的锁文件核对（重打老版本用）。`bridge/` 源码不进发版包（包里只有构建好的 `vendor/bridge/`）。
 - 实测：从 `bridge/` 构建出的 `dist/` 和 `node_modules/` 与 0.3.13 发出去的逐字节相同（只有 `README.md` 多了标注、`BRIDGE.json` 换了标识）；bridge 的 837 个测试在沙箱里 825 个通过，12 个是 UI 服务要在本机监听端口（沙箱禁止）。
 
+**调整：bridge 的 Markdown 进度卡（2026-12-21）**。飞书流式卡片约 10 分钟后可能停止显示更新。为避免重装 SDK 时丢失换卡逻辑，bridge 自行管理 CardKit 实体卡。在有内容更新时检查卡龄，满 9 分钟关流式，满 9 分半先尝试把完整进度写入旧卡，再用同一份内容发新卡。换卡失败留到下一次更新重试。等待首张卡的回执时继续处理 agent 事件，回执到达后补最新快照。后续更新每 400ms 合并一次，只渲染最新状态。末帧正文与关闭流式合并写入。Codex 有独立 final_text 时立即发送答案，进度卡后台收尾，尚未发出的卡取消发送。答案在进度正文中时，写入成功不再另发。若建卡失败、宽限期结束仍无首张卡回执、末帧正文写入失败或超过单元素长度，改用普通 Markdown 补发。已收到首卡回执但末帧超时，先释放队列，后台等写入结果，确认正文缺失才补发。已放弃或最终为空的进度卡按本轮全部消息 ID 撤回。只产生最终答案时不开进度卡。此调整不涉及 ticketd 的工单状态卡。
+
 **空闲换新**（`ticketd/bridgeidle.py`，守护进程主循环每拍调 `Lane.tick`）
 - 节奏：每 5 分钟看一次（和控制台心跳同一节奏），只读文件、不发请求；真正的重启在后台线程里做，调的就是 `bridge.restart(if_stale=True, how="idle")`（同样的 `ensure_runtime`、切链接、90 秒在线确认、连不上切回并私信主用户）。
 - 什么时候换（`bridgeidle.due`）：`TICKETD_BRIDGE_IDLE_MINUTES`（默认 15，0 = 关掉）大于 0；调度器没有在装 Larkyard 更新（`update_hold`）；bridge 服务是 Larkyard 写的；Larkyard 不在试用期；有要换的东西——当前版本带的 bridge 和在用的不同、服务文件缺现在模板的环境（`service_outdated`，目前是 `LARKYARD_TICKET_BIN`）、或上次换到一半（见下）；同一个目标上次空闲换新失败还不到 24 小时的不再试（每天的窗口照旧）；bridge 空闲。

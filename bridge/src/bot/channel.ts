@@ -21,6 +21,7 @@ import { withSignedCommandCards } from '../card/command-signing';
 import { CALLBACK_KEY_VERSION, loadOrCreateCallbackKey } from '../card/callback-key';
 import { CallbackNonceStore } from '../card/callback-store';
 import { renderCard } from '../card/run-renderer';
+import { STREAM_THROTTLE_MS, StreamSession } from '../card/stream-lifetime';
 import {
   finalizeIfRunning,
   initialState,
@@ -274,7 +275,7 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
     // the normalizer drops (e.g. action.form_value on CardKit 2.0 form submits).
     includeRawEvent: true,
     outbound: {
-      streamThrottleMs: 400,
+      streamThrottleMs: STREAM_THROTTLE_MS,
     },
     // SDK 1.65.0-alpha.3+ knobs.
     wsConfig: {
@@ -1317,67 +1318,85 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
         });
       }
     } else if (replyMode === 'markdown') {
-      let latestState: RunState = initialState;
-      let producerStarted = false;
-      let markdownCtrl: { setContent(markdown: string): Promise<void> } | undefined;
-      const progress = createLazyProgressStream(scope, replyMode, () =>
-        channel.stream(
-          chatId,
-          {
-            markdown: async (ctrl) => {
-              producerStarted = true;
-              if (progress.abandoned()) return;
-              markdownCtrl = ctrl;
-              await ctrl.setContent(renderText(filterForPrefs(latestState)));
-              await renderDone;
-            },
-          },
-          sendOpts,
-        ),
+      let latestState = initialState;
+      const renderLatest = () => renderText(filterForPrefs(latestState));
+      let abandoned = false;
+      const session = new StreamSession(channel, chatId, sendOpts, { abandoned: () => abandoned });
+      let opening: Promise<void> | undefined;
+      const codex = controls.profileConfig.agentKind === 'codex';
+      const recall = () => Promise.all(
+        session.messageIds().map((id) => recallProgressCard(channel, id, scope)),
       );
-      const renderDone = processAgentStream(
-        handle,
-        eventStream,
-        scope,
-        idleTimeoutMs,
-        recordSession,
-        async (state) => {
-          latestState = state;
-          if (shouldOpenProgressStream(filterForPrefs(state))) progress.ensureOpen();
-          if (markdownCtrl) {
-            await markdownCtrl.setContent(renderText(filterForPrefs(state)));
-          }
-        },
-      );
+      const onError = (err: unknown) => log.fail('stream', err, { mode: replyMode, scope });
+
       try {
-        await awaitRenderAwareStream({
-          mode: replyMode,
-          progress,
-          renderDone,
-          producerStarted: () => producerStarted,
-          fallback: async (state) => {
-            if (controls.profileConfig.agentKind === 'codex') return;
-            const body = renderText(filterForPrefs(state));
-            if (body.trim()) {
-              await channel.send(chatId, { markdown: body }, sendOpts);
-            }
-          },
+        await processAgentStream(handle, eventStream, scope, idleTimeoutMs, recordSession, async (state) => {
+          latestState = state;
+          if (opening) {
+            if (session.messageId && state.terminal === 'running') session.schedule(renderLatest);
+          } else if (shouldOpenProgressStream(filterForPrefs(state))) {
+            log.info('outbound', 'progress-stream-open', { scope, mode: replyMode });
+            opening = session.update(renderLatest()).then(
+              () => {
+                // 回执前积累的进度不必等下一个 agent 事件才显示。
+                if (latestState !== state && latestState.terminal === 'running' && !abandoned) {
+                  session.schedule(renderLatest);
+                }
+              },
+              (err) => log.fail('stream', err, {
+                mode: replyMode, step: abandoned ? 'stream-terminal-late' : 'stream',
+              }),
+            );
+          }
         });
       } catch (err) {
-        if (controls.profileConfig.agentKind !== 'codex') throw err;
-        log.fail('stream', err, { mode: replyMode, step: 'progress-stream' });
+        if (!codex) throw err;
+        onError(err);
       }
-      await recallIfEmptyStreamedReply(channel, progress, filterForPrefs(latestState), scope);
-      if (controls.profileConfig.agentKind === 'codex') {
-        await sendFinalReply({
-          channel,
-          chatId,
-          scope,
-          state: finalReplyState(progress, filterForPrefs(latestState)),
-          replyMode,
-          sendOpts,
-          cardRenderOptions,
+
+      const visible = filterForPrefs(latestState);
+      const deliver = () => sendFinalReply({
+        channel, chatId, scope, replyMode, sendOpts, cardRenderOptions,
+        state: codex ? finalAnswerOnlyState(visible) : visible,
+      });
+      if (!opening) return await deliver();
+
+      const independent = codex && !!visible.finalText;
+      const body = renderText(visible);
+      const finish = async () => {
+        await opening;
+        if (!session.messageId || abandoned) return false;
+        // 建卡期间可能已经收到末帧。用最新状态直接收尾，不等下一次节流。
+        return session.finish(body);
+      };
+
+      const complete = async (written: boolean) => {
+        if (!written && !independent) await deliver();
+        if (!written || !body.trim()) await recall();
+      };
+
+      if (independent) {
+        // 独立答案无需等待进度卡。未发出的卡不再发，迟到的回执只用于撤回。
+        abandoned = !session.messageId;
+        void finish().then(complete).catch(onError);
+        await deliver();
+      } else {
+        // 正文即答案，只有确定未写入才补发。已发出的卡慢写时让队列先继续。
+        const result = finish();
+        let timer: ReturnType<typeof setTimeout>;
+        const timeout = new Promise<undefined>((resolve) => {
+          timer = setTimeout(() => resolve(undefined), streamTerminalGraceMs());
         });
+        const written = await Promise.race([result, timeout]).finally(() => clearTimeout(timer));
+        if (written !== undefined) {
+          await complete(written);
+        } else if (session.messageId) {
+          void result.then(complete).catch(onError);
+        } else {
+          abandoned = true;
+          await deliver();
+          void result.then(recall).catch(onError);
+        }
       }
     } else {
       // text mode: drain the agent stream without sending anything during
@@ -1550,7 +1569,10 @@ async function recallStreamedMessage(
   scope: string,
 ): Promise<void> {
   const messageId = (streamResult as { messageId?: string } | undefined)?.messageId;
-  if (!messageId) return;
+  if (messageId) await recallProgressCard(channel, messageId, scope);
+}
+
+async function recallProgressCard(channel: LarkChannel, messageId: string, scope: string): Promise<void> {
   try {
     await channel.recallMessage(messageId);
     log.info('outbound', 'recall-empty', { scope, messageId });
