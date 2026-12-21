@@ -275,9 +275,11 @@ class MediaPoolTest(_Base):
         self.outbox.upload_image = lambda p: (True, "img", False)
         a = self.image_ticket()
         self.lane(workers=1).ensure()
-        self.until(lambda: self.ready(a), msg="出错后没有再试")
+        # prepare 先提交数据库，任务线程随后才释放占用。
+        rid = self.row(a)["id"]
+        self.until(lambda: self.ready(a) and not self.outbox._claimed_now(rid),
+                   msg="出错后没有重试完成并释放占用")
         self.assertIn("boom", self.alerts())
-        self.assertFalse(self.outbox._claimed_now(self.row(a)["id"]))
 
 
 class MediaConfigTest(_Base):
