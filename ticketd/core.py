@@ -580,7 +580,15 @@ def _drop_claimed(dfd: int, claimed: str, name: str) -> None:
 
 
 def _prior_run(con: sqlite3.Connection, ticket_id: str, run_id: int, run: dict) -> Optional[dict]:
-    """只做提示、不改批准流程：脚本内容和之前批准过的某份逐字节一致（任何工单），或本单批准过同名脚本但内容变了。"""
+    """和之前批准过的脚本比对。本单自己批过内容逐字节相同的，返回 kind=auto：调用方直接标成已批准，不再问用户
+    （同一张单里同一段脚本反复批是用户抱怨最多的一类，T0091 一张单为同一个截图脚本批了 4 次）。
+    别的单批过相同内容的仍只做提示（kind=same）：别的单批的是别的事，不替这张单做主。
+    本单批过同名脚本但内容变了的，提示看完再批（kind=changed）。"""
+    own = con.execute("SELECT id, approved_at FROM runs WHERE ticket_id=? AND script=? AND approved_at IS NOT NULL"
+                      " AND id<>? ORDER BY approved_at DESC, id DESC LIMIT 1",
+                      (ticket_id, run["script"], run_id)).fetchone()
+    if own:
+        return {"kind": "auto", "id": own["id"], "ticket_id": ticket_id, "approved_at": own["approved_at"]}
     same = con.execute("SELECT id, ticket_id, approved_at FROM runs WHERE script=? AND approved_at IS NOT NULL"
                        " AND id<>? ORDER BY approved_at DESC, id DESC LIMIT 1", (run["script"], run_id)).fetchone()
     if same:
@@ -625,7 +633,15 @@ def _add_report(con, ticket_id, status, summary, arts, ask, run) -> None:
         if run is not None:
             run_id = con.execute("INSERT INTO runs(ticket_id, report_id, path, script, created_at) VALUES(?,?,?,?,?)",
                                  (ticket_id, rid, run["path"], run["script"], now)).lastrowid
-            run = dict(run, id=run_id, timeout=config.run_timeout(), prior=_prior_run(con, ticket_id, run_id, run))
+            prior = _prior_run(con, ticket_id, run_id, run)
+            # 本单之前批准过内容逐字节相同的脚本：直接执行，不再问一次。内容变了、或只是别的单批过的，仍待批准。
+            # 工单不在 idle / failed（还在跑、暂停着）时不自动批：和 ticket approve 的状态检查一致，留着等用户。
+            if prior and prior["kind"] == "auto" and t["state"] in ("idle", "failed"):
+                con.execute("UPDATE runs SET status='approved', approved_at=? WHERE id=?", (now, run_id))
+                con.execute("INSERT INTO events(ticket_id, kind, detail, created_at) VALUES(?,?,?,?)",
+                            (ticket_id, "run_approved", "R%d 与本单 R%d 内容一致，自动批准" % (run_id, prior["id"]), now))
+                touch(con, ticket_id, retry_at=0, auto_halted=0)
+            run = dict(run, id=run_id, timeout=config.run_timeout(), prior=prior)
             con.execute("INSERT INTO events(ticket_id, kind, detail, created_at) VALUES(?,?,?,?)",
                         (ticket_id, "run_requested", "R%d %s" % (run_id, run["path"]), now))
         msg = templates.report_message(ticket_id, status, summary, arts, ask, run)

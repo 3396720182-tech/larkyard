@@ -536,42 +536,28 @@ class CompactTest(TicketdTestCase):
         self.assertNotIn("上一轮因网络", calls[3]["card"])  # 压缩轮的重试不往真正的输入里塞「上一轮中断」
         self.assertIn("再改一下", calls[3]["card"])
 
-    def test_balance_during_compaction_waits_instead_of_running_big_context(self):  # 审查 A
-        os.environ.update({"TICKETD_OUTAGE_RETRY_HOURS": "24", "TICKETD_OUTAGE_RETRY_EVERY": "3600"})
+    def test_balance_during_compaction_stops_until_user_continues(self):  # T0173：账户级故障不再每 15 分钟空跑
         os.environ["FAKE_CTX"] = "200000"
         tid = self.new_ticket()
         self.wait(lambda: self.idle(tid), self.sched)
         os.environ["FAKE_COMPACT_FAIL"] = "Failed to authenticate. API Error: 403 insufficient balance"
         self.core.send_followup(self.con, tid, "om_2", "再改一下 [[fake:ready]]")
-        self.wait(lambda: self.core.get(self.con, tid)["outage_since"] is not None and self.idle(tid), self.sched)
+        self.wait(lambda: self.core.last_report(self.con, tid)["status"] == "waiting" and self.idle(tid), self.sched)
         t = self.core.get(self.con, tid)
-        self.assertEqual(t["ctx_tokens"], 200110)  # 保留：恢复后先压缩，再续做
+        self.assertEqual(t["ctx_tokens"], 200110)  # 保留：用户回复「继续」后先压缩，再续做
+        self.assertEqual(t["auto_halted"], 1)      # 不再自动调度
+        self.assertEqual(t["retry_at"], 0)          # 不排下一次重试
+        self.assertIsNone(t["outage_since"])
         self.assertEqual(self.outcomes(tid), ["ready", "compact_failed"])
-        self.assertEqual(self.core.last_report(self.con, tid)["status"], "waiting")
-        self.assertEqual(self.con.execute("SELECT COUNT(*) FROM inputs WHERE ticket_id=? AND status='pending'",
-                                          (tid,)).fetchone()[0], 1)  # 追问还没投递
-
-    def test_compaction_outage_expiry_stops_auto_retry(self):  # 外部评测 P1
-        os.environ.update({"TICKETD_OUTAGE_RETRY_HOURS": "1", "TICKETD_OUTAGE_RETRY_EVERY": "3600"})
-        os.environ["FAKE_CTX"] = "200000"
-        tid = self.new_ticket()
-        self.wait(lambda: self.idle(tid), self.sched)
-        os.environ["FAKE_COMPACT_FAIL"] = "Failed to authenticate. API Error: 403 insufficient balance"
-        self.core.send_followup(self.con, tid, "om_2", "再改一下 [[fake:ready]]")
-        self.wait(lambda: self.core.get(self.con, tid)["outage_since"] is not None and self.idle(tid), self.sched)
-        self.con.execute("UPDATE tickets SET retry_at=0, outage_since=? WHERE id=?", (time.time() - 7200, tid))
-        self.wait(lambda: self.core.get(self.con, tid)["state"] == "failed" and tid not in self.sched.running,
-                  self.sched)
+        rep = self.core.last_report(self.con, tid)
+        self.assertIn("余额不足", rep["summary"])
+        self.assertIn("继续", rep["ask"])
         n = len(self.argv_log(tid))
         for _ in range(5):
             self.sched.tick()
         self.assertEqual(len(self.argv_log(tid)), n)  # 不再一拍接一拍地重试压缩
-        t = self.core.get(self.con, tid)
-        self.assertEqual(t["auto_halted"], 1)
-        self.assertEqual(t["ctx_tokens"], 200110)
-        pending = [r["text"] for r in self.con.execute(
-            "SELECT text FROM inputs WHERE ticket_id=? AND status='pending'", (tid,))]
-        self.assertEqual(pending, ["再改一下 [[fake:ready]]"])  # 原追问保留
+        self.assertEqual(self.con.execute("SELECT COUNT(*) FROM inputs WHERE ticket_id=? AND status='pending'",
+                                          (tid,)).fetchone()[0], 1)  # 追问还没投递
         # 用户充值后回复「继续」：先压缩，再把原追问和「继续」一起投递
         del os.environ["FAKE_COMPACT_FAIL"]
         os.environ["FAKE_CTX"] = "30000"
@@ -582,6 +568,37 @@ class CompactTest(TicketdTestCase):
         self.assertTrue(calls[-2]["argv"][-1].startswith("/compact"))
         self.assertIn("再改一下", calls[-1]["card"])
         self.assertIn("继续", calls[-1]["card"])
+
+    def test_auth_failure_during_compaction_stops_too(self):
+        """认证失败和余额不足一样：重试不会好，不进故障等待。"""
+        os.environ["FAKE_CTX"] = "200000"
+        tid = self.new_ticket()
+        self.wait(lambda: self.idle(tid), self.sched)
+        os.environ["FAKE_COMPACT_FAIL"] = "Failed to authenticate. API Error: 401 invalid api key"
+        self.core.send_followup(self.con, tid, "om_2", "再改一下 [[fake:ready]]")
+        self.wait(lambda: self.core.get(self.con, tid)["auto_halted"] == 1 and self.idle(tid), self.sched)
+        t = self.core.get(self.con, tid)
+        self.assertEqual(t["retry_at"], 0)
+        self.assertIn("认证失败", self.core.last_report(self.con, tid)["summary"])
+
+    def test_network_compaction_failure_still_retries(self):  # 临时故障维持原行为：会自己好，不拿大上下文硬续做
+        os.environ.update({"TICKETD_OUTAGE_RETRY_HOURS": "1", "TICKETD_OUTAGE_RETRY_EVERY": "3600"})
+        os.environ["FAKE_CTX"] = "200000"
+        tid = self.new_ticket()
+        self.wait(lambda: self.idle(tid), self.sched)
+        os.environ["FAKE_COMPACT_FAIL"] = "API Error: 529 overloaded"
+        self.core.send_followup(self.con, tid, "om_2", "再改一下 [[fake:ready]]")
+        self.wait(lambda: self.core.get(self.con, tid)["outage_since"] is not None and self.idle(tid), self.sched)
+        self.con.execute("UPDATE tickets SET retry_at=0, outage_since=? WHERE id=?", (time.time() - 7200, tid))
+        self.wait(lambda: self.core.get(self.con, tid)["state"] == "failed" and tid not in self.sched.running,
+                  self.sched)
+        n = len(self.argv_log(tid))
+        for _ in range(5):
+            self.sched.tick()
+        self.assertEqual(len(self.argv_log(tid)), n)  # 到时限后不再重试
+        t = self.core.get(self.con, tid)
+        self.assertEqual(t["auto_halted"], 1)
+        self.assertEqual(t["ctx_tokens"], 200110)
 
     def test_hold_during_compaction_keeps_context_and_compacts_after_release(self):  # 外部评测 P2
         os.environ["FAKE_CTX"] = "200000"
