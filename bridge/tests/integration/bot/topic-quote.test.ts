@@ -59,7 +59,8 @@ interface FakeLarkChannel {
   getChatMode(chatId: string): Promise<'group' | 'topic'>;
   getConnectionStatus(): { state: 'connected'; reconnectAttempts: number };
   send(chatId: string, content: unknown, options?: unknown): Promise<{ messageId: string }>;
-  stream(chatId: string, input: unknown, options?: unknown): Promise<{ messageId: string }>;
+  createCard(): Promise<{ cardId: string }>;
+  updateCardById(): Promise<void>;
 }
 
 const cleanups: Array<() => Promise<void>> = [];
@@ -604,16 +605,16 @@ function createFakeLarkChannel(options: {
       return { state: 'connected', reconnectAttempts: 0 };
     },
     async send(chatId, content, options) {
+      if (content && typeof content === 'object' && 'cardId' in content) {
+        streams.push({ chatId, options });
+      }
       sent.push({ chatId, content, options });
       return { messageId: `om_sent_${sent.length}` };
     },
-    async stream(chatId, input, options) {
-      streams.push({ chatId, options });
-      if (isMarkdownStreamInput(input)) {
-        await input.markdown({ setContent: async () => {} });
-      }
-      return { messageId: `om_stream_${streams.length}` };
+    async createCard() {
+      return { cardId: `card_${streams.length + 1}` };
     },
+    async updateCardById() {},
     recallMessage: vi.fn(async () => {}),
   };
 }
@@ -665,14 +666,6 @@ function message(input: {
     replyToMessageId: input.parentId,
     createTime: 1760000001000,
   } as unknown as NormalizedMessage;
-}
-
-interface MarkdownStreamInput {
-  markdown(ctrl: { setContent(markdown: string): Promise<void> }): Promise<void> | void;
-}
-
-function isMarkdownStreamInput(input: unknown): input is MarkdownStreamInput {
-  return Boolean(input && typeof input === 'object' && 'markdown' in input);
 }
 
 async function waitFor(predicate: () => boolean, timeoutMs = 1500): Promise<void> {

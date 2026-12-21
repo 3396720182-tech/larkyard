@@ -64,6 +64,9 @@ interface FakeLarkChannel {
   getChatMode(chatId: string): Promise<'group' | 'topic'>;
   getConnectionStatus(): { state: 'connected'; reconnectAttempts: number };
   send(chatId: string, content: unknown, options?: unknown): Promise<{ messageId: string }>;
+  createCard(card: object): Promise<{ cardId: string }>;
+  updateCardById(cardId: string, card: object, sequence: number): Promise<void>;
+  recallMessage: ReturnType<typeof vi.fn>;
   stream(chatId: string, input: unknown, options?: unknown): Promise<void>;
   addReaction(messageId: string, emojiType: string): Promise<string>;
   removeReaction(messageId: string, reactionId: string): Promise<void>;
@@ -124,12 +127,10 @@ describe('markdown stream startup failures', () => {
     await waitFor(() => h.channel.rawClient.im.v1.messageReaction.delete.mock.calls.length > 0);
   });
 
-  it('logs stream failures that arrive after terminal grace expires', async () => {
-    const streamFailure = deferred<void>();
-    let streamProducerStarted = false;
+  it('建卡超过宽限期才失败时记一条迟到的错误', async () => {
+    const gate = deferred<{ cardId: string }>();
+    const fail = vi.spyOn(log, 'fail').mockImplementation(() => {});
     const h = await createHarness({
-      // The first run has to stream something, or no progress stream is opened
-      // at all and there is no late failure to log.
       events: [
         [
           { type: 'text', delta: 'progress update' },
@@ -141,22 +142,11 @@ describe('markdown stream startup failures', () => {
         ],
         [{ type: 'done', terminationReason: 'normal' }],
       ],
-      stream: async (_chatId, input) => {
-        const producer = (input as {
-          markdown?: (ctrl: { setContent(markdown: string): Promise<void> }) => Promise<void>;
-        }).markdown;
-        if (producer) {
-          streamProducerStarted = true;
-          void producer({ setContent: vi.fn(async () => {}) });
-        }
-        await streamFailure.promise;
-      },
+      createCard: () => gate.promise,
     });
-    const fail = vi.spyOn(log, 'fail').mockImplementation(() => {});
     await startTestBridge(h);
 
     await h.channel.handlers.message?.(message('om_first', 'first'));
-    await waitFor(() => streamProducerStarted);
     await waitFor(
       () => h.channel.rawClient.im.v1.messageReaction.delete.mock.calls.length > 0,
       4500,
@@ -165,7 +155,7 @@ describe('markdown stream startup failures', () => {
     await h.channel.handlers.message?.(message('om_second', 'second'));
     await waitFor(() => h.agent.runOptions.length === 2);
 
-    streamFailure.reject(new Error('late stream failed'));
+    gate.reject(new Error('late stream failed'));
 
     await waitFor(() =>
       fail.mock.calls.some((call) =>
@@ -177,190 +167,348 @@ describe('markdown stream startup failures', () => {
     );
   }, 10_000);
 
-  it('sends one dedicated non-streaming final reply after progress completes', async () => {
-    const visibleProgress: string[] = [];
+  it('sends one dedicated non-streaming final reply alongside progress', async () => {
+    const progress: string[] = [];
     const h = await createHarness({
       events: [
         { type: 'text', delta: 'progress update' },
         { type: 'final_text', content: 'FINAL_SENTINEL' },
         { type: 'done', terminationReason: 'normal' },
       ],
-      stream: async (_chatId, input) => {
-        const producer = (input as {
-          markdown?: (ctrl: { setContent(markdown: string): Promise<void> }) => Promise<void>;
-        }).markdown;
-        await producer?.({
-          setContent: vi.fn(async (markdown: string) => {
-            visibleProgress.push(markdown);
-          }),
-        });
+      updateCardById: async (_cardId, card) => {
+        progress.push(JSON.stringify(card));
       },
     });
     await startTestBridge(h);
 
     await h.channel.handlers.message?.(message('om_final', 'run'));
-    await waitFor(() => h.channel.sent.length === 1);
+    await waitFor(() => h.channel.sent.some((s) => JSON.stringify(s.content).includes('FINAL_SENTINEL')));
 
-    expect(visibleProgress.some((markdown) => markdown.includes('progress update'))).toBe(true);
-    expect(h.channel.sent).toHaveLength(1);
-    expect(lastMarkdown(h.channel)).toContain('FINAL_SENTINEL');
-    expect(h.channel.sent[0]?.options).toMatchObject({ replyTo: 'om_final' });
+    expect(progress.some((card) => card.includes('progress update'))).toBe(true);
+    const finals = h.channel.sent.filter((s) => !JSON.stringify(s.content).includes('cardId'));
+    expect(finals).toHaveLength(1);
+    expect(JSON.stringify(finals[0]?.content)).toContain('FINAL_SENTINEL');
+    expect(finals[0]?.options).toMatchObject({ replyTo: 'om_final' });
   });
 
+  it('建卡期间积累的内容在回执后更新，无需等下个事件', async () => {
+    const gate = deferred<{ cardId: string }>();
+    const paused = deferred<void>();
+    const end = deferred<void>();
+    const updates: string[] = [];
+    const h = await createHarness({
+      createCard: () => gate.promise,
+      updateCardById: async (_, card) => { updates.push(JSON.stringify(card)); },
+    });
+    async function* events(): AsyncGenerator<AgentEvent> {
+      yield { type: 'text', delta: 'FIRST' };
+      yield { type: 'text', delta: '_NEXT' };
+      paused.resolve();
+      await end.promise;
+      yield { type: 'done', terminationReason: 'normal' };
+    }
+    const run = h.agent.run.bind(h.agent);
+    vi.spyOn(h.agent, 'run').mockImplementation((opts) =>
+      Object.assign(run(opts), { events: events() }),
+    );
+    await startTestBridge(h);
+    await h.channel.handlers.message?.(message('om_paused', 'run'));
+    await paused.promise;
+    gate.resolve({ cardId: 'card_paused' });
+    await waitFor(() => updates.some((card) => card.includes('FIRST_NEXT')));
+    end.resolve();
+    await waitFor(() => h.channel.rawClient.im.v1.messageReaction.delete.mock.calls.length > 0);
+    expect(h.channel.sent).toHaveLength(1);
+  });
+
+  it('独立答案不等待建卡，迟到的卡不再发送', async () => {
+    const gate = deferred<{ cardId: string }>();
+    const h = await createHarness({
+      events: [
+        { type: 'text', delta: 'progress' },
+        { type: 'final_text', content: 'DIRECT_ANSWER' },
+        { type: 'done', terminationReason: 'normal' },
+      ],
+      createCard: () => gate.promise,
+    });
+    await startTestBridge(h);
+    await h.channel.handlers.message?.(message('om_slow_create', 'run'));
+    await waitFor(() => h.channel.sent.length === 1, 2000);
+    gate.resolve({ cardId: 'card_late' });
+    await waitFor(() => h.channel.rawClient.im.v1.messageReaction.delete.mock.calls.length > 0);
+    expect(h.channel.sent.map((s) => s.content)).toEqual([{ markdown: 'DIRECT_ANSWER' }]);
+  });
+
+  it('独立答案和队列清理不等进度卡末帧回执', async () => {
+    const gate = deferred<void>();
+    const write = vi.fn(() => gate.promise);
+    const h = await createHarness({
+      events: [
+        { type: 'text', delta: 'progress' },
+        { type: 'final_text', content: 'DIRECT_ANSWER' },
+        { type: 'done', terminationReason: 'normal' },
+      ],
+      updateCardById: write,
+    });
+    await startTestBridge(h);
+    await h.channel.handlers.message?.(message('om_slow_write', 'run'));
+    await waitFor(() => h.channel.rawClient.im.v1.messageReaction.delete.mock.calls.length > 0, 2000);
+    expect(write).toHaveBeenCalledTimes(1);
+    expect(lastMarkdown(h.channel)).toBe('DIRECT_ANSWER');
+    gate.resolve();
+  });
+
+  it('正文末帧在宽限期之后失败，确认失败后只补发一次', async () => {
+    const gate = deferred<void>();
+    const h = await createHarness({
+      events: [
+        { type: 'text', delta: 'FIRST' },
+        { type: 'text', delta: '_LAST' },
+        { type: 'done', terminationReason: 'normal' },
+      ],
+      updateCardById: () => gate.promise,
+    });
+    await startTestBridge(h);
+    await h.channel.handlers.message?.(message('om_slow_body', 'run'));
+    await waitFor(() => h.channel.rawClient.im.v1.messageReaction.delete.mock.calls.length > 0, 5000);
+    expect(h.channel.sent).toHaveLength(1);
+    gate.reject(new Error('late write failure'));
+    await waitFor(() => h.channel.recallMessage.mock.calls.length > 0);
+    expect(h.channel.sent.map((s) => s.content)).toEqual([
+      { cardId: 'card_1' }, { markdown: 'FIRST_LAST' },
+    ]);
+  }, 10000);
+
   it('opens no progress stream for a final-only round', async () => {
-    // The regression this guards: Codex answering without any commentary. The
-    // SDK sends its streaming card as soon as `stream()` is called and finishes
-    // an empty one with "(no content)", so the user saw that placeholder for a
-    // few seconds, watched it get recalled, and only then got the answer.
-    const streamCalls: unknown[] = [];
+    // Codex 只给最终答案时不该先发一张进度卡：以前 SDK 一调用 stream() 就发一张
+    // 空卡，用户先看到「(no content)」，过几秒被撤回，然后才看到答案。
+    let cards = 0;
     const h = await createHarness({
       events: [
         { type: 'final_text', content: 'FINAL_ONLY_SENTINEL' },
         { type: 'done', terminationReason: 'normal' },
       ],
-      stream: async (_chatId, input) => {
-        streamCalls.push(input);
+      createCard: async () => {
+        cards += 1;
+        return { cardId: 'card_unexpected' };
       },
     });
     await startTestBridge(h);
 
     await h.channel.handlers.message?.(message('om_final_only', 'run'));
     await waitFor(() => h.channel.sent.length === 1);
-    // give a stray stream / recall a chance to fire before asserting
     await new Promise((resolve) => setTimeout(resolve, 80));
 
-    expect(streamCalls).toHaveLength(0);
+    expect(cards).toBe(0);
     expect(h.channel.sent).toHaveLength(1);
     expect(lastMarkdown(h.channel)).toContain('FINAL_ONLY_SENTINEL');
   });
 
   it('does not repeat streamed text as the final reply when Codex held nothing back', async () => {
-    // Codex only reserves its *last* message as `final_text`; an abnormal turn
-    // end (turn.failed, or the process dying before turn.completed) flushes it
-    // as a text block instead. Those blocks are already on screen, so the
-    // dedicated final reply must not post the same words a second time.
-    const visibleProgress: string[] = [];
+    // Codex 只把最后一条留成 final_text；异常结束时答案落在普通文本块里，
+    // 进度卡已经显示过，最终回复不能再发一遍同样的文字。
+    const progress: string[] = [];
     const h = await createHarness({
       events: [
         { type: 'text', delta: '这是答案' },
         { type: 'done', terminationReason: 'normal' },
       ],
-      stream: async (_chatId, input) => {
-        const producer = (input as {
-          markdown?: (ctrl: { setContent(markdown: string): Promise<void> }) => Promise<void>;
-        }).markdown;
-        await producer?.({
-          setContent: vi.fn(async (markdown: string) => {
-            visibleProgress.push(markdown);
-          }),
-        });
+      updateCardById: async (_cardId, card) => {
+        progress.push(JSON.stringify(card));
       },
     });
     await startTestBridge(h);
 
     await h.channel.handlers.message?.(message('om_no_final', 'run'));
-    await waitFor(() => visibleProgress.some((markdown) => markdown.includes('这是答案')));
-    // give a (duplicate) final reply a chance to fire before asserting
+    await waitFor(() => progress.some((card) => card.includes('这是答案')));
     await new Promise((resolve) => setTimeout(resolve, 80));
 
-    expect(h.channel.sent).toHaveLength(0);
+    expect(h.channel.sent.filter((s) => !JSON.stringify(s.content).includes('cardId'))).toHaveLength(0);
   });
 
-  it('waits for a slow-opening progress stream instead of replying alongside it', async () => {
-    // Opening a streaming card costs two API round trips. When the run finishes
-    // first, replying right away duplicates the answer verbatim — once as text,
-    // once as the card that lands a moment later.
-    const visibleProgress: string[] = [];
+  it('建卡赶在宽限期结束前完成时不重复发', async () => {
+    // 建卡要两次飞书往返。回复先结束时不能马上另发一条，否则答案会出现两遍。
+    const seen: string[] = [];
     const h = await createHarness({
       agentKind: 'claude',
       events: [
-        { type: 'text', delta: 'ANSWER_ONCE' },
+        { type: 'text', delta: 'ANSWER_' },
+        { type: 'text', delta: 'ONCE' },
         { type: 'done', terminationReason: 'normal' },
       ],
-      stream: async (_chatId, input) => {
-        const producer = (input as {
-          markdown?: (ctrl: { setContent(markdown: string): Promise<void> }) => Promise<void>;
-        }).markdown;
+      createCard: async () => {
         await new Promise((resolve) => setTimeout(resolve, 200));
-        await producer?.({
-          setContent: vi.fn(async (markdown: string) => {
-            visibleProgress.push(markdown);
-          }),
-        });
+        return { cardId: 'card_slow' };
+      },
+      updateCardById: async (_cardId, card) => {
+        seen.push(JSON.stringify(card));
       },
     });
     await startTestBridge(h);
 
     await h.channel.handlers.message?.(message('om_slow_stream', 'run'));
-    await waitFor(() => visibleProgress.some((markdown) => markdown.includes('ANSWER_ONCE')));
+    await waitFor(() => seen.some((card) => card.includes('ANSWER_ONCE')));
+    expect(h.channel.sent).toHaveLength(1);
+    expect(h.channel.sent[0]?.content).toEqual({ cardId: 'card_slow' });
     await new Promise((resolve) => setTimeout(resolve, 80));
 
-    expect(h.channel.sent).toHaveLength(0);
+    expect(h.channel.sent.filter((s) => !JSON.stringify(s.content).includes('cardId'))).toHaveLength(0);
   });
 
-  it('renders nothing in a progress stream it already gave up on', async () => {
-    // If the stream is still not producing after the grace window we do reply
-    // without it — but the stream must then stay empty, or the answer shows up
-    // twice as soon as it catches up.
-    const gate = deferred<void>();
-    const setContent = vi.fn(async () => {});
+  it('放弃进度卡后不再把答案写进卡片', async () => {
+    // 建卡超过宽限期还没完成就放弃，改发一条普通消息；之后卡片即使建成，
+    // 也不能再把答案写进去，否则用户看到两遍。
+    const gate = deferred<{ cardId: string }>();
+    const updates: string[] = [];
     const h = await createHarness({
       agentKind: 'claude',
       events: [
         { type: 'text', delta: 'ANSWER_ONCE' },
         { type: 'done', terminationReason: 'normal' },
       ],
-      stream: async (_chatId, input) => {
-        const producer = (input as {
-          markdown?: (ctrl: { setContent(markdown: string): Promise<void> }) => Promise<void>;
-        }).markdown;
-        await gate.promise;
-        await producer?.({ setContent });
+      createCard: () => gate.promise,
+      updateCardById: async (_cardId, card) => {
+        updates.push(JSON.stringify(card));
       },
     });
     await startTestBridge(h);
 
     await h.channel.handlers.message?.(message('om_stuck_stream', 'run'));
-    await waitFor(() => h.channel.sent.length === 1, 6000);
-    gate.resolve();
+    await waitFor(() => h.channel.sent.some((s) => JSON.stringify(s.content).includes('ANSWER_ONCE')), 6000);
+    gate.resolve({ cardId: 'card_late' });
     await new Promise((resolve) => setTimeout(resolve, 80));
 
-    expect(lastMarkdown(h.channel)).toContain('ANSWER_ONCE');
+    const texts = h.channel.sent.filter((s) => !JSON.stringify(s.content).includes('cardId'));
+    expect(texts).toHaveLength(1);
     expect(h.channel.sent).toHaveLength(1);
-    expect(setContent).not.toHaveBeenCalled();
+    expect(updates.some((card) => card.includes('ANSWER_ONCE'))).toBe(false);
   }, 15_000);
 
-  it('still sends the final reply when the progress stream fails at completion', async () => {
-    const fail = vi.spyOn(log, 'fail').mockImplementation(() => {});
+  it('建卡失败时只发一次 Codex 未单独保留的答案', async () => {
+    const h = await createHarness({
+      events: [
+        { type: 'text', delta: 'ANSWER' },
+        { type: 'text', delta: '_AFTER_FAILURE' },
+        { type: 'done', terminationReason: 'normal' },
+      ],
+      createCard: async () => { throw new Error('create failed'); },
+    });
+    await startTestBridge(h);
+    await h.channel.handlers.message?.(message('om_failed', 'run'));
+    await waitFor(() => h.channel.rawClient.im.v1.messageReaction.delete.mock.calls.length > 0);
+    expect(h.channel.sent).toHaveLength(1);
+    expect(lastMarkdown(h.channel)).toBe('ANSWER_AFTER_FAILURE');
+  });
+
+  it('已发出的卡片在放弃后才返回回执时后台撤回', async () => {
+    const receipt = deferred<{ messageId: string }>();
+    const h = await createHarness({
+      events: [
+        { type: 'text', delta: 'ANSWER_ONCE' },
+        { type: 'done', terminationReason: 'normal' },
+      ],
+      send: async (_, content) => 'cardId' in (content as object)
+        ? receipt.promise : { messageId: 'om_fallback' },
+    });
+    await startTestBridge(h);
+    await h.channel.handlers.message?.(message('om_late_receipt', 'run'));
+    await waitFor(() => h.channel.sent.length === 2, 6000);
+    expect(lastMarkdown(h.channel)).toBe('ANSWER_ONCE');
+    receipt.resolve({ messageId: 'om_late' });
+    await waitFor(() => h.channel.recallMessage.mock.calls.length > 0);
+    expect(h.channel.recallMessage).toHaveBeenCalledWith('om_late');
+  }, 10_000);
+
+  it('换卡后隐藏工具导致回复变空时，撤回所有进度卡', async () => {
+    const h = await createHarness();
+    const advance = deferred<void>();
+    const end = deferred<void>();
+    const now = Date.now;
+    let offset = 0;
+    vi.spyOn(Date, 'now').mockImplementation(() => now() + offset);
+    async function* events(): AsyncGenerator<AgentEvent> {
+      yield { type: 'tool_use', id: 'tool', name: 'Read', input: {} };
+      await advance.promise;
+      yield { type: 'tool_result', id: 'tool', output: 'ok', isError: false };
+      await end.promise;
+      yield { type: 'done', terminationReason: 'normal' };
+    }
+    const run = h.agent.run.bind(h.agent);
+    vi.spyOn(h.agent, 'run').mockImplementation((opts) =>
+      Object.assign(run(opts), { events: events() }),
+    );
+    await startTestBridge(h);
+    await h.channel.handlers.message?.(message('om_tools', 'run'));
+    await waitFor(() => h.channel.sent.length > 0);
+    offset = 570_000;
+    advance.resolve();
+    await waitFor(() => h.channel.sent.some((s) => JSON.stringify(s.content).includes('card_2')));
+    h.profileConfig.preferences = { ...h.profileConfig.preferences, showToolCalls: false };
+    end.resolve();
+    await waitFor(() => h.channel.rawClient.im.v1.messageReaction.delete.mock.calls.length > 0);
+    expect(h.channel.recallMessage.mock.calls).toEqual([['sent_1'], ['sent_2']]);
+  });
+
+  it('最后一帧始终写不进去时补发完整答案，再撤回残缺的卡', async () => {
+    const h = await createHarness({
+      agentKind: 'claude',
+      events: [
+        { type: 'text', delta: 'FIRST' },
+        { type: 'text', delta: '_LAST' },
+        { type: 'done', terminationReason: 'normal' },
+      ],
+      updateCardById: async () => { throw new Error('write failed'); },
+    });
+    await startTestBridge(h);
+    await h.channel.handlers.message?.(message('om_write_fail', 'run'));
+    await waitFor(() => h.channel.rawClient.im.v1.messageReaction.delete.mock.calls.length > 0);
+    expect(h.channel.sent.map((s) => s.content)).toEqual([
+      { cardId: 'card_1' },
+      { markdown: 'FIRST_LAST' },
+    ]);
+    expect(h.channel.recallMessage).toHaveBeenCalledWith('sent_1');
+  });
+
+  it('超过单元素长度的答案交给普通 Markdown 分段发送', async () => {
+    const tail = 'long line\n'.repeat(3100);
+    const updates: string[] = [];
+    const h = await createHarness({
+      events: [
+        { type: 'text', delta: 'FIRST' },
+        { type: 'text', delta: tail },
+        { type: 'done', terminationReason: 'normal' },
+      ],
+      updateCardById: async (_, card) => { updates.push(JSON.stringify(card)); },
+    });
+    await startTestBridge(h);
+    await h.channel.handlers.message?.(message('om_long', 'run'));
+    await waitFor(() => h.channel.rawClient.im.v1.messageReaction.delete.mock.calls.length > 0);
+    expect(updates.every((card) => card.length < 30_000)).toBe(true);
+    expect(lastMarkdown(h.channel)).toBe('FIRST' + tail.trimEnd());
+  });
+
+  it('进度卡更新失败时最终回复仍然发出', async () => {
+    const warn = vi.spyOn(log, 'warn').mockImplementation(() => {});
     const h = await createHarness({
       events: [
         { type: 'text', delta: 'progress update' },
         { type: 'final_text', content: 'FINAL_AFTER_STREAM_FAILURE' },
         { type: 'done', terminationReason: 'normal' },
       ],
-      stream: async (_chatId, input) => {
-        const producer = (input as {
-          markdown?: (ctrl: { setContent(markdown: string): Promise<void> }) => Promise<void>;
-        }).markdown;
-        await producer?.({ setContent: vi.fn(async () => {}) });
+      updateCardById: async () => {
         throw new Error('progress stream failed');
       },
     });
     await startTestBridge(h);
 
     await h.channel.handlers.message?.(message('om_stream_fail', 'run'));
-    await waitFor(() => h.channel.sent.length === 1);
+    await waitFor(() =>
+      h.channel.sent.some((s) => JSON.stringify(s.content).includes('FINAL_AFTER_STREAM_FAILURE')),
+    );
 
-    expect(lastMarkdown(h.channel)).toContain('FINAL_AFTER_STREAM_FAILURE');
-    expect(
-      fail.mock.calls.some(
-        (call) =>
-          call[0] === 'stream' &&
-          call[1] instanceof Error &&
-          call[1].message === 'progress stream failed' &&
-          (call[2] as { step?: string } | undefined)?.step === 'progress-stream',
-      ),
-    ).toBe(true);
+    expect(warn).toHaveBeenCalledWith('stream', 'update-failed', {
+      err: 'progress stream failed',
+    });
   });
 
   it('does not record delivery when the final send has no message receipt', async () => {
@@ -372,12 +520,6 @@ describe('markdown stream startup failures', () => {
         { type: 'done', terminationReason: 'normal' },
       ],
       send: async () => ({ messageId: '' }),
-      stream: async (_chatId, input) => {
-        const producer = (input as {
-          markdown?: (ctrl: { setContent(markdown: string): Promise<void> }) => Promise<void>;
-        }).markdown;
-        await producer?.({ setContent: vi.fn(async () => {}) });
-      },
     });
     await startTestBridge(h);
 
@@ -437,6 +579,10 @@ async function createHarness(options: {
   reactionCreate?: () => Promise<{ data: { reaction_id: string } }>;
   stream?: StreamFn;
   send?: SendFn;
+  /** markdown 模式的进度卡片走 createCard，不再走 stream()。用来模拟建卡失败。 */
+  createCard?: (card: object) => Promise<{ cardId: string }>;
+  /** 进度卡片的内容更新。 */
+  updateCardById?: (cardId: string, card: object, sequence: number) => Promise<void>;
   /** One run's events, or one array per run. */
   events?: FakeAgentEvents;
   messageReply?: 'card' | 'markdown' | 'text';
@@ -532,6 +678,8 @@ function createFakeLarkChannel(harnessOptions: {
   reactionCreate?: () => Promise<{ data: { reaction_id: string } }>;
   stream?: StreamFn;
   send?: SendFn;
+  createCard?: (card: object) => Promise<{ cardId: string }>;
+  updateCardById?: (cardId: string, card: object, sequence: number) => Promise<void>;
 } = {}): FakeLarkChannel {
   const handlers: MessageHandlerMap = {};
   const sent: FakeLarkChannel['sent'] = [];
@@ -577,6 +725,14 @@ function createFakeLarkChannel(harnessOptions: {
       sent.push({ chatId, content, options });
       if (harnessOptions.send) return harnessOptions.send(chatId, content, options);
       return { messageId: `sent_${sent.length}` };
+    },
+    recallMessage: vi.fn(async () => {}),
+    async createCard(card) {
+      if (harnessOptions.createCard) return harnessOptions.createCard(card);
+      return { cardId: `card_${sent.length + 1}` };
+    },
+    async updateCardById(cardId, card, sequence) {
+      if (harnessOptions.updateCardById) await harnessOptions.updateCardById(cardId, card, sequence);
     },
     stream: harnessOptions.stream ?? (async () => {
       await new Promise<void>(() => {});
