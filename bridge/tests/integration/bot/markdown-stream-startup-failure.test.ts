@@ -419,8 +419,18 @@ describe('markdown stream startup failures', () => {
     expect(h.channel.recallMessage).toHaveBeenCalledWith('om_late');
   }, 10_000);
 
-  it('换卡后隐藏工具导致回复变空时，撤回所有进度卡', async () => {
-    const h = await createHarness();
+  it('换卡只从旧卡移除运行状态，隐藏工具导致回复变空时撤回所有卡', async () => {
+    const created: string[] = [];
+    const frozen: string[] = [];
+    const h = await createHarness({
+      createCard: async (card) => {
+        created.push(JSON.stringify(card));
+        return { cardId: 'card_' + created.length };
+      },
+      updateCardById: async (id, card) => {
+        if (id === 'card_1') frozen.push(JSON.stringify(card));
+      },
+    });
     const advance = deferred<void>();
     const end = deferred<void>();
     const now = Date.now;
@@ -447,6 +457,9 @@ describe('markdown stream startup failures', () => {
     end.resolve();
     await waitFor(() => h.channel.rawClient.im.v1.messageReaction.delete.mock.calls.length > 0);
     expect(h.channel.recallMessage.mock.calls).toEqual([['sent_1'], ['sent_2']]);
+    expect(frozen.at(-1)).toContain('Read');
+    expect(frozen.at(-1)).not.toContain('正在');
+    expect(created[1]).toContain('正在思考');
   });
 
   it('最后一帧始终写不进去时补发完整答案，再撤回残缺的卡', async () => {

@@ -1321,7 +1321,10 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
       let latestState = initialState;
       const renderLatest = () => renderText(filterForPrefs(latestState));
       let abandoned = false;
-      const session = new StreamSession(channel, chatId, sendOpts, { abandoned: () => abandoned });
+      const session = new StreamSession(channel, chatId, sendOpts, {
+        abandoned: () => abandoned,
+        renderFrozen: () => renderText({ ...filterForPrefs(latestState), footer: null }),
+      });
       let opening: Promise<void> | undefined;
       const codex = controls.profileConfig.agentKind === 'codex';
       const recall = () => Promise.all(

@@ -90,8 +90,13 @@ export function reduce(state: RunState, evt: AgentEvent): RunState {
     }
 
     case 'tool_result': {
+      let stillRunning = false;
       const blocks = state.blocks.map((b) => {
-        if (b.kind !== 'tool' || b.tool.id !== evt.id) return b;
+        if (b.kind !== 'tool') return b;
+        if (b.tool.id !== evt.id) {
+          if (b.tool.status === 'running') stillRunning = true;
+          return b;
+        }
         return {
           ...b,
           tool: {
@@ -101,7 +106,7 @@ export function reduce(state: RunState, evt: AgentEvent): RunState {
           },
         };
       });
-      return { ...state, blocks };
+      return { ...state, blocks, footer: stillRunning ? 'tool_running' : 'thinking' };
     }
 
     case 'error': {
