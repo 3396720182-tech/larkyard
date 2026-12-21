@@ -109,7 +109,10 @@ elif args[:2] == ["drive", "+member-add"]:  # 加协作者（T0081）：FAKE_LAR
     print(json.dumps({"ok": True, "identity": "user", "data": {
         "member_id": args[args.index("--member-id") + 1], "member_type": "openchat", "member_kind": "chat",
         "perm": args[args.index("--perm") + 1]}}, indent=2))
-elif args[:3] == ["im", "images", "create"]:  # 图片上传：回 image_key
+elif args[:3] == ["im", "images", "create"]:  # 图片上传：回 image_key；FAKE_LARK_IMAGE_FAIL 时按飞书的报错拒
+    if os.environ.get("FAKE_LARK_IMAGE_FAIL"):
+        sys.stderr.write(json.dumps({"ok": False, "error": json.loads(os.environ["FAKE_LARK_IMAGE_FAIL"])}) + "\n")
+        sys.exit(1)
     print(json.dumps({"ok": True, "identity": "bot", "data": {"image_key": "img_fake_%d" % count}}, indent=2))
 elif args[:3] == ["drive", "metas", "batch_query"]:
     tok = json.loads(args[args.index("--data") + 1])["request_docs"][0]["doc_token"]
