@@ -1,6 +1,6 @@
 import { realpath, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { CommentEvent } from '@larksuite/channel';
 import type { AgentAdapter, AgentEvent, AgentRun, AgentRunOptions } from '../../../src/agent/types.js';
 import { ActiveRuns } from '../../../src/bot/active-runs.js';
@@ -94,6 +94,7 @@ describe('comment run flow', () => {
       agentTexts: ['first answer', 'second answer', 'third answer'],
       sessionIds: ['session-one', 'session-two', 'session-three'],
     });
+    const writes = vi.spyOn(h.sessions, 'set');
 
     await handleCommentMention(h.deps(event({ commentId: 'comment-1', replyId: 'reply-1' })));
     await handleCommentMention(h.deps(event({ commentId: 'comment-2', replyId: 'reply-2' })));
@@ -103,6 +104,7 @@ describe('comment run flow', () => {
     expect(h.agent.runOptions[0]?.sessionId).toBeUndefined();
     expect(h.agent.runOptions[1]?.sessionId).toBe('session-one');
     expect(h.agent.runOptions[2]?.sessionId).toBe('session-two');
+    expect(writes.mock.calls.map(([, id]) => id)).toEqual(['session-one', 'session-two', 'session-three']);
     expect(h.sessions.resumeFor(docSessionScope('doc-token'), await realpath(h.tmp.workspace))).toBe('session-three');
     expect(h.sessions.resumeFor('doc:doc-token', await realpath(h.tmp.workspace))).toBeUndefined();
   });

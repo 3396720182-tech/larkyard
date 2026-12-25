@@ -124,12 +124,11 @@ export async function routeTicketMessage(
     if ((explicit.intent === 'continue' || explicit.intent === 'approve') && done.code !== 0) return undefined;
     return outcome(explicit.ticket, CONTROL_COMMAND[explicit.intent], done);
   }
-  if (!msg.quotedId) return undefined;
+  // Grant requests always go to the bridge session, even for a ticket reply.
+  if (!msg.quotedId || isGrantRequest(msg.content)) return undefined;
   const found = await run(['lookup', '--message', msg.quotedId]);
   if (!found || found.code !== 0) return undefined;
   const ticket = found.stdout.trim();
-  // 授权 / 放开：交回 bridge 会话，由它按工作区约定执行 ticket grant（T0143）
-  if (isGrantRequest(msg.content)) return undefined;
   const intent = classifyIntent(msg.content);
   if (intent !== 'followup') {
     const cmd = CONTROL_COMMAND[intent];

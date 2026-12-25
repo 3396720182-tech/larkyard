@@ -419,6 +419,39 @@ describe('markdown stream startup failures', () => {
     expect(h.channel.recallMessage).toHaveBeenCalledWith('om_late');
   }, 10_000);
 
+  it('旧卡只冻结已送达的进度，末帧新出现的答案只进新卡', async () => {
+    const created: string[] = [];
+    const frozen: string[] = [];
+    const h = await createHarness({
+      agentKind: 'claude',
+      createCard: async (card) => ({ cardId: 'card_' + created.push(JSON.stringify(card)) }),
+      updateCardById: async (id, card) => {
+        if (id === 'card_1') frozen.push(JSON.stringify(card));
+      },
+    });
+    const end = deferred<void>();
+    async function* events(): AsyncGenerator<AgentEvent> {
+      yield { type: 'text', delta: '已送达进度' };
+      await end.promise;
+      yield { type: 'text', delta: '唯一答案' };
+      yield { type: 'done', terminationReason: 'normal' };
+    }
+    const run = h.agent.run.bind(h.agent);
+    vi.spyOn(h.agent, 'run').mockImplementation((opts) => Object.assign(run(opts), { events: events() }));
+    await startTestBridge(h);
+    await h.channel.handlers.message?.(message('om_boundary', 'run'));
+    await waitFor(() => h.channel.sent.length === 1);
+    const now = Date.now;
+    vi.spyOn(Date, 'now').mockImplementation(() => now() + 570_000);
+    end.resolve();
+    await waitFor(() => h.channel.rawClient.im.v1.messageReaction.delete.mock.calls.length > 0);
+    expect(frozen.at(-1)).toContain('已送达进度');
+    expect(frozen.at(-1)).not.toContain('正在输出');
+    expect(frozen.at(-1)).not.toContain('唯一答案');
+    expect(created[1]).toContain('唯一答案');
+    expect(h.channel.sent).toHaveLength(2);
+  });
+
   it('换卡只从旧卡移除运行状态，隐藏工具导致回复变空时撤回所有卡', async () => {
     const created: string[] = [];
     const frozen: string[] = [];
@@ -546,6 +579,25 @@ describe('markdown stream startup failures', () => {
     expect(
       info.mock.calls.some((call) => call[0] === 'outbound' && call[1] === 'sent'),
     ).toBe(false);
+  });
+
+  it('Codex Card 建卡失败时保留异常结束前的普通正文和错误提示', async () => {
+    const h = await createHarness({
+      messageReply: 'card',
+      events: [
+        { type: 'text', delta: 'ANSWER_ONCE' },
+        { type: 'error', message: 'turn failed', terminationReason: 'failed' },
+      ],
+      stream: async () => { throw new Error('create failed'); },
+    });
+    const info = vi.spyOn(log, 'info');
+    await startTestBridge(h);
+    await h.channel.handlers.message?.(message('om_card_failed', 'run'));
+    await waitFor(() => info.mock.calls.some(([phase, event]) => phase === 'flush' && event === 'end'));
+    expect(h.channel.sent).toHaveLength(1);
+    const card = JSON.stringify(h.channel.sent[0]?.content);
+    expect(card).toContain('ANSWER_ONCE');
+    expect(card).toContain('turn failed');
   });
 
   it('sends one dedicated final reply card after progress completes in card mode', async () => {

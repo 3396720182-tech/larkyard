@@ -24,7 +24,8 @@ import type { WorkspaceStore } from '../workspace/store';
 export interface StartRunFlowInput {
   scopeId: string;
   scope: ScopeContext;
-  prompt: string;
+  /** Topic history is only needed when the resolved session is fresh. */
+  prompt: string | ((resuming: boolean) => Promise<string>);
   attachments: AgentAttachment[];
   access: AccessDecision;
   capability: AgentCapability;
@@ -92,7 +93,7 @@ export async function startRunFlow(input: StartRunFlowInput): Promise<StartRunFl
   const policy = evaluateRunPolicy({
     scope: input.scope,
     attachments: input.attachments,
-    prompt: input.prompt,
+    prompt: typeof input.prompt === 'string' ? input.prompt : '',
     requestedCwd,
     cwdRealpath: workspace.cwdRealpath,
     access: input.access,
@@ -135,6 +136,10 @@ export async function startRunFlow(input: StartRunFlowInput): Promise<StartRunFl
     if (!resumeFrom && stale?.cwd && stale.cwd !== workspace.cwdRealpath) {
       input.sessions.clear(input.scopeId);
     }
+  }
+
+  if (typeof input.prompt === 'function') {
+    policy.prompt = await input.prompt(!!resumeFrom);
   }
 
   let execution: RunExecution;

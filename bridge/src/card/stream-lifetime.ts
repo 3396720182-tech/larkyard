@@ -1,4 +1,5 @@
 import { log } from '../core/logger';
+import { freezeProgress } from './text-renderer';
 
 /**
  * 飞书流式卡片约 10 分钟后可能静默丢弃写入。Markdown 模式通过 CardKit
@@ -48,8 +49,6 @@ function summarize(content: string): string {
 export interface StreamSessionOptions {
   now?: () => number;
   abandoned?: () => boolean;
-  /** 只在换卡时生成不含临时状态的旧卡正文。 */
-  renderFrozen?: () => string;
 }
 
 interface LiveCard {
@@ -111,7 +110,8 @@ export class StreamSession {
       return;
     }
     const rollover = age >= ROLLOVER_MS;
-    const snapshot = rollover && !final && this.opts.renderFrozen ? this.opts.renderFrozen() : content;
+    // 末帧首次触发换卡时，旧卡只保留上次写入成功的进度。新增答案留给新卡。
+    const snapshot = rollover ? freezeProgress(final ? this.card.written : content) : content;
     try {
       await this.push(this.card, snapshot, streaming);
     } catch (err) {

@@ -548,6 +548,15 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
   }
 
   await channel.connect();
+  // ticketd waits for this handshake. The owner lookup is a separate REST request.
+  const identity = channel.botIdentity;
+  log.info('ws', 'connected', {
+    bot: identity?.name ?? 'unknown',
+    openId: identity?.openId ?? '-',
+    agent: `${agent.displayName} (${agent.id})`,
+    appId: cfg.accounts.app.id,
+    procId: controls.processId,
+  });
   const ownerRefresh = createOwnerRefreshController({
     controls,
     source: channel,
@@ -562,7 +571,6 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
   }
   const knownChatsRefresh = startKnownChatsRefreshTimer(channel, controls);
 
-  const identity = channel.botIdentity;
   // Late-bind the bot's own IM identity into the agent adapter so the system
   // prompt can state "this open_id is you" with the real value. Covers both
   // initial start and credential-swap reconnects (both go through here).
@@ -572,13 +580,6 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
       ...(identity.name ? { name: identity.name } : {}),
     });
   }
-  log.info('ws', 'connected', {
-    bot: identity?.name ?? 'unknown',
-    openId: identity?.openId ?? '-',
-    agent: `${agent.displayName} (${agent.id})`,
-    appId: cfg.accounts.app.id,
-    procId: controls.processId,
-  });
   console.log('正在监听消息。按 Ctrl+C 退出。\n');
 
   // App-level keepalive: 15s probe + wake-up detection + HTTP reachability.
@@ -973,28 +974,6 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
     }
   }
 
-  // Topic upstream context. When the bot is pulled into a topic for the FIRST
-  // time (no session yet for this scope), the topic's earlier messages — the
-  // root question that may never have @-mentioned the bot, plus prior replies —
-  // live nowhere the agent can see them. Fetch them so it isn't blind to what
-  // the user is pointing at. An already-engaged topic keeps that history in its
-  // resumed session, so we skip the fetch there.
-  let topicContext: QuotedContext[] = [];
-  if (mode === 'topic' && threadId && !sessions.getRaw(scope)) {
-    const exclude = new Set([...batchIds, ...quoteTargets]);
-    topicContext = await fetchTopicContext(channel, threadId, {
-      maxMessages: 40,
-      excludeIds: exclude,
-    });
-    if (topicContext.length > 0) {
-      log.info('topic', 'context-fetched', {
-        scope,
-        threadId,
-        count: topicContext.length,
-      });
-    }
-  }
-
   // Several attachments → also link them into a batch directory in the
   // workspace. buildPrompt runs before startRunFlow resolves the cwd, so
   // resolve it here with the same inputs. A convenience only: on failure the
@@ -1040,20 +1019,31 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
     : undefined;
 
   const allInstructions = [...(extraInstructions ?? []), ...(attachmentBatch ? batchInstructions(attachmentBatch) : [])];
-  const prompt = buildPrompt(
-    batch,
-    attachments,
-    quotes,
-    topicContext,
-    channel.botIdentity,
-    allInstructions.length > 0 ? allInstructions : undefined,
-  );
-  log.info('prompt', 'built', {
-    promptChars: prompt.length,
-    quotes: quotes.length,
-    topicContext: topicContext.length,
-    ...(modelSwitched ? { modelSwitchedTo: modelSelection } : {}),
-  });
+  const composePrompt = (topicContext: QuotedContext[]) => {
+    const prompt = buildPrompt(
+      batch, attachments, quotes, topicContext, channel.botIdentity,
+      allInstructions.length > 0 ? allInstructions : undefined,
+    );
+    log.info('prompt', 'built', {
+      promptChars: prompt.length,
+      quotes: quotes.length,
+      topicContext: topicContext.length,
+      ...(modelSwitched ? { modelSwitchedTo: modelSelection } : {}),
+    });
+    return prompt;
+  };
+  // Use the exact resume decision from startRunFlow, including cwd and policy.
+  const prompt = mode === 'topic' && threadId
+    ? async (resuming: boolean) => {
+        if (resuming) return composePrompt([]);
+        const history = await fetchTopicContext(channel, threadId, {
+          maxMessages: 40,
+          excludeIds: new Set([...batchIds, ...quoteTargets]),
+        });
+        if (history.length) log.info('topic', 'context-fetched', { scope, threadId, count: history.length });
+        return composePrompt(history);
+      }
+    : composePrompt([]);
 
   // For topic groups: thread the reply so it lands in the same topic as the
   // user's message. Otherwise the SDK posts at top level and the user's
@@ -1311,7 +1301,7 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
           channel,
           chatId,
           scope,
-          state: finalReplyState(progress, filterForPrefs(latestState)),
+          state: finalReplyState(producerStarted && !progress.abandoned(), filterForPrefs(latestState)),
           replyMode,
           sendOpts,
           cardRenderOptions,
@@ -1323,7 +1313,6 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
       let abandoned = false;
       const session = new StreamSession(channel, chatId, sendOpts, {
         abandoned: () => abandoned,
-        renderFrozen: () => renderText({ ...filterForPrefs(latestState), footer: null }),
       });
       let opening: Promise<void> | undefined;
       const codex = controls.profileConfig.agentKind === 'codex';
@@ -1524,8 +1513,9 @@ function shouldOpenProgressStream(state: RunState): boolean {
  *
  * Terminal notices are dropped for the same reason — the stream rendered them.
  */
-function finalReplyState(progress: LazyProgressStream, state: RunState): RunState {
-  if (!progress.opened() || progress.abandoned()) return finalAnswerOnlyState(state);
+function finalReplyState(progressSent: boolean, state: RunState): RunState {
+  // The SDK starts the producer only after the initial card has been sent.
+  if (!progressSent) return finalAnswerOnlyState(state);
   return {
     ...state,
     blocks: state.finalText ? [{ kind: 'text', content: state.finalText, streaming: false }] : [],

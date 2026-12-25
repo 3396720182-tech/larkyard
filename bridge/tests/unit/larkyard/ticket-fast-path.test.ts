@@ -135,18 +135,19 @@ describe('routeTicketMessage: 授权 / 放开 go back to the bridge session (T01
     '放开本机网络',
     '放开 socket /var/run/docker.sock',
     '放开本机网络，让它连数据库',
-  ])('%s is handed back instead of sent to the worker', async (content) => {
+  ])('%s returns to the session without starting ticket', async (content) => {
     const t = fakeTicket({ lookup: ok('T0005\n'), send: ok('📨 已转给 T0005\n') });
     const out = await routeTicketMessage(quoted(content), t.run);
     // 主会话按约定执行 ticket grant：worker 不能给自己授权，转给它只会再报一次没权限
     expect(out).toBeUndefined();
-    expect(t.calls).toEqual([['lookup', '--message', 'om_1']]);
+    expect(t.calls).toEqual([]);
   });
 
   it('ignores a leading @mention and still hands back', async () => {
     const t = fakeTicket({ lookup: ok('T0005\n'), send: ok('📨 已转给 T0005\n') });
     const out = await routeTicketMessage(quoted('@Larkyard 授权 /Users/x/dir'), t.run);
     expect(out).toBeUndefined();
+    expect(t.calls).toEqual([]);
   });
 
   it('keeps forwarding ordinary follow-ups that only mention the words', async () => {

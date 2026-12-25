@@ -270,7 +270,10 @@ program.parseAsync(process.argv).catch((err: unknown) => {
       console.log(err.message);
       process.exit(0);
     }
-    console.error(`Error: ${err.message}`);
+    // The channel SDK wraps bot-info and WebSocket errors. Keep the transport
+    // code without printing the underlying request, headers or response.
+    const code = err.cause instanceof Error && 'code' in err.cause ? err.cause.code : undefined;
+    console.error(`Error: ${err.message}${typeof code === 'string' && /^[A-Z0-9_]+$/.test(code) ? ` [${code}]` : ''}`);
   } else {
     console.error(err);
   }

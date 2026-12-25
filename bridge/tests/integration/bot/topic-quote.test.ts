@@ -3,7 +3,9 @@ import { realpath } from 'node:fs/promises';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createDefaultProfileConfig } from '../../../src/config/profile-schema.js';
+import { log } from '../../../src/core/logger.js';
 import { SessionStore } from '../../../src/session/store.js';
+import { SessionCatalog } from '../../../src/session/catalog.js';
 import { WorkspaceStore } from '../../../src/workspace/store.js';
 import { FakeAgentAdapter } from '../../helpers/fake-agent.js';
 import type { AgentEvent } from '../../../src/agent/types.js';
@@ -70,6 +72,18 @@ afterEach(async () => {
   sdkMock.channel = undefined;
   sdkMock.createLarkChannel.mockClear();
   await Promise.all(cleanups.splice(0).map((cleanup) => cleanup()));
+});
+
+it('records the WebSocket handshake before requesting the app owner', async () => {
+  const h = await createHarness();
+  const connected = vi.spyOn(log, 'info');
+  try {
+    await startTestBridge(h);
+    const index = connected.mock.calls.findIndex(([phase, event]) => phase === 'ws' && event === 'connected');
+    expect(connected.mock.invocationCallOrder[index]).toBeLessThan(h.channel.getAppInfo.mock.invocationCallOrder[0]!);
+  } finally {
+    connected.mockRestore();
+  }
 });
 
 describe('topic message quote handling', () => {
@@ -292,6 +306,38 @@ describe('topic message quote handling', () => {
     expect(prompt).not.toContain('<topic_context>');
   });
 
+  it('Codex 话题仅在实际恢复线程时跳过历史，切换目录后重新获取', async () => {
+    const h = await createHarness({
+      agentKind: 'codex',
+      agentEvents: [
+        { type: 'system', threadId: 'codex-thread' },
+        { type: 'done', terminationReason: 'normal' },
+      ],
+      threadMessages: [{
+        message_id: 'om_root', msg_type: 'text', body: { content: JSON.stringify({ text: '上游问题' }) },
+        sender: { id: 'ou_asker', sender_type: 'user' }, create_time: '1760000000000',
+      }],
+    });
+    await startTestBridge(h);
+    const ask = async (n: number) => {
+      await h.channel.handlers.message?.(message({
+        messageId: 'om_' + n, threadId: 'omt_topic', rootId: 'om_root', parentId: 'om_root', content: '@Bridge 继续',
+      }));
+      await waitFor(() => h.agent.runOptions.length === n);
+      return h.agent.runOptions[n - 1]!;
+    };
+    expect((await ask(1)).prompt).toContain('上游问题');
+    const resumed = await ask(2);
+    expect(resumed.threadId).toBe('codex-thread');
+    expect(resumed.prompt).not.toContain('<topic_context>');
+    expect(h.channel.rawClient.im.v1.message.list).toHaveBeenCalledTimes(1);
+    h.workspaces.setCwd('oc_topic_chat:omt_topic', h.tmp.profile);
+    const fresh = await ask(3);
+    expect(fresh.threadId).toBeUndefined();
+    expect(fresh.prompt).toContain('上游问题');
+    expect(h.channel.rawClient.im.v1.message.list).toHaveBeenCalledTimes(2);
+  });
+
   it('does not open a progress stream when the agent produces no content', async () => {
     // The SDK starts a stream eagerly and finishes an empty one with its
     // "(no content)" placeholder, so a content-less run used to post a card and
@@ -466,6 +512,7 @@ describe('merge_forward fetch failure', () => {
 });
 
 async function createHarness(options: {
+  agentKind?: 'claude' | 'codex';
   chatMode?: 'group' | 'topic';
   quotedMessages?: Record<string, string>;
   rawThreadIds?: Record<string, string>;
@@ -476,6 +523,7 @@ async function createHarness(options: {
   channel: FakeLarkChannel & { handlers: MessageHandlerMap };
   agent: FakeAgentAdapter;
   sessions: SessionStore;
+  sessionCatalog: SessionCatalog;
   workspaces: WorkspaceStore;
   profileConfig: ReturnType<typeof createDefaultProfileConfig>;
   controls: ReturnType<typeof createControls>;
@@ -483,7 +531,8 @@ async function createHarness(options: {
   const tmp = await createTmpProfile('topic-quote-');
   const workspace = await realpath(tmp.workspace);
   const baseProfileConfig = createDefaultProfileConfig({
-    agentKind: 'claude',
+    agentKind: options.agentKind ?? 'claude',
+    ...(options.agentKind === 'codex' ? { codex: { binaryPath: 'codex' } } : {}),
     accounts: {
       app: {
         id: 'cli_test',
@@ -504,6 +553,7 @@ async function createHarness(options: {
     },
   };
   const sessions = new SessionStore(join(tmp.profile, 'sessions.json'));
+  const sessionCatalog = new SessionCatalog(join(tmp.profile, 'session-catalog.json'));
   const workspaces = new WorkspaceStore(join(tmp.profile, 'workspaces.json'));
   const agent = new FakeAgentAdapter({
     events: options.agentEvents ?? [{ type: 'done', terminationReason: 'normal' }],
@@ -512,7 +562,7 @@ async function createHarness(options: {
   sdkMock.channel = channel;
   const controls = createControls(profileConfig);
   cleanups.push(async () => {
-    await Promise.all([sessions.flush(), workspaces.flush()]);
+    await Promise.all([sessions.flush(), sessionCatalog.flush(), workspaces.flush()]);
     await tmp.cleanup();
   });
   return {
@@ -520,6 +570,7 @@ async function createHarness(options: {
     channel,
     agent,
     sessions,
+    sessionCatalog,
     workspaces,
     profileConfig,
     controls,
@@ -530,6 +581,7 @@ async function startTestBridge(h: {
   profileConfig: ReturnType<typeof createDefaultProfileConfig>;
   agent: FakeAgentAdapter;
   sessions: SessionStore;
+  sessionCatalog: SessionCatalog;
   workspaces: WorkspaceStore;
   controls: ReturnType<typeof createControls>;
 }): Promise<void> {
@@ -537,6 +589,7 @@ async function startTestBridge(h: {
     cfg: h.profileConfig,
     agent: h.agent,
     sessions: h.sessions,
+    sessionCatalog: h.sessionCatalog,
     workspaces: h.workspaces,
     controls: h.controls,
   });

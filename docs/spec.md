@@ -664,7 +664,11 @@ worker 判断靠环境变量，worker 去掉变量再用伪终端可以发起 `e
 
 **`ticket setup`**（`ticketd/setup.py`）：交互走 `Term`（标准输入不是终端时改读 `/dev/tty`，都没有就只提示）。① `~/.lark-channel/config.json` 已有这个 profile 就跳过，否则把终端交给打包的 bridge `profile create <p> --agent claude --workspace <工作区> [--app-id]`，没有 `active-profile` 再 `profile use`。② 工作区（默认 `~/larkyard-workspace`，已有 profile 时用它的 `workspaces.default`）没有 `CLAUDE.md` 就用 `setup-workspace.sh` 渲染，有就不动。③ bridge 服务文件不存在或是 Larkyard 写的才写并加载（分开安装的不动，提示 `adopt`）；没有每天的重启窗口就装；最多 90 秒等 bridge 连上；ticketd 服务用 `update._install_sh`（受管模式，`LARK_CHANNEL_PROFILE` 传进去；已有服务时沿用它的服务名和环境）；调整（2026-11-21，T0056）：写任何服务之前发现直接跑旧代码的 ticketd 服务（任何服务名）就拒绝，提示 `ticket migrate`（§14）。④ `TICKETD_OWNER` 已有值就跳过；否则最多 60 秒（等 bridge 完成绑定）用 bot 身份 `GET /open-apis/application/v6/applications/<app_id>?user_id_type=open_id` 取 `owner.owner_id`，再试 `GET /open-apis/contact/v3/users/<id>` 取名字，确认后写入；查不到或回答不是，生成 6 位码，读 bridge 日志里提示之后、`preview` 含这个码（前后不是数字）的 `enter` 事件的 `sender`，最多 5 分钟，再确认一次。`config_put` 只填空值或追加，不覆盖已有值。⑤ 默认不做用户授权（`--user-auth` 单独做；调整 2026-11-27，T0107：`auth login` 带上导入文档、传视频要用的权限范围；没授权的由守护进程私信授权链接，见 §5.3「缺飞书用户身份授权时机器人发链接」）。⑥ `ticket doctor`、`ticket doctor --dm`。worker 环境里拒绝。
 
-**迁移**（`ticket bridge adopt`）：前提是受管安装、当前版本带 bridge、bridge 服务文件存在且不是 Larkyard 写的、启动命令里有 `lark-channel-bridge`，否则说明原因退出、不写任何东西。先列出要改的文件，在终端输入 `yes`（`--dry-run` 只列）。用户自己装的每日重启任务按「定时运行、命令里有 `lark-channel-bridge` 和 `restart`」认（launchd 的 `StartCalendarInterval`；systemd 同名 `.timer`），改写成同一个服务名、同一时刻的 `ticket bridge restart`（不带 `--if-stale`，和原来一样每天重启）；没有就新建 `dev.larkyard.bridge-restart`（`--if-stale`）。改前把 bridge 服务、`secrets-getter`、重启任务（含 timer）、ticketd 服务拷到 `~/.ticketd/bridge/adopt-backup/<时间>/`，`state.json` 的 `adopted` 记下每个文件的原路径和备份路径、新建的文件、服务名；先记再改，任何一步失败（含 90 秒内没连上）都自动 `--undo`。`--undo` 先确认备份都在（缺一个就什么都不改），再逐个原子拷回、删掉新建的、重新加载重启任务、ticketd 和 bridge 服务。`~/.lark-channel` 里只碰 `secrets-getter`。
+**迁移**（`ticket bridge adopt`）：前提是受管安装、当前版本带 bridge、bridge 服务文件存在且不是 Larkyard 写的、启动命令里有 `lark-channel-bridge`，否则说明原因退出、不写任何东西。先列出要改的文件，在终端输入 `yes`（`--dry-run` 只列）。用户自己装的每日重启任务按「定时运行、命令里有 `lark-channel-bridge` 和 `restart`」认（launchd 的 `StartCalendarInterval`；systemd 同名 `.timer`），改写成同一个服务名、同一时刻的 `ticket bridge restart --if-stale`（保留执行时刻，有待生效变更才重启）；没有就新建 `dev.larkyard.bridge-restart`（`--if-stale`）。改前把 bridge 服务、`secrets-getter`、重启任务（含 timer）、ticketd 服务拷到 `~/.ticketd/bridge/adopt-backup/<时间>/`，`state.json` 的 `adopted` 记下每个文件的原路径和备份路径、新建的文件、服务名；先记再改，任何一步失败（含 90 秒内没连上）都自动 `--undo`。`--undo` 先确认备份都在（缺一个就什么都不改），再逐个原子拷回、删掉新建的、重新加载重启任务、ticketd 和 bridge 服务。`~/.lark-channel` 里只碰 `secrets-getter`。
+
+**调整（2026-12-25，按需重启和超时告警）**。新装与迁移共用同一个每日任务入口。受管升级确认后，检查此前由 `adopt` 接管的每日任务。仅当文件与旧模板完全一致时才换成按需任务，保留服务名、时刻和 profile。只重新加载定时任务。手动 `ticket bridge restart` 仍强制重启。
+
+Bridge 在飞书 WebSocket 握手成功时记 `ws/connected`，不等后续应用所有者查询。90 秒内没有读到上线记录时，在回切前只检查本次启动追加的标准错误末尾，私信和本机自检只展示已识别的错误分类或错误码。不转发原始日志。未识别到原因时提示查看本机服务错误日志。空闲换新会标明来源，切回旧版后另报连接结果。
 
 **自检**：`ticket bridge status`；`ticket doctor` 的 `bridge` 一项（加进 `cli.DOCTOR_IDS`）：Larkyard 管理且没有待生效 ✅；待生效 ⚠️；分开安装、没找到服务 ℹ️；服务入口指向不存在的文件、启动命令写死 nvm / npm 路径、上次重启失败 ❌（PATH 里有 nvm 下的 claude / codex 不算：Node 在它们前面）。
 
@@ -673,7 +677,7 @@ worker 判断靠环境变量，worker 去掉变量再用伪终端可以发起 `e
 **对抗审查后的调整**（三路独立审查，修完的）：
 - 会重启 bridge 的命令（`ticket bridge restart | adopt`、`--undo`、`ticket setup`）在环境里有 `LARK_CHANNEL=1` 时拒绝：bridge 给它驱动的会话注入这个变量，在主会话里执行会把会话自己杀掉（launchd 停 bridge 时连同子进程），后面的确认和切回都来不及跑。`--dry-run`、`status` 不受限。每天的重启任务的环境里没有这个变量。
 - `restart`：服务管理器重启失败也把链接切回、记失败（否则下一个窗口当成「已是这个版本」不再重启）；Larkyard 还在试用期时不换 bridge；在线确认读服务里的 `LARK_CHANNEL_HOME`。launchd 加载前先 `launchctl enable`（`lark-channel-bridge stop` 会 disable）。
-- `adopt`：ticketd 服务还在直接跑克隆（不是经 `launcher.py`）就拒绝，先 `ticket update adopt`；有 `running` 的工单就拒绝（要重启 ticketd）；认不出「每天一次」的重启任务（数组、只有分钟）就拒绝；重启任务改写成 `ticket bridge restart --profile <p>`，环境带 `LARK_CHANNEL_HOME`；每一步记 `done`，退回只重新加载真正改过的服务；新建的文件在写之前记进 `created`。
+- `adopt`：ticketd 服务还在直接跑克隆（不是经 `launcher.py`）就拒绝，先 `ticket update adopt`；有 `running` 的工单就拒绝（要重启 ticketd）；认不出「每天一次」的重启任务（数组、只有分钟）就拒绝；重启任务改写成 `ticket bridge restart --if-stale --profile <p>`，环境带 `LARK_CHANNEL_HOME`；每一步记 `done`，退回只重新加载真正改过的服务；新建的文件在写之前记进 `created`。
 - PATH：bridge 服务是「固定目录 + claude / codex 所在目录 + 原来的目录」（迁移时接上原服务的 PATH，新装时接上当前 PATH 上 node 所在的目录）；`scripts/install.sh` 用固定目录的 Node 时也把原来 node 所在的目录接在后面。否则主会话和 worker 找不到 npm、npx 和 npm 全局装的工具（打包的 Node 只有 `bin/node`）。
 - `setup` 重复执行：bridge 服务定义没变就不重新加载，ticketd 服务已经是受管启动器、PATH 已用固定目录就不重装，已有（含用户自己的、迁移改写过的）重启任务就不再建。
 - 认主人的码改成 6 位、只认私聊、整句就是「认主人 <码>」（bridge 在权限检查之前就记 `enter`，群聊和陌生人的消息也在里面），确认默认「否」。
@@ -724,7 +728,7 @@ ticketd 读 bridge 日志、控制台校验 ticketd 的心跳，以前两边各�
 - 还没覆盖：原生 Windows（PR #43）用的是 npm 上的上游 bridge，没有这条快速通道；以后 Windows 改用打包的 bridge 时，`ticket.cmd` 不能被 Node 直接 spawn（新版 Node 拒绝不经 shell 执行 .cmd / .bat），执行器要改成经 shell 调用，并在 windows-latest 上补测试。
 - 测试（先写测试）：fork 里意图判断、路由、真实进程的执行器的单测，以及经 `startChannel` 跑完整收消息流程、用真实可执行的假 `ticket` 验证主会话一次都没启动的集成测试；fork 全部 837 个测试、类型检查、构建通过。
 - **调整（2026-11-29）效果进统计**：`ticket stats` 加一行「快速通道：N 条直接交给 ticketd，主会话收到 M 条（快速通道占 x%）」，用来判断快速通道省了多少、要不要再扩规则。数据来自 bridge 日志（和「主会话当前累计」读同一批文件：`$LARK_CHANNEL_HOME/config.json` 的 activeProfile 下的 `logs/bridge-YYYYMMDD.jsonl`），按 intake 阶段的 `larkyard-fast-path`（交给 ticketd）和 `queued`（进主会话）计数，按消息 id 去重，窗口按每行的 `ts` 筛；斜杠命令两边都不算。两类都是 0、日志不存在或读不懂时不显示这一行，坏行跳过，不影响别的统计。日志路径两个平台相同，没有平台分支。
-- **调整（2026-12-05，T0143）「授权 / 放开」交回主会话**：引用工单卡片回「授权 ~/xxx 目录」「放开本机网络」「放开 socket …」时，原来不是控制词就一律 `ticket send` 给 worker，worker 不能给自己授权，又报一次没权限（T0134 发现）。现在 `routeTicketMessage` 在 `lookup` 命中之后、`send` 之前，消息（去掉开头 @ 后）以「授权」或「放开」开头的一律 `return undefined`，交回 bridge 会话，由主会话按工作区约定执行 `ticket grant`。路径校验、一次只授权一样这些规则留在主会话侧，快速通道里不复制一份、也不自己解析路径执行 grant。只是提到这两个词的追问（「这个要先授权吗」「我已经放开了，接着做」）照常转给 worker；控制词照常执行。
+- **调整（2026-12-05，T0143；2026-12-25 前移判断）「授权 / 放开」交回主会话**：引用消息去掉开头 @ 后以「授权」或「放开」开头时，`routeTicketMessage` 在 `lookup` 之前直接交回主会话。worker 不能给自己授权（T0134），查询是否命中都不改变路由。由主会话按工作区约定执行 `ticket grant`，保留路径校验和一次只授权一样的规则。只是提到这两个词的追问（「这个要先授权吗」「我已经放开了，接着做」）照常转给 worker；控制词照常执行。
 - **调整（2026-12-06，平台路线图 P0-9）同一个会话的消息按到达顺序入队**：bridge 关掉了 SDK 的按群排队（`safety.chatQueue.enabled: false`，为了用自己的防抖），SDK 收到一条就交一条、不等上一条处理完；而 `intakeMessage` 在入队前要等几样快慢不一的事——每条都查一次工作区目录（`realpath` / `stat`）、冷缓存时查群类型、话题消息缺 `thread_id` 时去补、引用回复要先跑一次 `ticket lookup`（起一个进程，几百毫秒）。于是「引用某条消息说一句、紧接着再发一句」时，后一句先入队，主会话读到的顺序反了；查单超过 600ms 防抖时两句还会拆成两轮、后一句先跑。现在 `channel.on` 收到消息先按 chatId 排队（`bridge/src/bot/intake-order.ts` 的 `IntakeOrder`），同一个群 / 私聊的消息一条走完收件流程（含命令和快速通道）再放下一条，不同的群互不等待。按 chatId 而不是会话 scope 排，是因为 scope（话题群是 `chatId:threadId`）要在那几步 await 之后才算得出；代价是同一个话题群里不同话题的收件也排在一起，收件本身是毫秒到几百毫秒级，可以接受。前一条卡住超过 10 秒（慢命令、接口挂住）就不再等，放下一条，记 `intake order-wait-timeout`——宁可这时可能乱序，也不让一个群一直收不进消息。没覆盖的：SDK 自己在交出消息前也有 await（合并转发要先拉子消息），这一段的先后 bridge 管不到；卡片上「示例」按钮生成的消息直接进队列，不走这条链。测试：`bridge/tests/unit/bot/intake-order.test.ts`、`bridge/tests/integration/bot/ticket-fast-path.test.ts`（修之前失败：后一句排在前面）。
 
 ### 13.y 源码并入仓库、空闲换新（2026-11-28，T0112）
@@ -738,6 +742,13 @@ ticketd 读 bridge 日志、控制台校验 ticketd 的心跳，以前两边各�
 - 实测：从 `bridge/` 构建出的 `dist/` 和 `node_modules/` 与 0.3.13 发出去的逐字节相同（只有 `README.md` 多了标注、`BRIDGE.json` 换了标识）；bridge 的 837 个测试在沙箱里 825 个通过，12 个是 UI 服务要在本机监听端口（沙箱禁止）。
 
 **调整：bridge 的 Markdown 进度卡（2026-12-21）**。飞书流式卡片约 10 分钟后可能停止显示更新。为避免重装 SDK 时丢失换卡逻辑，bridge 自行管理 CardKit 实体卡。在有内容更新时检查卡龄，满 9 分钟关流式，满 9 分半先尝试把完整进度写入旧卡，再发新卡。**调整（0.3.32）**：旧卡定格时去掉临时运行页脚，避免完成后仍显示正在思考。新卡保留实时状态。换卡失败留到下一次更新重试。等待首张卡的回执时继续处理 agent 事件，回执到达后补最新快照。后续更新每 400ms 合并一次，只渲染最新状态。末帧正文与关闭流式合并写入。Codex 有独立 final_text 时立即发送答案，进度卡后台收尾，尚未发出的卡取消发送。答案在进度正文中时，写入成功不再另发。若建卡失败、宽限期结束仍无首张卡回执、末帧正文写入失败或超过单元素长度，改用普通 Markdown 补发。已收到首卡回执但末帧超时，先释放队列，后台等写入结果，确认正文缺失才补发。已放弃或最终为空的进度卡按本轮全部消息 ID 撤回。只产生最终答案时不开进度卡。此调整不涉及 ticketd 的工单状态卡。
+
+**调整（2026-12-25，主会话投递与恢复）**
+
+- Markdown 在运行中换卡仍写入最新进度。若末帧首次触发换卡，旧卡只保留上次成功写入的进度并清除运行页脚，新增答案只交给新卡。新卡失败时沿用正文是否已写入的判断，缺失才补发。
+- SDK 卡片模式以开始执行 producer 作为首卡已发出的依据。首次建卡失败时，Codex 即使没有独立 `final_text`，也要发送异常结束前的普通正文和终态提示。
+- 话题历史按 `startRunFlow` 实际恢复结果加载。新会话补齐上文，恢复时沿用已有历史；显式引用照常读取。Claude 文档评论通过统一的会话记录入口写入，避免重复持久化。
+- 进程池释放名额时同步交给 FIFO 队首，避免等待者恢复执行前被新请求抢占。降低并发上限后，先等占用数降至上限再继续移交。
 
 **空闲换新**（`ticketd/bridgeidle.py`，守护进程主循环每拍调 `Lane.tick`）
 - 节奏：每 5 分钟看一次（和控制台心跳同一节奏），只读文件、不发请求；真正的重启在后台线程里做，调的就是 `bridge.restart(if_stale=True, how="idle")`（同样的 `ensure_runtime`、切链接、90 秒在线确认、连不上切回并私信主用户）。
