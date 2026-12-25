@@ -59,3 +59,13 @@ function footerLine(status: 'thinking' | 'tool_running' | 'streaming'): string {
   if (status === 'tool_running') return '_🧰 正在调用工具…_';
   return '_✍️ 正在输出…_';
 }
+
+/** Remove only the running footer appended by renderText, keeping the displayed body. */
+export function freezeProgress(content: string): string {
+  const start = content.lastIndexOf('\n\n');
+  const last = start < 0 ? content : content.slice(start + 2);
+  if (last === footerLine('thinking') || last === footerLine('tool_running') || last === footerLine('streaming')) {
+    return start < 0 ? '' : content.slice(0, start);
+  }
+  return content;
+}

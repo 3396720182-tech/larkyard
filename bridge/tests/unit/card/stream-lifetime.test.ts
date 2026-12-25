@@ -146,6 +146,30 @@ describe('markdown 回复卡片的寿命', () => {
     expect(contentOf(at(sender.cards, 1).card)).toBe('继续');
   });
 
+  it('末帧首次跨过换卡阈值，新增答案只写入新卡', async () => {
+    let t = 0;
+    const sender = new FakeSender();
+    const s = session(sender, () => t);
+    await s.update('已展示进度');
+    t = ROLLOVER_MS;
+    expect(await s.finish('已展示进度 + 最终答案')).toBe(true);
+    expect(contentOf(at(sender.updates, 0).card)).toBe('已展示进度');
+    expect(contentOf(at(sender.cards, 1).card)).toBe('已展示进度 + 最终答案');
+    expect(streamingOf(at(sender.cards, 1).card)).toBe(false);
+  });
+
+  it('末帧换卡失败时旧卡没有新增答案，交给普通消息补发', async () => {
+    let t = 0;
+    const sender = new FakeSender();
+    const s = session(sender, () => t);
+    await s.update('进度');
+    t = ROLLOVER_MS;
+    sender.failOn.add('send');
+    expect(await s.finish('进度 + 答案')).toBe(false);
+    expect(contentOf(at(sender.updates, 0).card)).toBe('进度');
+    expect(s.messageIds()).toEqual(['om_card_1']);
+  });
+
   it('长时间内容相同时也按卡龄换卡', async () => {
     let t = 0;
     const sender = new FakeSender();

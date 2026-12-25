@@ -19,6 +19,18 @@ afterEach(async () => {
 });
 
 describe('RunExecutor', () => {
+  it('hands the released slot to the queued run before another nowait request can take it', async () => {
+    const pool = new ProcessPool(() => 1);
+    const first = await pool.acquire();
+    const queued = pool.acquire();
+    first();
+    expect(pool.tryAcquire()).toBeUndefined();
+    const second = await queued;
+    expect(pool.snapshot()).toEqual({ active: 1, waiting: 0, cap: 1 });
+    second();
+    expect(pool.snapshot().active).toBe(0);
+  });
+
   it('generates one runId and wires it through adapter, record, and active runs', async () => {
     const h = await createHarness({
       events: [{ type: 'done', terminationReason: 'normal' }],
