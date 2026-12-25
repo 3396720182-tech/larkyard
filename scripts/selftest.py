@@ -24,6 +24,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -328,21 +329,31 @@ def test_ticket(h: Harness):
 
 
 def test_run(h: Harness):
-    tid = h.new("这是沙箱外执行通道的自检。在工单目录里写一个脚本 selftest.sh，内容只有一行：echo SELFTEST-RUN-OK。"
-                "然后按提示词里「需要在沙箱外做的事」申请执行它：ticket report --status blocked --summary "
-                "\"申请执行自检脚本\" --run selftest.sh，立刻结束第一轮。这一轮只允许提交这一次 blocked，不要自行运行或预测结果。"
-                "第二轮收到 ticketd 发来的「沙箱外执行结果」后，才执行 ticket report --status ready，"
-                "summary 里原样写上脚本的输出。")
-    if not h.pump(lambda: h.core.pending_run(h.con, tid) is not None and h.idle(tid), 300):
+    # 让实际执行的 shell 生成结果，避免 worker 看见固定答案后在申请同一轮提前报 ready。
+    script = "echo SELFTEST-RUN-$$"
+    tid = h.new("自检目标是取得沙箱外脚本的进程号，最终摘要须原样包含 ticketd 返回的实际输出。"
+                f"在工单目录里写 selftest.sh，内容只有一行：`{script}`（保留两个美元符号，不加注释）。"
+                "本轮只申请执行，不自行运行。执行 ticket report --status blocked --summary "
+                "\"申请执行自检脚本\" --run selftest.sh 后立即结束本轮。")
+    done = h.pump(lambda: h.idle(tid) and h.final(tid) is not None, 300)
+    pending = h.core.pending_run(h.con, tid)
+    if not done or pending is None:
         rep = h.final(tid)
         check("沙箱外执行：worker 申请", False, "没等到申请（汇报：%s）" % (rep["summary"][:80] if rep else "无"))
         return
+    if pending["script"] not in (script, script + "\n"):
+        check("沙箱外执行：worker 申请", False, "申请脚本与自检命令不符，未批准")
+        return
     check("沙箱外执行：worker 申请", True)
-    h.core.approve(h.con, tid)
-    ok = h.pump(lambda: (h.final(tid) is not None and h.final(tid)["status"] == "ready" and h.idle(tid)), 300)
-    run = h.con.execute("SELECT * FROM runs WHERE ticket_id=? ORDER BY id DESC LIMIT 1", (tid,)).fetchone()
+    rid = h.core.approve(h.con, tid)
+    ok = h.pump(lambda: h.idle(tid) and h.final(tid)["status"] == "ready", 300)
+    run = h.con.execute("SELECT * FROM runs WHERE id=?", (rid,)).fetchone()
     rep = h.final(tid)
-    good = ok and run["status"] == "done" and run["exit_code"] == 0 and "SELFTEST-RUN-OK" in (rep["summary"] or "")
+    good = ok and run["status"] == "done" and run["exit_code"] == 0
+    if good:
+        log = Path(h.core.get(h.con, tid)["workdir"]) / ("沙箱外执行-R%d.log" % rid)
+        output = log.read_text(encoding="utf-8").strip()
+        good = re.fullmatch(r"SELFTEST-RUN-\d+", output) is not None and output in (rep["summary"] or "")
     check("沙箱外执行：执行并交回 worker", good, "" if good else "run=%s/%s，汇报：%s" % (
         run["status"], run["exit_code"], rep["summary"][:80] if rep else "无"))
 
