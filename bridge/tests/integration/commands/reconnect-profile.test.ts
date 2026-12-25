@@ -53,11 +53,11 @@ describe('/reconnect profile lifecycle', () => {
     expect(source).toContain('this.controls = nextControls');
   });
 
-  it('guards direct bridge disconnects and IM commands with the current profile runtime context', async () => {
+  it('guards direct bridge disconnects with the current profile runtime context', async () => {
     const source = await readFile(new URL('../../../src/bot/channel.ts', import.meta.url), 'utf8');
     const disconnectBlock = source.slice(
       source.indexOf('disconnect: async () => {'),
-      source.indexOf('async function commandSessionCatalogIdentity'),
+      source.indexOf('function startKnownChatsRefreshTimer'),
     );
 
     expect(source).toContain("activeRuns.pauseNewRuns('bridge-disconnect')");
@@ -65,7 +65,6 @@ describe('/reconnect profile lifecycle', () => {
     expect(disconnectBlock).toContain('await Promise.allSettled([');
     expect(disconnectBlock).toContain('channel.disconnect()');
     expect(disconnectBlock).toContain('activeRuns.stopAll()');
-    expect(source).toContain('sessionCatalogIdentity: await commandSessionCatalogIdentity({');
   });
 });
 

@@ -49,8 +49,7 @@ import {
   toPromptAttachment,
 } from '../media/attachment';
 import { canUseDm, canUseGroup, requireMentionForChat } from '../policy/access';
-import { resolveWorkingDirectory } from '../policy/workspace';
-import { batchInstructions, landAttachmentBatch, renderAttachmentNotice, type LandedBatch } from '../media/batch';
+import { batchInstructions, landAttachmentBatch, renderAttachmentNotice } from '../media/batch';
 import { meetingAccessConverged, meetingEffectiveAccess } from '../meeting/authz';
 import { describeMeetingError, MeetingManager } from '../meeting/manager';
 import type { VcRequestClient } from '../meeting/api';
@@ -857,7 +856,7 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
     agent,
     activeRuns,
     sessionCatalog,
-    sessionCatalogIdentity: await commandSessionCatalogIdentity({
+    resolveSessionCatalogIdentity: () => commandSessionCatalogIdentity({
       msg: emsg,
       scope,
       mode: chatMode,
@@ -903,6 +902,22 @@ interface RunBatchDeps {
   mode: ChatMode;
 }
 
+async function fetchBatchQuotes(channel: LarkChannel, quoteTargets: string[]): Promise<QuotedContext[]> {
+  const quotes: QuotedContext[] = [];
+  for (const targetId of quoteTargets) {
+    const q = await fetchQuotedContext(channel, targetId);
+    if (q) {
+      quotes.push(q);
+      log.info('quote', 'fetched', {
+        messageId: targetId,
+        type: q.rawContentType,
+        contentChars: q.content.length,
+      });
+    }
+  }
+  return quotes;
+}
+
 async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
   const {
     channel,
@@ -931,7 +946,21 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
   const resourceItems = batch.flatMap((m) =>
     m.resources.map((r) => ({ messageId: m.messageId, resource: r })),
   );
-  const attachments = await media.resolve(resourceItems, controls.profileConfig.attachments);
+  // Collect any reply-quote targets in the batch. Dedup so the same target
+  // quoted by multiple messages in one batch only fetches once. Filter out
+  // ids that are themselves in the batch — those are already in the prompt.
+  const batchIds = new Set(batch.map((m) => m.messageId));
+  const quoteTargets = [
+    ...new Set(
+      batch
+        .map((m) => replyQuoteTargetForMessage(m, mode))
+        .filter((id): id is string => Boolean(id) && !batchIds.has(id!)),
+    ),
+  ];
+  const [attachments, quotes] = await Promise.all([
+    media.resolve(resourceItems, controls.profileConfig.attachments),
+    fetchBatchQuotes(channel, quoteTargets),
+  ]);
   if (attachments.length > 0) {
     log.info('media', 'resolved', { count: attachments.length });
     for (const attachment of attachments) {
@@ -950,53 +979,6 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
   const attachmentNotice = renderAttachmentNotice(attachments);
   if (attachmentNotice) log.info('attachment', 'notice', { text: attachmentNotice });
 
-  // Collect any reply-quote targets in the batch. Dedup so the same target
-  // quoted by multiple messages in one batch only fetches once. Filter out
-  // ids that are themselves in the batch — those are already in the prompt.
-  const batchIds = new Set(batch.map((m) => m.messageId));
-  const quoteTargets = [
-    ...new Set(
-      batch
-        .map((m) => replyQuoteTargetForMessage(m, mode))
-        .filter((id): id is string => Boolean(id) && !batchIds.has(id!)),
-    ),
-  ];
-  const quotes: QuotedContext[] = [];
-  for (const targetId of quoteTargets) {
-    const q = await fetchQuotedContext(channel, targetId);
-    if (q) {
-      quotes.push(q);
-      log.info('quote', 'fetched', {
-        messageId: targetId,
-        type: q.rawContentType,
-        contentChars: q.content.length,
-      });
-    }
-  }
-
-  // Several attachments → also link them into a batch directory in the
-  // workspace. buildPrompt runs before startRunFlow resolves the cwd, so
-  // resolve it here with the same inputs. A convenience only: on failure the
-  // per-attachment paths are still in the prompt.
-  let attachmentBatch: LandedBatch | undefined;
-  try {
-    const wsReq = workspaces.cwdFor(scope) ?? controls.profileConfig.workspaces.default ?? '';
-    const ws = wsReq ? await resolveWorkingDirectory(wsReq) : undefined;
-    if (ws?.ok) {
-      attachmentBatch = await landAttachmentBatch(attachments, ws.cwdRealpath, controls.profileConfig.attachments);
-      if (attachmentBatch) {
-        log.info('attachment', 'batch-landed', {
-          dir: attachmentBatch.dir,
-          count: attachmentBatch.count,
-          linked: attachmentBatch.items.filter((i) => i.linked).length,
-        });
-      }
-    }
-  } catch (err) {
-    log.warn('attachment', 'batch-failed', { err: String(err) });
-    attachmentBatch = undefined;
-  }
-
   // Detect a model switch since this scope's last run. When resuming an
   // existing conversation the transcript still claims the old model, so tell
   // the (now-switched) agent its model changed — otherwise it keeps echoing
@@ -1011,19 +993,42 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
   const prevModel = lastRunModelByScope.get(scope);
   const modelSwitched = prevModel !== undefined && prevModel !== modelSelection;
   lastRunModelByScope.set(scope, modelSelection);
-  const extraInstructions = modelSwitched
-    ? [
+
+  // Only land files in the directory accepted by the run policy.
+  const preparePrompt = async (resuming: boolean, cwdRealpath: string) => {
+    const instructions: string[] = [];
+    if (modelSwitched) {
+      instructions.push(
         `用户刚把本会话使用的模型切换为「${modelLabel(agentKind, modelPref)}」。` +
           '之前的对话里可能提到别的模型,请以当前模型为准;若被问到你用的是什么模型,据此回答。',
-      ]
-    : undefined;
+      );
+    }
+    if (attachments.length > 0) {
+      try {
+        const landed = await landAttachmentBatch(attachments, cwdRealpath, controls.profileConfig.attachments);
+        if (landed) {
+          log.info('attachment', 'batch-landed', {
+            dir: landed.dir,
+            count: landed.count,
+            linked: landed.items.filter((i) => i.linked).length,
+          });
+          instructions.push(...batchInstructions(landed));
+        }
+      } catch (err) {
+        // Individual paths remain available when the optional batch directory fails.
+        log.warn('attachment', 'batch-failed', { err: String(err) });
+      }
+    }
 
-  const allInstructions = [...(extraInstructions ?? []), ...(attachmentBatch ? batchInstructions(attachmentBatch) : [])];
-  const composePrompt = (topicContext: QuotedContext[]) => {
-    const prompt = buildPrompt(
-      batch, attachments, quotes, topicContext, channel.botIdentity,
-      allInstructions.length > 0 ? allInstructions : undefined,
-    );
+    let topicContext: QuotedContext[] = [];
+    if (mode === 'topic' && threadId && !resuming) {
+      topicContext = await fetchTopicContext(channel, threadId, {
+        maxMessages: 40,
+        excludeIds: new Set([...batchIds, ...quoteTargets]),
+      });
+      if (topicContext.length) log.info('topic', 'context-fetched', { scope, threadId, count: topicContext.length });
+    }
+    const prompt = buildPrompt(batch, attachments, quotes, topicContext, channel.botIdentity, instructions);
     log.info('prompt', 'built', {
       promptChars: prompt.length,
       quotes: quotes.length,
@@ -1032,18 +1037,6 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
     });
     return prompt;
   };
-  // Use the exact resume decision from startRunFlow, including cwd and policy.
-  const prompt = mode === 'topic' && threadId
-    ? async (resuming: boolean) => {
-        if (resuming) return composePrompt([]);
-        const history = await fetchTopicContext(channel, threadId, {
-          maxMessages: 40,
-          excludeIds: new Set([...batchIds, ...quoteTargets]),
-        });
-        if (history.length) log.info('topic', 'context-fetched', { scope, threadId, count: history.length });
-        return composePrompt(history);
-      }
-    : composePrompt([]);
 
   // For topic groups: thread the reply so it lands in the same topic as the
   // user's message. Otherwise the SDK posts at top level and the user's
@@ -1078,7 +1071,7 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
   const flow = await startRunFlow({
     scopeId: scope,
     scope: scopeContext,
-    prompt,
+    prompt: preparePrompt,
     attachments: attachments.map(toPolicyAttachment),
     access: accessDecision,
     capability,

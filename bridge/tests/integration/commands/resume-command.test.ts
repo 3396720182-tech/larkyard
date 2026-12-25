@@ -318,7 +318,7 @@ async function createHarness(
       chatMode: runOptions.chatMode ?? 'p2p',
       sessions,
       sessionCatalog: catalog,
-      sessionCatalogIdentity: runOptions.withCatalogIdentity === false ? undefined : identity,
+      resolveSessionCatalogIdentity: async () => runOptions.withCatalogIdentity === false ? undefined : identity,
       workspaces,
       agent,
       activeRuns,

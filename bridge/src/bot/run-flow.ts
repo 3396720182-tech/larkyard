@@ -24,8 +24,8 @@ import type { WorkspaceStore } from '../workspace/store';
 export interface StartRunFlowInput {
   scopeId: string;
   scope: ScopeContext;
-  /** Topic history is only needed when the resolved session is fresh. */
-  prompt: string | ((resuming: boolean) => Promise<string>);
+  /** IM batches use the approved workspace and actual session resume decision. */
+  prompt: string | ((resuming: boolean, cwdRealpath: string) => Promise<string>);
   attachments: AgentAttachment[];
   access: AccessDecision;
   capability: AgentCapability;
@@ -139,7 +139,7 @@ export async function startRunFlow(input: StartRunFlowInput): Promise<StartRunFl
   }
 
   if (typeof input.prompt === 'function') {
-    policy.prompt = await input.prompt(!!resumeFrom);
+    policy.prompt = await input.prompt(!!resumeFrom, workspace.cwdRealpath);
   }
 
   let execution: RunExecution;

@@ -1,9 +1,12 @@
 import type { NormalizedMessage } from '@larksuite/channel';
-import { realpath } from 'node:fs/promises';
+import { realpath, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createDefaultProfileConfig } from '../../../src/config/profile-schema.js';
 import { log } from '../../../src/core/logger.js';
+import { MediaCache } from '../../../src/media/cache.js';
+import { normalizeAttachments } from '../../../src/media/attachment.js';
+import * as workspace from '../../../src/policy/workspace.js';
 import { SessionStore } from '../../../src/session/store.js';
 import { SessionCatalog } from '../../../src/session/catalog.js';
 import { WorkspaceStore } from '../../../src/workspace/store.js';
@@ -44,16 +47,14 @@ interface FakeLarkChannel {
         message: {
           list: ReturnType<typeof vi.fn>;
         };
-        messageReaction: {
-          create: ReturnType<typeof vi.fn>;
-          delete: ReturnType<typeof vi.fn>;
-        };
       };
     };
   };
   getAppInfo: ReturnType<typeof vi.fn>;
   listChats: ReturnType<typeof vi.fn>;
   fetchRawMessage: ReturnType<typeof vi.fn>;
+  addReaction(): Promise<string>;
+  removeReaction(): Promise<void>;
   recallMessage: ReturnType<typeof vi.fn>;
   on(handlers: MessageHandlerMap): void;
   connect(): Promise<void>;
@@ -69,6 +70,7 @@ const cleanups: Array<() => Promise<void>> = [];
 
 afterEach(async () => {
   vi.useRealTimers();
+  vi.restoreAllMocks();
   sdkMock.channel = undefined;
   sdkMock.createLarkChannel.mockClear();
   await Promise.all(cleanups.splice(0).map((cleanup) => cleanup()));
@@ -84,6 +86,70 @@ it('records the WebSocket handshake before requesting the app owner', async () =
   } finally {
     connected.mockRestore();
   }
+});
+
+describe('IM run preparation', () => {
+  it('resolves the workspace only once for a plain message', async () => {
+    const h = await createHarness({ chatMode: 'group' });
+    await startTestBridge(h);
+    const resolve = vi.spyOn(workspace, 'resolveWorkingDirectory');
+    await h.channel.handlers.message?.(message({
+      messageId: 'om_plain', rootId: 'om_plain', parentId: 'om_plain', content: '继续',
+    }));
+    await waitFor(() => h.agent.runOptions.length === 1);
+    expect(resolve).toHaveBeenCalledTimes(1);
+  });
+
+  it('skips workspace lookup for /help but archives the current identity on /reset', async () => {
+    const h = await createHarness({ chatMode: 'group' });
+    await startTestBridge(h);
+    const resolve = vi.spyOn(workspace, 'resolveWorkingDirectory');
+    const archive = vi.spyOn(h.sessionCatalog, 'archiveActive');
+    const send = (id: string, content: string) => h.channel.handlers.message?.(
+      message({ messageId: id, rootId: id, parentId: id, content }),
+    );
+    await send('om_help', '/help');
+    expect(resolve).not.toHaveBeenCalled();
+    await send('om_reset', '/reset');
+    expect(resolve).toHaveBeenCalledTimes(1);
+    expect(archive).toHaveBeenCalledWith(expect.objectContaining({
+      scopeId: 'oc_topic_chat', cwdRealpath: h.profileConfig.workspaces.default,
+    }));
+  });
+
+  it('loads a shared quote once during media resolution and lands files in the run workspace', async () => {
+    const h = await createHarness({ chatMode: 'group', quotedMessages: { om_parent: '引用内容' } });
+    h.profileConfig.attachments.batchThreshold = 1;
+    h.workspaces.setCwd('oc_topic_chat', h.tmp.profile);
+    await startTestBridge(h);
+    const resolve = vi.spyOn(workspace, 'resolveWorkingDirectory');
+    let quoteStarted = false;
+    vi.spyOn(MediaCache.prototype, 'resolve').mockImplementationOnce(async () => {
+      const absPath = join(h.tmp.profile, 'file.txt');
+      await writeFile(absPath, 'test');
+      quoteStarted = h.channel.fetchRawMessage.mock.calls.length === 1;
+      return normalizeAttachments([{
+        absPath, kind: 'file', size: 4, hash: '01234567',
+        mime: 'text/plain', source: 'lark', sourceMessageId: 'om_files', sourceFileKey: 'file_1',
+      }]);
+    });
+    const msg = message({
+      messageId: 'om_files', rootId: 'om_parent', parentId: 'om_parent', content: '整理文件',
+    });
+    await h.channel.handlers.message?.({ ...msg, resources: [{ type: 'file', fileKey: 'file_1' }] });
+    await h.channel.handlers.message?.(message({
+      messageId: 'om_followup', rootId: 'om_parent', parentId: 'om_parent', content: '补充说明',
+    }));
+    await waitFor(() => h.agent.runOptions.length === 1);
+    const { prompt, cwd } = h.agent.runOptions[0]!;
+    expect(cwd).toBe(await realpath(h.tmp.profile));
+    expect(prompt).toContain('引用内容');
+    expect(prompt).toContain('补充说明');
+    expect(h.channel.fetchRawMessage).toHaveBeenCalledTimes(1);
+    expect(prompt).toContain(join(cwd!, '.lark-batches'));
+    expect(quoteStarted).toBe(true);
+    expect(resolve).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe('topic message quote handling', () => {
@@ -623,14 +689,12 @@ function createFakeLarkChannel(options: {
           message: {
             list: vi.fn(async () => ({ data: { items: threadMessages, has_more: false } })),
           },
-          messageReaction: {
-            create: vi.fn(async () => ({ data: { reaction_id: 'reaction_1' } })),
-            delete: vi.fn(async () => ({})),
-          },
         },
       },
     },
     getAppInfo: vi.fn(async () => ({ ownerId: 'ou_owner' })),
+    async addReaction() { return 'reaction_1'; },
+    async removeReaction() {},
     listChats: vi.fn(async () => []),
     fetchRawMessage: vi.fn(async (messageId: string) => [
       {
