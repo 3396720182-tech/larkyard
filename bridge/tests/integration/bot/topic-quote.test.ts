@@ -3,6 +3,7 @@ import { realpath } from 'node:fs/promises';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createDefaultProfileConfig } from '../../../src/config/profile-schema.js';
+import { log } from '../../../src/core/logger.js';
 import { SessionStore } from '../../../src/session/store.js';
 import { SessionCatalog } from '../../../src/session/catalog.js';
 import { WorkspaceStore } from '../../../src/workspace/store.js';
@@ -71,6 +72,18 @@ afterEach(async () => {
   sdkMock.channel = undefined;
   sdkMock.createLarkChannel.mockClear();
   await Promise.all(cleanups.splice(0).map((cleanup) => cleanup()));
+});
+
+it('records the WebSocket handshake before requesting the app owner', async () => {
+  const h = await createHarness();
+  const connected = vi.spyOn(log, 'info');
+  try {
+    await startTestBridge(h);
+    const index = connected.mock.calls.findIndex(([phase, event]) => phase === 'ws' && event === 'connected');
+    expect(connected.mock.invocationCallOrder[index]).toBeLessThan(h.channel.getAppInfo.mock.invocationCallOrder[0]!);
+  } finally {
+    connected.mockRestore();
+  }
 });
 
 describe('topic message quote handling', () => {

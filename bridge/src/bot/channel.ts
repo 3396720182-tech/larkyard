@@ -548,6 +548,15 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
   }
 
   await channel.connect();
+  // ticketd waits for this handshake. The owner lookup is a separate REST request.
+  const identity = channel.botIdentity;
+  log.info('ws', 'connected', {
+    bot: identity?.name ?? 'unknown',
+    openId: identity?.openId ?? '-',
+    agent: `${agent.displayName} (${agent.id})`,
+    appId: cfg.accounts.app.id,
+    procId: controls.processId,
+  });
   const ownerRefresh = createOwnerRefreshController({
     controls,
     source: channel,
@@ -562,7 +571,6 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
   }
   const knownChatsRefresh = startKnownChatsRefreshTimer(channel, controls);
 
-  const identity = channel.botIdentity;
   // Late-bind the bot's own IM identity into the agent adapter so the system
   // prompt can state "this open_id is you" with the real value. Covers both
   // initial start and credential-swap reconnects (both go through here).
@@ -572,13 +580,6 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
       ...(identity.name ? { name: identity.name } : {}),
     });
   }
-  log.info('ws', 'connected', {
-    bot: identity?.name ?? 'unknown',
-    openId: identity?.openId ?? '-',
-    agent: `${agent.displayName} (${agent.id})`,
-    appId: cfg.accounts.app.id,
-    procId: controls.processId,
-  });
   console.log('正在监听消息。按 Ctrl+C 退出。\n');
 
   // App-level keepalive: 15s probe + wake-up detection + HTTP reachability.

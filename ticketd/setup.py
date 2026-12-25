@@ -292,7 +292,7 @@ class Wizard:
             have_job = bridge.restart_service_file().exists() or bridge.find_restart_jobs(exclude=(sf,)) or \
                 (bridge.read_state().get("adopted") or {}).get("restart_jobs")
             if not have_job:
-                bridge.install_restart_job(["restart", "--if-stale", "--profile", profile], services=self.services,
+                bridge.install_restart_job(profile, services=self.services,
                                            env={"LARK_CHANNEL_HOME": str(bridge.lc_home())})
                 self.t.say("   每天 04:07 的重启窗口 %s：已加载（版本没变不重启）" % bridge.RESTART_LABEL)
         env = {"LARK_CHANNEL_PROFILE": profile, "LARK_CHANNEL_HOME": str(bridge.lc_home())}

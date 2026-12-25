@@ -876,6 +876,40 @@ class NotIdle(BridgeError):
     """空闲换新准备好之后再看一眼，bridge 又有人在用了：这次不换，什么都没改。"""
 
 
+def _restart_diagnostic(stderr: str, offset: int) -> str:
+    """只读本次启动追加的末尾。私信仅带已知错误类别，不能转发原文里的凭据和路径。"""
+    try:
+        with open(stderr, "rb") as f:
+            end = f.seek(0, 2)
+            f.seek(max(offset, end - 16384))
+            lines = f.read().decode("utf-8", "replace").splitlines()
+    except OSError:
+        lines = []
+    for line in reversed(lines):
+        if line.startswith("错误码：agent-binary-"):
+            return "本地智能体可执行文件检查失败"
+        if line.startswith("错误码：agent-version-check-"):
+            return "本地智能体版本检查失败"
+        if not line.startswith("Error:"):
+            continue
+        for code, reason in (
+            ("CERT_HAS_EXPIRED", "TLS 证书过期"), ("certificate has expired", "TLS 证书过期"),
+            ("UNABLE_TO_VERIFY_LEAF_SIGNATURE", "TLS 证书链校验失败"),
+            ("UNABLE_TO_GET_ISSUER_CERT_LOCALLY", "本机无法验证证书签发方"),
+            ("ENOTFOUND", "域名解析失败"), ("EAI_AGAIN", "域名解析暂时失败"),
+            ("ECONNREFUSED", "连接被拒绝"), ("ETIMEDOUT", "网络连接超时"),
+            ("ECONNRESET", "连接被重置"),
+        ):
+            if code in line:
+                return "%s（%s）" % (reason, code)
+        if "WebSocket handshake did not complete" in line:
+            return "飞书 WebSocket 握手超时"
+        if "could not resolve bot identity" in line:
+            return "飞书机器人身份查询失败"
+        break
+    return "未识别到本次启动的具体错误，请查看 bridge 的 daemon-stderr.log"
+
+
 def _restart(profile, if_stale, services, fetch, wait, notify, how, guard=None) -> list:
     from . import update
     services = services or Services()
@@ -917,6 +951,11 @@ def _restart(profile, if_stale, services, fetch, wait, notify, how, guard=None) 
                    "tree_sha256": target[1].get("tree_sha256"), "switched_at": int(time.time())})
         write_state(st)
         out.append("bridge → %s（%s）" % (target[1].get("version"), str(target[1].get("commit"))[:12]))
+    stderr = service_logs(sf)[1]
+    try:
+        offset = os.path.getsize(stderr)
+    except OSError:
+        offset = 0
     started = time.time()
     try:
         if refreshed or unfinished:  # 服务文件改过（这次或被打断的上一次）：重新加载，光重启读不到新环境
@@ -946,7 +985,8 @@ def _restart(profile, if_stale, services, fetch, wait, notify, how, guard=None) 
         out.append("bridge 已重启并连上飞书")
         return out
     # 不在线：切回原来的 bridge（如果切过）再重启一次
-    why = "重启后 %d 秒内没有连上飞书" % HEALTH_WAIT
+    action = "空闲换新" if how == "idle" else "按需重启" if if_stale else "重启"
+    why = "%s后 %d 秒内未读到飞书上线记录。%s" % (action, HEALTH_WAIT, _restart_diagnostic(stderr, offset))
     if old:
         _swap_link(bridge_link(), old)
         st = read_state()
@@ -954,9 +994,10 @@ def _restart(profile, if_stale, services, fetch, wait, notify, how, guard=None) 
         info = bridge_info(bridge_link()) or {}
         st.update({"commit": info.get("commit"), "version": info.get("version"), "tree_sha256": info.get("tree_sha256")})
         write_state(st)
+        back_started = time.time()
         services.restart(bridge_label(profile))
-        back = wait(profile, time.time() - 1, home=home)
-        why += "，已切回原来的 bridge（%s）" % ("已连上" if back else "仍没连上，请看 bridge 日志")
+        back = wait(profile, back_started - 1, home=home)
+        why += "。已切回原来的 bridge（%s）" % ("已连上" if back else "仍未读到上线记录，请看 bridge 日志")
     st = read_state()
     st["last_restart"] = _last(started, False, how, why)
     st.pop("switching", None)
@@ -1119,13 +1160,13 @@ def find_restart_jobs(exclude: tuple = ()) -> list:
     return found
 
 
-def install_restart_job(args: list, label: str = RESTART_LABEL, hour: int = 4, minute: int = 7,
+def install_restart_job(profile: str, label: str = RESTART_LABEL, hour: int = 4, minute: int = 7,
                         services: Optional[Services] = None, env: Optional[dict] = None, on_files=None) -> list:
     """写并加载每天的重启任务。on_files(路径列表) 在写文件之前调用（迁移用它先记下要新建的文件）。"""
     from . import update
     services = services or Services()
     ticket = update.app_dir() / "current" / "bin" / "ticket"
-    files = render_restart_job(ticket, args, hour, minute, label, env)
+    files = render_restart_job(ticket, ["restart", "--if-stale", "--profile", profile], hour, minute, label, env)
     if on_files:
         on_files([str(p) for p in files])
     for path, data in files.items():
@@ -1137,6 +1178,22 @@ def install_restart_job(args: list, label: str = RESTART_LABEL, hour: int = 4, m
     else:
         raise host.unsupported("装载每日重启任务")
     return [str(p) for p in files]
+
+
+def upgrade_restart_jobs(services: Optional[Services] = None) -> None:
+    """只迁移 adopt 写出的旧版每日强制重启任务。保留原时刻，不接管用户改过的文件。"""
+    from . import update
+    ad = read_state().get("adopted") or {}
+    if not ad.get("restart_jobs") or not is_managed_service(Path(ad["service"])):
+        return
+    profile = ad["profile"]
+    ticket = update.app_dir() / "current" / "bin" / "ticket"
+    env = {"LARK_CHANNEL_HOME": service_env(Path(ad["service"]))["LARK_CHANNEL_HOME"]}
+    for job in ad["restart_jobs"]:
+        label = job["label"]
+        old = render_restart_job(ticket, ["restart", "--profile", profile], job["hour"], job["minute"], label, env)
+        if all(p.is_file() and p.read_bytes() == data for p, data in old.items()):
+            install_restart_job(profile, label, job["hour"], job["minute"], services, env=env)
 
 
 # ---------- 从分开安装迁移 ----------
@@ -1210,7 +1267,7 @@ def adopt_plan_lines(plan: dict) -> list:
              "2. %s：改用固定目录的 Node 和 bridge" % plan["secrets_getter"]]
     if plan["restart_jobs"]:
         for j in plan["restart_jobs"]:
-            lines.append("3. 每天的重启任务 %s（%02d:%02d）：改成 ticket bridge restart --profile %s" % (
+            lines.append("3. 每天的重启任务 %s（%02d:%02d）：改成 ticket bridge restart --if-stale --profile %s" % (
                 j["label"], j["hour"], j["minute"], plan["profile"]))
     else:
         lines.append("3. 新建每天 04:07 的重启任务 %s（ticket bridge restart --if-stale：版本没变不重启）" % RESTART_LABEL)
@@ -1288,10 +1345,10 @@ def adopt(profile: str = "", confirm=None, services: Optional[Services] = None, 
         mark("restart-job")
         if plan["restart_jobs"]:
             for j in plan["restart_jobs"]:
-                install_restart_job(["restart", "--profile", plan["profile"]], j["label"], j["hour"], j["minute"],
+                install_restart_job(plan["profile"], j["label"], j["hour"], j["minute"],
                                     services, env=job_env)
         else:
-            install_restart_job(["restart", "--if-stale", "--profile", plan["profile"]], services=services,
+            install_restart_job(plan["profile"], services=services,
                                 env=job_env, on_files=lambda files: mark("restart-job", files))
         if plan["ticketd"]:
             mark("ticketd")

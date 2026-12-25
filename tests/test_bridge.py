@@ -281,6 +281,54 @@ class RestartTest(BridgeTestBase):
         self.assertEqual(self.svc.calls, [])
         self.assertIn("不用重启", out[0])
 
+    def test_manual_restart_still_forces_same_version_and_reports_fresh_error_only(self):
+        err = bridge.daemon_logs("claude")[1]
+        err.parent.mkdir(parents=True, exist_ok=True)
+        err.write_text("Error: certificate has expired\n")
+        sent = []
+
+        def wait(*a, **kw):
+            with err.open("a") as f:
+                f.write("Error: could not resolve bot identity via /open-apis/bot/v3/info [ENOTFOUND] private-text\n")
+            return False
+
+        with self.assertRaises(bridge.BridgeError):
+            bridge.restart("claude", services=self.svc, fetch=self.fetch, wait=wait, notify=sent.append)
+        self.assertEqual(self.svc.calls, [("restart", "ai.lark-channel-bridge.bot.claude")])
+        self.assertIn("ENOTFOUND", sent[0])
+        self.assertNotIn("private-text", sent[0])
+        self.assertNotIn("证书", sent[0])
+        self.assertIn("ENOTFOUND", bridge.doctor_line("claude"))
+
+    def test_timeout_without_new_error_does_not_reuse_old_certificate_error(self):
+        err = bridge.daemon_logs("claude")[1]
+        err.parent.mkdir(parents=True, exist_ok=True)
+        err.write_text("Error: certificate has expired\n")
+        with self.assertRaises(bridge.BridgeError) as cm:
+            bridge.restart("claude", services=self.svc, fetch=self.fetch, wait=lambda *a, **k: False)
+        self.assertNotIn("证书", str(cm.exception))
+        self.assertIn("上线记录", str(cm.exception))
+        self.assertIn("daemon-stderr.log", str(cm.exception))
+
+    def test_idle_rollback_keeps_first_failure_and_records_recovery(self):
+        err = self.tmp / "custom-stderr.log"
+        bridge._write(bridge.bridge_service_file("claude"),
+                      bridge.render_bridge_service("claude", bridge.service_path(), stderr=err))
+        self.make_current("0.4.0", commit="2" * 40)
+        sent = []
+
+        def wait(*a, **kw):
+            if len(self.svc.calls) == 1:
+                err.write_text("Error: could not resolve bot identity via /open-apis/bot/v3/info [CERT_HAS_EXPIRED]\n")
+                return False
+            return True
+
+        with self.assertRaises(bridge.BridgeError):
+            bridge.restart("claude", services=self.svc, fetch=self.fetch, wait=wait, notify=sent.append, how="idle")
+        self.assertIn("空闲换新", sent[0])
+        self.assertIn("证书过期", sent[0])
+        self.assertIn("已连上", sent[0])
+
     def test_switches_to_new_bridge_and_confirms_online(self):
         self.make_current("0.4.0", commit="2" * 40)
         self.assertIsNotNone(bridge.stale())
@@ -371,6 +419,33 @@ class RestartTest(BridgeTestBase):
 
 class AdoptTestMixin:
     """把一台「分开安装」的机器搭出来：npm 全局装的 bridge 服务、secrets-getter、每天的重启任务、ticketd 服务。"""
+
+    def test_existing_daily_job_upgrades_once_preserving_schedule_and_custom_edits(self):
+        bridge.adopt(confirm=lambda text: True, services=self.svc, fetch=self.fetch, wait=lambda *a, **k: True,
+                     run_install=self.run_install)
+        job = bridge.read_state()["adopted"]["restart_jobs"][0]
+        path = Path(job["path"])
+        self.assertIn("--if-stale", bridge.service_program(path))
+        ticket = update.app_dir() / "current" / "bin" / "ticket"
+        files = bridge.render_restart_job(ticket, ["restart", "--profile", "claude"],
+                                          job["hour"], job["minute"], job["label"],
+                                          {"LARK_CHANNEL_HOME": os.environ["LARK_CHANNEL_HOME"]})
+        self.svc.calls.clear()
+        path.write_bytes(files[path] + b"\n")
+        bridge.upgrade_restart_jobs(self.svc)
+        self.assertEqual(self.svc.calls, [])
+        path.write_bytes(files[path])
+        update.write_state({"status": "probation", "to": "0.3.0"})
+        with mock.patch.object(bridge, "Services", return_value=self.svc):
+            self.assertTrue(update.confirm(self.con, version="0.3.0"))
+        self.assertEqual(len(self.svc.calls), 1)
+        bridge.upgrade_restart_jobs(self.svc)
+        self.assertEqual(len(self.svc.calls), 1)
+        self.assertEqual(self.svc.calls[0][:2], ("load", job["label"]))
+        self.assertEqual(bridge.service_program(path), [str(ticket), "bridge", "restart", "--if-stale", "--profile", "claude"])
+        self.assertEqual(path.read_bytes(), bridge.render_restart_job(
+            ticket, ["restart", "--if-stale", "--profile", "claude"], job["hour"], job["minute"], job["label"],
+            {"LARK_CHANNEL_HOME": os.environ["LARK_CHANNEL_HOME"]})[path])
 
     def seed(self):
         self.svc = FakeServices()
@@ -470,7 +545,7 @@ class AdoptDarwinTest(AdoptTestMixin, BridgeTestBase):
         self.assertTrue(doc["EnvironmentVariables"]["PATH"].startswith(str(bridge.node_link() / "bin")))
         self.assertIn(str(bridge.node_bin()), self.getter.read_text(encoding="utf-8"))
         job = plistlib.loads((self.home / "Library/LaunchAgents/com.example.daily-restart.plist").read_bytes())
-        self.assertEqual(job["ProgramArguments"][1:], ["bridge", "restart", "--profile", "claude"])
+        self.assertEqual(job["ProgramArguments"][1:], ["bridge", "restart", "--if-stale", "--profile", "claude"])
         self.assertEqual(job["StartCalendarInterval"], {"Hour": 4, "Minute": 7})
         self.assertEqual(len(self.installs), 1)
         self.assertEqual((lc / "config.json").read_text(encoding="utf-8"), '{"secret": "do-not-touch"}')
@@ -509,7 +584,7 @@ class AdoptDarwinTest(AdoptTestMixin, BridgeTestBase):
         self.assertEqual(parts[:2], [str(bridge.node_link() / "bin"), str(bridge.bin_dir())])
         self.assertIn(self.npm, parts)  # npm 全局装的工具、npx 还在 PATH 上
         job = plistlib.loads((self.home / "Library/LaunchAgents/com.example.daily-restart.plist").read_bytes())
-        self.assertEqual(job["ProgramArguments"][1:], ["bridge", "restart", "--profile", "claude"])
+        self.assertEqual(job["ProgramArguments"][1:], ["bridge", "restart", "--if-stale", "--profile", "claude"])
         self.assertEqual(job["EnvironmentVariables"]["LARK_CHANNEL_HOME"], os.environ["LARK_CHANNEL_HOME"])
         self.assertNotIn("LARK_CHANNEL", job["EnvironmentVariables"])
 

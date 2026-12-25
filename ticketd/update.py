@@ -943,8 +943,9 @@ def confirm(con, version: Optional[str] = None, now: Optional[float] = None) -> 
         if not host.is_windows():  # Windows 第一批仍用 npm 装的 bridge，不随版本换
             from . import bridge
             pending_bridge = bridge.note_pending(con)
-    except Exception:
-        pass
+            bridge.upgrade_restart_jobs()
+    except Exception as e:
+        print("update: 新版本已确认，检查 bridge 待生效版本或更新每日任务失败：%r" % (e,), flush=True)
     event(con, "confirmed", "%s 自检通过%s%s" % (version, "，启动器已更新" if replaced else "",
                                                 "，新 bridge %s 待生效" % pending_bridge if pending_bridge else ""),
           dedupe=False)
