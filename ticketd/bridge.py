@@ -885,12 +885,13 @@ def _restart_diagnostic(stderr: str, offset: int) -> str:
             lines = f.read().decode("utf-8", "replace").splitlines()
     except OSError:
         lines = []
+    stage = ""
     for line in reversed(lines):
         if line.startswith("错误码：agent-binary-"):
             return "本地智能体可执行文件检查失败"
         if line.startswith("错误码：agent-version-check-"):
             return "本地智能体版本检查失败"
-        if not line.startswith("Error:"):
+        if not line.startswith(("Error:", "⚠ [sdk.error]")):
             continue
         for code, reason in (
             ("CERT_HAS_EXPIRED", "TLS 证书过期"), ("certificate has expired", "TLS 证书过期"),
@@ -901,13 +902,13 @@ def _restart_diagnostic(stderr: str, offset: int) -> str:
             ("ECONNRESET", "连接被重置"),
         ):
             if code in line:
-                return "%s（%s）" % (reason, code)
-        if "WebSocket handshake did not complete" in line:
-            return "飞书 WebSocket 握手超时"
-        if "could not resolve bot identity" in line:
-            return "飞书机器人身份查询失败"
-        break
-    return "未识别到本次启动的具体错误，请查看 bridge 的 daemon-stderr.log"
+                return "启动日志出现%s（%s）" % (reason, code)
+        # SDK 先输出具体网络错误，退出时常只剩握手超时或身份查询失败。
+        if not stage and "WebSocket handshake did not complete" in line:
+            stage = "飞书 WebSocket 握手超时"
+        if not stage and "could not resolve bot identity" in line:
+            stage = "飞书机器人身份查询失败"
+    return stage or "未识别到本次启动的具体错误，请查看 bridge 的 daemon-stderr.log"
 
 
 def _restart(profile, if_stale, services, fetch, wait, notify, how, guard=None) -> list:

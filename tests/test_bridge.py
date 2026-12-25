@@ -310,6 +310,14 @@ class RestartTest(BridgeTestBase):
         self.assertIn("上线记录", str(cm.exception))
         self.assertIn("daemon-stderr.log", str(cm.exception))
 
+    def test_sdk_error_is_not_hidden_by_generic_handshake_timeout(self):
+        err = self.tmp / "sdk.log"
+        err.write_text('⚠ [sdk.error] args=["[ws]","getaddrinfo ENOTFOUND example.invalid"]\n'
+                       'Error: WebSocket handshake did not complete within 15000ms\n', encoding="utf-8")
+        reason = bridge._restart_diagnostic(str(err), 0)
+        self.assertIn("ENOTFOUND", reason)
+        self.assertNotIn("example.invalid", reason)
+
     def test_idle_rollback_keeps_first_failure_and_records_recovery(self):
         err = self.tmp / "custom-stderr.log"
         bridge._write(bridge.bridge_service_file("claude"),
