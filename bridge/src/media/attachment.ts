@@ -1,22 +1,41 @@
 import type { AgentAttachment as PolicyAttachment } from '../policy/run-policy';
 import type { BridgePromptAttachment } from '../agent/prompt';
 
-export type AttachmentKind = 'image' | 'file' | 'audio' | 'video' | 'sticker';
 export type AttachmentDecision = 'accepted' | 'rejected' | 'skipped';
 
-export interface AttachmentCandidate {
-  absPath: string;
-  kind: AttachmentKind;
-  size: number;
-  mime: string;
-  hash: string;
+interface AttachmentSource {
   source: 'lark';
   sourceMessageId: string;
   sourceFileKey: string;
   originalName?: string;
 }
 
-export interface NormalizedAttachment extends AttachmentCandidate {
+export interface AttachmentCandidate extends AttachmentSource {
+  absPath: string;
+  kind: 'image' | 'file' | 'sticker';
+  size: number;
+  mime: string;
+  hash: string;
+}
+
+export interface UnsupportedMedia extends AttachmentSource {
+  kind: 'audio' | 'video';
+}
+
+export interface SkippedMedia extends UnsupportedMedia {
+  decision: 'skipped';
+  rejectionReason: 'unsupported-kind';
+  requiredness: 'optional';
+  absPath?: never;
+  path?: never;
+  size?: never;
+  mime?: never;
+  hash?: never;
+}
+
+export type NormalizedAttachment = NormalizedFile | SkippedMedia;
+
+export interface NormalizedFile extends AttachmentCandidate {
   path: string;
   requiredness: 'required' | 'optional';
   decision: AttachmentDecision;
@@ -54,7 +73,7 @@ const MIME_EXT: Record<string, string> = {
 };
 
 export function normalizeAttachments(
-  candidates: readonly AttachmentCandidate[],
+  candidates: readonly (AttachmentCandidate | UnsupportedMedia)[],
   options: Partial<AttachmentPolicyOptions> = {},
 ): NormalizedAttachment[] {
   const policy = { ...DEFAULT_POLICY, ...options };
@@ -62,6 +81,9 @@ export function normalizeAttachments(
   let acceptedBytes = 0;
 
   return candidates.map((candidate) => {
+    if (!('absPath' in candidate)) {
+      return { ...candidate, requiredness: 'optional', decision: 'skipped', rejectionReason: 'unsupported-kind' };
+    }
     const base = {
       ...candidate,
       path: candidate.absPath,
@@ -126,9 +148,6 @@ function earlyDecision(
   if (candidate.kind === 'sticker') {
     return { decision: 'skipped', rejectionReason: 'sticker' };
   }
-  if (candidate.kind === 'audio' || candidate.kind === 'video') {
-    return { decision: 'skipped', rejectionReason: 'unsupported-kind' };
-  }
   if (candidate.kind === 'image' && !IMAGE_MIME_EXT[candidate.mime.toLowerCase()]) {
     return { decision: 'rejected', rejectionReason: 'unsupported-image-mime' };
   }
@@ -136,7 +155,7 @@ function earlyDecision(
 }
 
 function reject(
-  base: Omit<NormalizedAttachment, 'decision' | 'rejectionReason'>,
+  base: Omit<NormalizedFile, 'decision' | 'rejectionReason'>,
   reason: string,
 ): NormalizedAttachment {
   return { ...base, decision: 'rejected', rejectionReason: reason };

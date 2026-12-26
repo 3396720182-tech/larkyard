@@ -50,22 +50,42 @@ describe('routeTicketMessage', () => {
   });
 
   it('leaves quotes of non-ticket messages to the bridge session', async () => {
-    const t = fakeTicket({ lookup: miss });
+    const t = fakeTicket({ reply: miss });
     const out = await routeTicketMessage(
       { messageId: 'om_2', content: '这个怎么看', quotedId: 'om_1', hasResources: false }, t.run);
     expect(out).toBeUndefined();
-    expect(t.calls).toEqual([['lookup', '--message', 'om_1']]);
+    expect(t.calls).toEqual([['reply', '--quote', 'om_1', '--message', 'om_2', '--text=这个怎么看']]);
   });
 
   it('forwards a follow-up on a quoted ticket message straight to the ticket', async () => {
-    const t = fakeTicket({ lookup: ok('T0005\n'), send: ok('📨 已转给 T0005\n') });
+    const t = fakeTicket({ reply: ok('T0005\n📨 已转给 T0005\n⚠️ 无心跳\n') });
     const out = await routeTicketMessage(
-      { messageId: 'om_2', content: '第二张改成竖版', quotedId: 'om_1', hasResources: false }, t.run);
+      { messageId: 'om_2', content: '--第二张改成竖版', quotedId: 'om_1', hasResources: false }, t.run);
+    expect(t.calls).toEqual([['reply', '--quote', 'om_1', '--message', 'om_2', '--text=--第二张改成竖版']]);
+    expect(out).toEqual({ ticket: 'T0005', action: 'send', reply: '📨 已转给 T0005\n⚠️ 无心跳' });
+  });
+
+  it('uses lookup then send only when the older CLI explicitly rejects the reply command', async () => {
+    const t = fakeTicket({
+      reply: err("usage: ticket ...\nticket: error: argument cmd: invalid choice: 'reply' (choose from 'lookup', 'send')\n"),
+      lookup: ok('T0005\n'), send: ok('已转给 T0005\n'),
+    });
+    const out = await routeTicketMessage(
+      { messageId: 'om_2', content: '补充', quotedId: 'om_1', hasResources: false }, t.run);
     expect(t.calls).toEqual([
+      ['reply', '--quote', 'om_1', '--message', 'om_2', '--text=补充'],
       ['lookup', '--message', 'om_1'],
-      ['send', 'T0005', '--message', 'om_2', '--text', '第二张改成竖版'],
+      ['send', 'T0005', '--message', 'om_2', '--text', '补充'],
     ]);
-    expect(out).toEqual({ ticket: 'T0005', action: 'send', reply: '📨 已转给 T0005' });
+    expect(out).toEqual({ ticket: 'T0005', action: 'send', reply: '已转给 T0005' });
+  });
+
+  it('does not replay a failed reply as a legacy send', async () => {
+    const t = fakeTicket({ reply: err('错误：数据库被占用') });
+    const out = await routeTicketMessage(
+      { messageId: 'om_2', content: '补充', quotedId: 'om_1', hasResources: false }, t.run);
+    expect(t.calls.map(a => a[0])).toEqual(['reply']);
+    expect(out?.reply).toBe('错误：数据库被占用');
   });
 
   it('leaves messages with attachments to the bridge session', async () => {
@@ -120,7 +140,7 @@ describe('routeTicketMessage: control words on a quoted ticket message', () => {
   });
 
   it('relays the CLI error when the command is refused', async () => {
-    const t = fakeTicket({ lookup: ok('T0005\n'), send: err('错误：T0005 已停止；要接着做先恢复（ticket release T0005），或者开新单\n') });
+    const t = fakeTicket({ reply: { ...err('错误：T0005 已停止；要接着做先恢复（ticket release T0005），或者开新单\n'), stdout: 'T0005\n' } });
     const out = await routeTicketMessage(quoted('再改一下'), t.run);
     expect(out).toEqual({ ticket: 'T0005', action: 'send', reply: '错误：T0005 已停止；要接着做先恢复（ticket release T0005），或者开新单' });
   });
@@ -136,7 +156,7 @@ describe('routeTicketMessage: 授权 / 放开 go back to the bridge session (T01
     '放开 socket /var/run/docker.sock',
     '放开本机网络，让它连数据库',
   ])('%s returns to the session without starting ticket', async (content) => {
-    const t = fakeTicket({ lookup: ok('T0005\n'), send: ok('📨 已转给 T0005\n') });
+    const t = fakeTicket({ reply: ok('T0005\n📨 已转给 T0005\n') });
     const out = await routeTicketMessage(quoted(content), t.run);
     // 主会话按约定执行 ticket grant：worker 不能给自己授权，转给它只会再报一次没权限
     expect(out).toBeUndefined();
@@ -144,14 +164,14 @@ describe('routeTicketMessage: 授权 / 放开 go back to the bridge session (T01
   });
 
   it('ignores a leading @mention and still hands back', async () => {
-    const t = fakeTicket({ lookup: ok('T0005\n'), send: ok('📨 已转给 T0005\n') });
+    const t = fakeTicket({ reply: ok('T0005\n📨 已转给 T0005\n') });
     const out = await routeTicketMessage(quoted('@Larkyard 授权 /Users/x/dir'), t.run);
     expect(out).toBeUndefined();
     expect(t.calls).toEqual([]);
   });
 
   it('keeps forwarding ordinary follow-ups that only mention the words', async () => {
-    const t = fakeTicket({ lookup: ok('T0005\n'), send: ok('📨 已转给 T0005\n') });
+    const t = fakeTicket({ reply: ok('T0005\n📨 已转给 T0005\n') });
     for (const content of ['这个要先授权吗', '我已经放开了，接着做', '第二张改成竖版']) {
       const out = await routeTicketMessage(quoted(content), t.run);
       expect(out?.action).toBe('send');
@@ -196,7 +216,7 @@ describe('routeTicketMessage: control word with an explicit ticket id', () => {
 
 describe('routeTicketMessage: when the ticket CLI cannot run', () => {
   it('leaves the message to the bridge session', async () => {
-    const t = fakeTicket({ lookup: undefined });
+    const t = fakeTicket({ reply: undefined });
     const out = await routeTicketMessage(
       { messageId: 'om_2', content: '再改一下', quotedId: 'om_1', hasResources: false }, t.run);
     expect(out).toBeUndefined();
@@ -236,6 +256,15 @@ describe('createTicketRunner (real process)', () => {
   it('resolves undefined when the binary is missing', async () => {
     const run = createTicketRunner('/nonexistent/ticket');
     expect(await run(['ls'])).toBeUndefined();
+  });
+
+  it('does not hand an interrupted reply back to the agent for a second execution', async () => {
+    const bin = await script('setTimeout(() => {}, 60000);');
+    const out = await routeTicketMessage(
+      { messageId: 'om_2', content: '补充', quotedId: 'om_1', hasResources: false },
+      createTicketRunner(bin, 300),
+    );
+    expect(out?.reply).toContain('未能确认');
   });
 
   it('kills a hung call and resolves undefined after the timeout', async () => {
@@ -282,9 +311,9 @@ describe('board and hello cards (T0139)', () => {
   });
 
   it('a quoted 帮助 is still a follow-up on the quoted ticket', async () => {
-    const t = fakeTicket({ lookup: ok('T0005\n'), send: ok('已转给 T0005') });
+    const t = fakeTicket({ reply: ok('T0005\n已转给 T0005') });
     await routeTicketMessage({ messageId: 'om_2', content: '帮助', quotedId: 'om_1', hasResources: false }, t.run);
-    expect(t.calls[0]).toEqual(['lookup', '--message', 'om_1']);
+    expect(t.calls[0]).toEqual(['reply', '--quote', 'om_1', '--message', 'om_2', '--text=帮助']);
   });
 });
 

@@ -1,5 +1,5 @@
 import { maskEmails } from './mask-email';
-import type { Block, RunState, ToolEntry } from './run-state';
+import { footerLabels, type Block, type RunState, type ToolEntry } from './run-state';
 import { toolHeaderText } from './tool-render';
 
 /**
@@ -28,7 +28,7 @@ export function renderText(state: RunState): string {
   } else if (state.terminal === 'error' && state.errorMsg) {
     parts.push(`⚠️ agent 失败:${state.errorMsg}`);
   } else if (state.terminal === 'running' && state.footer) {
-    parts.push(footerLine(state.footer));
+    parts.push(footerLine(footerLabels[state.footer]));
   }
 
   // Strip raw emails so the Feishu tenant audit doesn't reject the message
@@ -54,17 +54,17 @@ function toolLine(tool: ToolEntry): string {
   return `> ${toolHeaderText(tool)}`;
 }
 
-function footerLine(status: 'thinking' | 'tool_running' | 'streaming'): string {
-  if (status === 'thinking') return '_🧠 正在思考…_';
-  if (status === 'tool_running') return '_🧰 正在调用工具…_';
-  return '_✍️ 正在输出…_';
+function footerLine(label: string): string {
+  return `_${label}…_`;
 }
+
+const runningFooters = new Set(Object.values(footerLabels).map(footerLine));
 
 /** Remove only the running footer appended by renderText, keeping the displayed body. */
 export function freezeProgress(content: string): string {
   const start = content.lastIndexOf('\n\n');
   const last = start < 0 ? content : content.slice(start + 2);
-  if (last === footerLine('thinking') || last === footerLine('tool_running') || last === footerLine('streaming')) {
+  if (runningFooters.has(last)) {
     return start < 0 ? '' : content.slice(0, start);
   }
   return content;

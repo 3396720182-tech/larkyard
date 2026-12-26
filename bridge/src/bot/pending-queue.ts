@@ -3,10 +3,12 @@ import { log } from '../core/logger';
 
 interface PendingEntry {
   messages: NormalizedMessage[];
+  readyAt: number;
+  cleanup?: () => void;
   timer?: NodeJS.Timeout;
 }
 
-export type FlushHandler = (scope: string, batch: NormalizedMessage[]) => void;
+export type FlushHandler = (scope: string, batch: NormalizedMessage[]) => void | Promise<void>;
 
 /**
  * Per-scope debounce queue. `scope` is the session scope string (typically
@@ -16,7 +18,7 @@ export type FlushHandler = (scope: string, batch: NormalizedMessage[]) => void;
  *
  * `block(scope)` pauses the debounce timer while an agent run is active on
  * that scope — pushed messages still accumulate but no flush fires until
- * `unblock(scope)`, which arms a fresh quiet window.
+ * `unblock(scope)`, which only waits out any remaining quiet time.
  *
  * Commands should bypass this queue — they're cheap and should be responsive.
  */
@@ -26,24 +28,28 @@ export class PendingQueue {
   private readonly delayMs: number;
   private readonly onFlush: FlushHandler;
 
-  constructor(delayMs: number, onFlush: FlushHandler) {
+  constructor(
+    delayMs: number,
+    onFlush: FlushHandler,
+    private readonly onFirst?: (msg: NormalizedMessage) => (() => void) | undefined,
+  ) {
     this.delayMs = delayMs;
     this.onFlush = onFlush;
   }
 
   push(scope: string, msg: NormalizedMessage): number {
-    const existing = this.map.get(scope);
-    if (existing) {
-      if (existing.timer) clearTimeout(existing.timer);
-      existing.messages.push(msg);
-      existing.timer = this.blocked.has(scope) ? undefined : this.armTimer(scope);
-      return existing.messages.length;
+    const readyAt = performance.now() + this.delayMs;
+    let entry = this.map.get(scope);
+    if (!entry) {
+      entry = { messages: [], readyAt, cleanup: this.onFirst?.(msg) };
+      this.map.set(scope, entry);
+    } else {
+      if (entry.timer) clearTimeout(entry.timer);
+      entry.readyAt = readyAt;
     }
-    this.map.set(scope, {
-      messages: [msg],
-      timer: this.blocked.has(scope) ? undefined : this.armTimer(scope),
-    });
-    return 1;
+    entry.messages.push(msg);
+    if (!this.blocked.has(scope)) entry.timer = this.armTimer(scope, this.delayMs);
+    return entry.messages.length;
   }
 
   cancel(scope: string): NormalizedMessage[] {
@@ -51,14 +57,12 @@ export class PendingQueue {
     if (!entry) return [];
     if (entry.timer) clearTimeout(entry.timer);
     this.map.delete(scope);
+    entry.cleanup?.();
     return entry.messages;
   }
 
   cancelAll(): void {
-    for (const entry of this.map.values()) {
-      if (entry.timer) clearTimeout(entry.timer);
-    }
-    this.map.clear();
+    for (const scope of this.map.keys()) this.cancel(scope);
     this.blocked.clear();
   }
 
@@ -74,29 +78,29 @@ export class PendingQueue {
     log.info('queue', 'blocked', { scope, queued: entry?.messages.length ?? 0 });
   }
 
-  /** Resume the debounce timer; arms a fresh quiet window if anything queued. */
+  /** Keep the handoff asynchronous even if the quiet window already elapsed. */
   unblock(scope: string): void {
     if (!this.blocked.has(scope)) return;
     this.blocked.delete(scope);
     const entry = this.map.get(scope);
     log.info('queue', 'unblocked', { scope, queued: entry?.messages.length ?? 0 });
-    if (!entry || entry.messages.length === 0) return;
-    if (entry.timer) clearTimeout(entry.timer);
-    entry.timer = this.armTimer(scope);
+    if (entry) entry.timer = this.armTimer(scope, Math.max(0, Math.ceil(entry.readyAt - performance.now())));
   }
 
-  private armTimer(scope: string): NodeJS.Timeout {
-    return setTimeout(() => this.flush(scope), this.delayMs);
+  private armTimer(scope: string, delayMs: number): NodeJS.Timeout {
+    return setTimeout(() => this.flush(scope), delayMs);
   }
 
-  private flush(scope: string): void {
+  private async flush(scope: string): Promise<void> {
     const entry = this.map.get(scope);
     if (!entry) return;
     this.map.delete(scope);
     try {
-      this.onFlush(scope, entry.messages);
+      await this.onFlush(scope, entry.messages);
     } catch (err) {
       log.fail('queue', err, { scope, batchSize: entry.messages.length });
+    } finally {
+      entry.cleanup?.();
     }
   }
 }

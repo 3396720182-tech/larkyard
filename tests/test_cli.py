@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -22,6 +23,20 @@ class CliTest(TicketdTestCase):
         e.update(env or {})
         return subprocess.run([TICKET] + list(args), capture_output=True, text=True, env=e)
 
+    def test_lookup_does_not_load_unrelated_command_modules(self):
+        # 独立进程还原 bridge 每次查单时的导入，不给机器速度设阈值。
+        code = """
+import sys
+from ticketd import cli
+rc = cli.main(['lookup', '--message', 'om_missing'])
+for name in ('card', 'console', 'worker', 'migrate', 'update', 'skills'):
+    if 'ticketd.' + name in sys.modules:
+        print(name)
+sys.exit(rc)
+"""
+        p = subprocess.run([sys.executable, "-B", "-c", code], cwd=REPO, capture_output=True, text=True)
+        self.assertEqual((p.returncode, p.stdout, p.stderr), (1, "", ""))
+
     def test_new_prints_ack_and_lookup(self):
         req = self.tmp / "req.txt"
         req.write_text("帮我整理一下 X", encoding="utf-8")
@@ -35,11 +50,54 @@ class CliTest(TicketdTestCase):
         p = self.run_cli("lookup", "--message", "om_nope")
         self.assertEqual((p.returncode, p.stdout.strip()), (1, ""))
 
+    def test_reply_matches_send_and_deduplicates_the_message(self):
+        from ticketd import core
+        ticket = self.new_ticket()
+        core.hold(self.con, ticket)
+        for _ in range(2):
+            p = self.run_cli("reply", "--quote", "om_1", "--message", "om_2", "--text=--补充一行")
+            self.assertEqual((p.returncode, p.stdout, p.stderr),
+                             (0, ticket + "\n已转给 " + ticket + "（暂停中，放开后处理）\n", ""))
+        rows = self.con.execute("SELECT ticket_id, text FROM inputs WHERE kind='followup'").fetchall()
+        self.assertEqual([tuple(r) for r in rows], [(ticket, "--补充一行")])
+
+    def test_reply_distinguishes_lookup_miss_from_refused_followup(self):
+        from ticketd import core
+        ticket = self.new_ticket()
+        core.stop(self.con, ticket)
+        for quote in ("om_unknown", "om_1"):
+            p = self.run_cli("reply", "--quote", quote, "--message", "om_2", "--text=追问")
+            if quote == "om_unknown":
+                self.assertEqual((p.returncode, p.stdout, p.stderr), (1, "", ""))
+            else:
+                self.assertEqual((p.returncode, p.stdout), (2, ticket + "\n"))
+                self.assertIn("已停止", p.stderr)
+        self.assertIsNone(core.lookup(self.con, "om_2"))
+
     def test_errors_exit_2(self):
         p = self.run_cli("new", "--chat", "oc_1", "--message", "om_9", "--title", "t", "--slug", "s",
                          "--request", "x", "--ack", "a", "--note", "字" * 31)
         self.assertEqual(p.returncode, 2)
         self.assertIn("错误", p.stderr)
+
+    def test_fast_commands_skip_unrelated_parsers_and_keep_their_help(self):
+        from contextlib import redirect_stdout
+        from io import StringIO
+        from unittest.mock import patch
+        from ticketd import cli
+
+        full = cli.build_parser()
+        for command in ("new", "send", "lookup", "reply"):
+            with self.subTest(command=command):
+                expected = StringIO()
+                with redirect_stdout(expected), self.assertRaises(SystemExit):
+                    full.parse_args([command, "--help"])
+                actual = StringIO()
+                with patch.object(cli, "add_migrate_args", side_effect=AssertionError("加载了迁移命令")), \
+                        redirect_stdout(actual), self.assertRaises(SystemExit) as done:
+                    cli.main([command, "--help"])
+                self.assertEqual(done.exception.code, 0)
+                self.assertEqual(actual.getvalue(), expected.getvalue())
 
     def test_report_uses_env_ticket(self):
         self.run_cli("new", "--chat", "oc_1", "--message", "om_9", "--title", "t", "--slug", "s",
@@ -436,6 +494,26 @@ class CliProjectTest(TicketdTestCase):
     def new(self, msg, title, *extra):
         return self.run_cli("new", "--chat", "oc_1", "--message", msg, "--title", title, "--slug", "s" + msg[-1],
                             "--request", "x", "--ack", "a", *extra)
+
+    def test_new_stores_the_request_used_for_project_matching(self):
+        from unittest.mock import patch
+        from ticketd import cli, core, projects
+        source = self.tmp / "request.txt"
+        source.write_text("整理周报", encoding="utf-8")
+        args = cli.build_parser().parse_args([
+            "new", "--chat", "oc_1", "--message", "om_1", "--title", "整理", "--slug", "report",
+            "--request-file", str(source), "--ack", "开始",
+        ])
+
+        def match(project, title, request, note, grants):
+            self.assertEqual(request, "整理周报")
+            source.write_text("另一份请求", encoding="utf-8")
+            return "周报", []
+
+        with patch.object(projects, "resolve", side_effect=match):
+            cli.cmd_new(self.con, args)
+        ticket = core.get(self.con, "T0001")
+        self.assertEqual((ticket["project"], ticket["request_text"]), ("周报", "整理周报"))
 
     def test_new_ticket_records_project_and_ack_line(self):
         p = self.run_cli("project", "new", "控制台", "--keyword", "控制台")

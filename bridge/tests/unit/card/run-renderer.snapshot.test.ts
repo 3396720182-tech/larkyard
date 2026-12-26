@@ -7,11 +7,27 @@ import {
   reduce,
   type RunState,
 } from '../../../src/card/run-state.js';
-import { renderText } from '../../../src/card/text-renderer.js';
+import { freezeProgress, renderText } from '../../../src/card/text-renderer.js';
 import type { AgentEvent } from '../../../src/agent/types.js';
 import { normalizeCard } from '../../helpers/card-normalize.js';
 
 describe('run card renderer snapshots', () => {
+  it('keeps the 401 retry notice out of frozen content, recovery, stop and timeout', () => {
+    const retry = stateFrom([{ type: 'text', delta: '已有进度' }, { type: 'auth_retry' }]);
+    expect(renderText(retry)).toContain('401');
+    expect(JSON.stringify(renderCard(retry))).toContain('正在重试');
+    expect(freezeProgress(renderText(retry))).toBe('已有进度');
+    for (const next of [
+      reduce(retry, { type: 'thinking', delta: '继续' }),
+      reduce(retry, { type: 'text', delta: '继续' }),
+      markInterrupted(retry),
+      markIdleTimeout(retry, 1),
+    ]) {
+      expect(renderText(next)).not.toContain('401');
+      expect(JSON.stringify(renderCard(next))).not.toContain('重试');
+    }
+  });
+
   it('renders initial running state', () => {
     expectCard(initialState).toMatchSnapshot();
   });

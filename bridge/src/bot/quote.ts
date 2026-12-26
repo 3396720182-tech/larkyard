@@ -1,11 +1,18 @@
 import type {
   ApiMessageItem,
   LarkChannel,
+  NormalizedMessage,
   RawMessageEvent,
 } from '@larksuite/channel';
 import { normalize } from '@larksuite/channel';
 import { log } from '../core/logger';
 import { expandInteractiveCard } from './interactive-card';
+
+/** Intake already resolved threadId. The topic root is a routing anchor, not a quote. */
+export function quotedMessageId(msg: NormalizedMessage): string | undefined {
+  if (msg.threadId && msg.replyToMessageId === msg.rootId) return undefined;
+  return msg.replyToMessageId || undefined;
+}
 
 export interface QuotedContext {
   messageId: string;

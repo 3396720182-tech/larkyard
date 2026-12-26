@@ -13,6 +13,7 @@ from typing import Iterable, List, Optional
 from . import config, db, host, states, templates
 
 STATUSES = ("ready", "blocked", "failed", "dropped", "waiting", "progress")
+EXECUTORS = ("claude", "codex")
 
 
 class TicketError(Exception):
@@ -149,7 +150,7 @@ def create_ticket(con: sqlite3.Connection, *, chat_id: str, message_id: str, tit
     if not request_text.strip():
         raise TicketError("用户原话为空")
     executor = executor or config.executor()
-    if executor not in ("claude", "codex"):  # 与 executors.NAMES 一致；core 不 import executors，保持轻量
+    if executor not in EXECUTORS:
         raise TicketError("未知执行器：%r（可选 claude / codex）" % executor)
     paths = [_norm_grant(p) for p in grant_paths]
     from . import usage

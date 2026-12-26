@@ -89,6 +89,76 @@ describe('markdown stream startup failures', () => {
   beforeAll(() => vi.stubEnv('LARK_STREAM_TERMINAL_GRACE_MS', '3000'));
   afterAll(() => vi.unstubAllEnvs());
 
+  it.each([
+    ['auth_retry', '401'], ['service_retry', '503'],
+  ] as const)('Claude Markdown %s 在正文前提示一次，恢复后清除', async (type, status) => {
+    const frames: string[] = [];
+    const h = await createHarness({
+      agentKind: 'claude',
+      createCard: async (card) => {
+        frames.push(JSON.stringify(card));
+        return { cardId: 'card_1' };
+      },
+      updateCardById: async (_, card) => { frames.push(JSON.stringify(card)); },
+    });
+    const resume = deferred<void>();
+    async function* events(): AsyncGenerator<AgentEvent> {
+      yield { type };
+      yield { type };
+      await resume.promise;
+      yield { type: 'text', delta: '恢复后的答案' };
+      yield { type: 'done', terminationReason: 'normal' };
+    }
+    const run = h.agent.run.bind(h.agent);
+    vi.spyOn(h.agent, 'run').mockImplementation(opts => Object.assign(run(opts), { events: events() }));
+    await startTestBridge(h);
+    await h.channel.handlers.message?.(message('om_retry', 'run'));
+    try {
+      await waitFor(() => h.channel.sent.length === 1);
+      expect(frames[0]).toContain(status);
+    } finally {
+      resume.resolve();
+    }
+    await waitFor(() => h.channel.rawClient.im.v1.messageReaction.delete.mock.calls.length > 0);
+    expect(h.channel.sent).toHaveLength(1);
+    expect(frames.filter(frame => frame.includes('正在重试'))).toHaveLength(1);
+    expect(frames.at(-1)).toContain('恢复后的答案');
+    expect(frames.at(-1)).not.toContain(status);
+  });
+
+  it.each([
+    ['auth_retry', '401', '认证失败'], ['service_retry', '503', '服务暂不可用'],
+  ] as const)('Claude 卡片模式连续 %s 只展示一次，最终错误覆盖提示', async (type, status, reason) => {
+    const frames: string[] = [];
+    const h = await createHarness({
+      agentKind: 'claude',
+      messageReply: 'card',
+      events: [
+        { type },
+        { type },
+        { type: 'error', message: reason + '（HTTP ' + status + '）', terminationReason: 'failed' },
+      ],
+      stream: async (_, input) => {
+        const { card } = input as {
+          card: { initial: object; producer(ctrl: { update(next: object): Promise<void> }): Promise<void> };
+        };
+        frames.push(JSON.stringify(card.initial));
+        await card.producer({ update: async next => { frames.push(JSON.stringify(next)); } });
+      },
+    });
+    const info = vi.spyOn(log, 'info');
+    await startTestBridge(h);
+    await h.channel.handlers.message?.(message('om_retry_card', 'run'));
+    await waitFor(() => info.mock.calls.some(([phase, event]) => phase === 'flush' && event === 'end'));
+    expect(frames[0]).toContain(status);
+    expect(frames.filter(frame => frame.includes('正在重试'))).toHaveLength(1);
+    expect(frames.at(-1)).not.toContain('正在重试');
+    expect(frames.at(-1)?.split(status)).toHaveLength(2);
+    expect(frames).toHaveLength(2);
+    expect(h.channel.sent).toHaveLength(0);
+    expect(h.channel.rawClient.im.v1.messageReaction.create).not.toHaveBeenCalled();
+  });
+
   it('does not leave the IM queue blocked when the agent exits before stream producer starts', async () => {
     const h = await createHarness();
     await startTestBridge(h);
@@ -106,6 +176,40 @@ describe('markdown stream startup failures', () => {
     );
     expect(lastMarkdown(h.channel)).toContain('agent 失败');
     expect(lastMarkdown(h.channel)).toContain('codex exited with code 1');
+  });
+
+  it.each(['markdown', 'text'] as const)('%s 排队立即确认，同批只确认一次，停止清除待处理表情', async (messageReply) => {
+    const h = await createHarness({ messageReply });
+    const gate = deferred<void>();
+    async function* events(): AsyncGenerator<AgentEvent> {
+      yield { type: 'system' };
+      await gate.promise;
+      yield { type: 'text', delta: 'answer' };
+      yield { type: 'done', terminationReason: 'normal' };
+    }
+    const run = h.agent.run.bind(h.agent);
+    vi.spyOn(h.agent, 'run').mockImplementation(opts => Object.assign(run(opts), { events: events() }));
+    const reactions = h.channel.rawClient.im.v1.messageReaction;
+    await startTestBridge(h);
+    try {
+      await h.channel.handlers.message?.(message('om_first', 'first'));
+      expect(reactions.create).toHaveBeenCalledTimes(1);
+      expect(h.agent.runOptions).toHaveLength(0);
+      await waitFor(() => h.agent.runOptions.length === 1);
+      await h.channel.handlers.message?.(message('om_next', 'next'));
+      await h.channel.handlers.message?.(message('om_more', 'more'));
+      expect(reactions.create).toHaveBeenCalledTimes(2);
+      expect(h.agent.runOptions).toHaveLength(1);
+      await h.channel.handlers.message?.(message('om_stop', '/stop'));
+      await waitFor(() => reactions.delete.mock.calls.length > 0);
+      expect(reactions.delete).toHaveBeenCalledWith(expect.objectContaining({
+        path: { message_id: 'om_next', reaction_id: 'reaction_1' },
+      }));
+    } finally {
+      gate.resolve();
+    }
+    await waitFor(() => reactions.delete.mock.calls.length === 2);
+    expect(h.agent.runOptions).toHaveLength(1);
   });
 
   it('does not wait for the working reaction before draining a failed agent run', async () => {
@@ -679,7 +783,7 @@ async function createHarness(options: {
     codex: {
       binaryPath: '/usr/local/bin/codex',
     },
-    ...(options.messageReply ? { preferences: { messageReply: options.messageReply } } : {}),
+    ...(options.messageReply ? { preferences: { messageReply: options.messageReply, messageReplyMigrated: true } } : {}),
   });
   const profileConfig = {
     ...baseProfileConfig,

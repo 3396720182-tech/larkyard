@@ -6,7 +6,7 @@ import sys
 import time
 from pathlib import Path
 
-from . import card, config, core, db, executors, host, metrics, safefs, templates, usage, worker
+from . import config, core, db, host, safefs, templates, usage
 
 HEARTBEAT_STALE = 60
 
@@ -28,7 +28,17 @@ def _text(args, name: str) -> str:
     return value
 
 
-def build_parser() -> argparse.ArgumentParser:
+def add_migrate_args(ap) -> None:
+    ap.add_argument("--dry-run", action="store_true", help="只列出要做的事，不改任何东西（在哪儿都能跑）")
+    ap.add_argument("--undo", action="store_true", help="按备份退回迁移前的样子")
+    ap.add_argument("--profile", default="", help="bridge 的 profile（默认取 ticketd 服务里的 LARK_CHANNEL_PROFILE）")
+    ap.add_argument("--yes", action="store_true", help=argparse.SUPPRESS)  # install.sh 已经确认过
+    ap.add_argument("--update-url", default="", help=argparse.SUPPRESS)
+    ap.add_argument("--channel", default="", help=argparse.SUPPRESS)
+    ap.add_argument("--installed-now", action="store_true", help=argparse.SUPPRESS)
+
+
+def build_parser(command: str = "") -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="ticket", description="ticketd 工单命令")
     sub = p.add_subparsers(dest="cmd", required=True)
 
@@ -46,7 +56,7 @@ def build_parser() -> argparse.ArgumentParser:
     n.add_argument("--cat", help="大类（用量统计用，7 选 1：%s）；不给或认不出时本机按关键词判断" % " / ".join(
         "%s=%s" % (k, usage.CAT_TEXT[k]) for k in usage.CATS))
     n.add_argument("--project", help="归入哪个项目（项目名，或 none = 不归入；不给时按关键词和授权目录自动匹配）")
-    n.add_argument("--executor", choices=executors.NAMES,
+    n.add_argument("--executor", choices=core.EXECUTORS,
                    help="worker 用哪个 agent（默认 TICKETD_EXECUTOR，未设为 claude）")
 
     s = sub.add_parser("send", help="把用户追问转给工单")
@@ -57,6 +67,15 @@ def build_parser() -> argparse.ArgumentParser:
 
     lk = sub.add_parser("lookup", help="按消息 id 查工单")
     lk.add_argument("--message", required=True)
+
+    reply = sub.add_parser("reply", help="按引用消息查单并转交追问（bridge 用，首行输出工单号）")
+    reply.add_argument("--quote", required=True)
+    reply.add_argument("--message", required=True)
+    reply.add_argument("--text", required=True)
+
+    # 高频命令已完整注册。总帮助、未知命令和其余入口仍构造整棵命令树。
+    if command in sub.choices:
+        return p
 
     dg = sub.add_parser("direct", help="直出（bridge 调）：被标记的人带指令的生成请求，原样交给网关（openspec direct-gen）")
     dg.add_argument("--message", required=True)
@@ -156,8 +175,7 @@ def build_parser() -> argparse.ArgumentParser:
     br.add_argument("--dry-run", action="store_true", help="adopt：只列出要改的文件")
     br.add_argument("--undo", action="store_true", help="adopt：按备份原样退回")
     mg = sub.add_parser("migrate", help="把已有的就地安装（早期版本、clone）转成受管安装 + 打包的 bridge：[--dry-run | --undo]")
-    from . import migrate
-    migrate.add_args(mg)
+    add_migrate_args(mg)
     return p
 
 
@@ -185,9 +203,10 @@ def _with_warning(out: str) -> str:
 
 def cmd_new(con, a) -> str:
     from . import projects
-    project, tied = projects.resolve(a.project, a.title, _text(a, "request"), a.note, a.grant)
+    request = _text(a, "request")
+    project, tied = projects.resolve(a.project, a.title, request, a.note, a.grant)
     tid = core.create_ticket(con, chat_id=a.chat, message_id=a.message, title=a.title, slug=a.slug,
-                             request_text=_text(a, "request"), ack_text=a.ack, note=a.note,
+                             request_text=request, ack_text=a.ack, note=a.note,
                              grant_paths=a.grant, sender=a.sender, executor=a.executor, cat=a.cat,
                              project=project)
     out = templates.ack_message(tid, a.title)
@@ -220,10 +239,20 @@ def cmd_project(con, a) -> str:
 
 
 def cmd_send(con, a) -> str:
-    core.send_followup(con, a.ticket, a.message, _text(a, "text"))
-    if core.get(con, a.ticket)["state"] == "held":
-        return _with_warning("已转给 %s（暂停中，放开后处理）" % a.ticket)
-    return _with_warning("已转给 %s" % a.ticket)
+    return _send(con, a.ticket, a.message, _text(a, "text"))
+
+
+def cmd_reply(con, a) -> str:
+    ticket = _lookup(con, a.quote)
+    print(ticket, flush=True)  # 命中后即使转交被拒，bridge 也能定位工单。
+    return _send(con, ticket, a.message, a.text)
+
+
+def _send(con, ticket: str, message: str, text: str) -> str:
+    core.send_followup(con, ticket, message, text)
+    if core.get(con, ticket)["state"] == "held":
+        return _with_warning("已转给 %s（暂停中，放开后处理）" % ticket)
+    return _with_warning("已转给 %s" % ticket)
 
 
 def cmd_board(con, a) -> str:
@@ -245,7 +274,11 @@ def cmd_example(con, a) -> str:
 
 
 def cmd_lookup(con, a) -> str:
-    tid = core.lookup(con, a.message)
+    return _lookup(con, a.message)
+
+
+def _lookup(con, message: str) -> str:
+    tid = core.lookup(con, message)
     if not tid:
         raise LookupMiss()
     return tid
@@ -328,6 +361,7 @@ def _stop_summary(con, t, verb: str) -> str:
         lines.append("想接着做：说「恢复 %s」，会用同一个会话继续" % t["id"])
     else:
         lines.append("你放开前不会继续；放开时说「继续 %s」" % t["id"])
+    from . import executors, worker
     lines.append("终端接管：%s" % executors.get(worker.executor_of(t)).takeover_hint(t))
     return "\n".join(lines)
 
@@ -370,12 +404,14 @@ def cmd_grant(con, a) -> str:
         return "已授权 %s 可写：%s" % (a.ticket, p)
     what = core.grant_net(con, a.ticket, local=a.local_net, socket=a.socket)
     out = "已授权 %s 使用%s" % (a.ticket, what)
+    from . import worker
     if worker.executor_of(core.get(con, a.ticket)) != "claude":
         out += "\n⚠️ 这是 Codex 单，Codex 的沙箱没有这个开关，授权不会生效"
     return out
 
 
 def cmd_ls(con, a) -> str:
+    from . import card
     rows = core.list_tickets(con)
     if not rows:
         return "（没有工单）"
@@ -416,6 +452,7 @@ def _log_tail(log: Path) -> list:
 
 def _status_lines(con, t) -> list:
     """和状态卡同一套口径：显示状态、阶段（worker 自述）、最近一步和最后动作（ticketd 观测）。"""
+    from . import card
     now = time.time()
     v = card.view(con, t, now)
     line = "%s  %s  状态：%s（%s）" % (t["id"], t["title"], t["state"], v["label"])
@@ -462,6 +499,7 @@ def doctor_checks(con, dm: bool = False, costs: bool = True) -> list:
                                                               "TICKETD_RUN", "TICKETD_PYTHON"):
             lines.append(("config", "⚠️ %s：只在当前环境里有，config.env 没有，守护进程看不到" % k))
     lines += [("workspace", x) for x in _workspace_drift()]
+    from . import metrics
     checked, mismatched = metrics.reconcile_costs(con) if costs else (0, [])
     if mismatched:
         lines.append(("costs", "❌ 成本账目有 %d 张单和原始记录对不上：%s" % (len(mismatched), "，".join(
@@ -563,6 +601,7 @@ def _sync_workspace_cmd(ws: Path) -> str:
 
 def _doctor_dm(con, timeout: float = 45.0):
     """守护进程视角的私信测试：只放一行占位收件人的消息，收件人和发送都由守护进程自己决定。"""
+    from . import metrics
     rid = metrics.send_owner(con, "🔧 ticket doctor 测试私信：守护进程按它自己的配置发出。收到即可，不用回复。")
     end = time.time() + timeout
     while time.time() < end:
@@ -663,7 +702,7 @@ def _confirm_yes(text: str) -> bool:
 
 
 def cmd_bridge(con, a) -> str:
-    from . import bridge
+    from . import bridge, metrics
     try:
         if a.action == "status":
             return "\n".join(bridge.status_lines(a.profile))
@@ -682,6 +721,7 @@ def cmd_bridge(con, a) -> str:
 
 
 def cmd_stats(con, a) -> str:
+    from . import metrics
     out = []
     if a.backfill:
         out.append("补了 %d 张老工单的成本" % metrics.backfill_costs(con))
@@ -713,6 +753,7 @@ def _ctx_text(con, t) -> str:
 
 
 def cmd_show(con, a) -> str:
+    from . import executors, worker
     t = core.get(con, a.ticket)
     log = Path(t["workdir"]) / "过程.log"
     tail = _log_tail(log)
@@ -731,7 +772,8 @@ def cmd_show(con, a) -> str:
 
 
 COMMANDS = {
-    "new": cmd_new, "send": cmd_send, "lookup": cmd_lookup, "direct": cmd_direct, "report": cmd_report,
+    "new": cmd_new, "send": cmd_send, "lookup": cmd_lookup, "reply": cmd_reply,
+    "direct": cmd_direct, "report": cmd_report,
     "stop": cmd_stop, "hold": cmd_hold, "release": cmd_release, "restart": cmd_restart, "approve": cmd_approve, "grant": cmd_grant,
     "project": cmd_project, "ls": cmd_ls, "board": cmd_board, "hello": cmd_hello, "example": cmd_example, "show": cmd_show, "stats": cmd_stats, "doctor": cmd_doctor,
     "telemetry": cmd_telemetry, "update": cmd_update, "enroll": cmd_enroll, "console": cmd_console, "diag": cmd_diag,
@@ -762,7 +804,8 @@ def _check_project_result(workdir: str, archive: str) -> None:
 
 
 def main(argv=None) -> int:
-    args = build_parser().parse_args(argv)
+    argv = sys.argv[1:] if argv is None else argv
+    args = build_parser(argv[0] if argv else "").parse_args(argv)
     con = None
     spool = os.environ.get("TICKETD_SPOOL")
     try:

@@ -49,8 +49,7 @@ import {
   toPromptAttachment,
 } from '../media/attachment';
 import { canUseDm, canUseGroup, requireMentionForChat } from '../policy/access';
-import { resolveWorkingDirectory } from '../policy/workspace';
-import { batchInstructions, landAttachmentBatch, renderAttachmentNotice, type LandedBatch } from '../media/batch';
+import { batchInstructions, landAttachmentBatch, renderAttachmentNotice } from '../media/batch';
 import { meetingAccessConverged, meetingEffectiveAccess } from '../meeting/authz';
 import { describeMeetingError, MeetingManager } from '../meeting/manager';
 import type { VcRequestClient } from '../meeting/api';
@@ -71,8 +70,9 @@ import { recordRunSessionEvent, startRunFlow } from './run-flow';
 import { commandSessionCatalogIdentity } from './session-catalog-identity';
 import { startKeepalive } from './keepalive';
 import { PendingQueue } from './pending-queue';
+import { readBatch } from '../core/batch';
 import { ProcessPool } from './process-pool';
-import { fetchQuotedContext, fetchTopicContext, type QuotedContext } from './quote';
+import { fetchQuotedContext, fetchTopicContext, quotedMessageId, type QuotedContext } from './quote';
 import { tryTicketFastPath } from '../larkyard/ticket-fast-path';
 import { tryDirectGen } from '../larkyard/direct-gen';
 import { lookupMessageThreadId } from './thread-id';
@@ -95,7 +95,6 @@ function streamTerminalGraceMs(): number {
   const n = Number(process.env.LARK_STREAM_TERMINAL_GRACE_MS);
   return Number.isFinite(n) && n > 0 ? n : DEFAULT_STREAM_TERMINAL_GRACE_MS;
 }
-const REACTION_CLEANUP_GRACE_MS = 1000;
 
 const BRIDGE_AGENT_INSTRUCTIONS = [
   '你在 bridge 进程中运行，普通 lark-cli 会继承 LARK_CHANNEL=1 并进入 bridge-bound 模式。',
@@ -300,15 +299,13 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
   const media = new MediaCache(channel, deps.appPaths?.mediaDir);
 
   // Pending → run handoff: while a run is active on a chat, block its pending
-  // queue so messages keep accumulating without flushing. When the run ends,
-  // unblock arms a fresh quiet-window timer. Net effect: at most one run per
-  // chat in flight, and everything sent during a run merges into the next
-  // batch (only flushed once 600ms of silence has passed *after* the run).
+  // queue so messages keep accumulating without flushing. The next batch
+  // waits for both the run to finish and 600ms of silence since the last push.
   const pending = new PendingQueue(DEBOUNCE_MS, (scope, batch) => {
     const firstMsg = batch[0];
     if (!firstMsg) return;
     pending.block(scope);
-    void withTrace({ chatId: firstMsg.chatId }, async () => {
+    return withTrace({ chatId: firstMsg.chatId }, async () => {
       log.info('flush', 'start', {
         scope,
         batchSize: batch.length,
@@ -317,20 +314,6 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
         msgId: firstMsg.messageId,
       });
       try {
-        const resolvedMode = await chatModeCache.resolve(channel, firstMsg.chatId);
-        // Feishu/Lark converted topic groups may still resolve as `group` from
-        // the chat info API/cache, while message events already carry threadId.
-        // Treat threadId as authoritative for IM messages so scope and replies
-        // stay isolated per topic.
-        const mode = firstMsg.threadId ? 'topic' : resolvedMode;
-        if (firstMsg.threadId && resolvedMode !== 'topic') {
-          chatModeCache.invalidate(firstMsg.chatId);
-          logThreadModeOverride({
-            chatId: firstMsg.chatId,
-            resolvedMode,
-            threadId: firstMsg.threadId,
-          });
-        }
         await runAgentBatch({
           channel,
           executor,
@@ -345,7 +328,6 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
           activePolicyFingerprints,
           lastRunModelByScope,
           scope,
-          mode,
         });
       } catch (err) {
         log.fail('flush', err);
@@ -354,6 +336,14 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
         log.info('flush', 'end');
       }
     });
+  }, (msg) => {
+    if (getCotMessages(controls.cfg) !== 'off' || getMessageReplyMode(controls.cfg) === 'card') return;
+    const receipt = addWorkingReaction(channel, msg.messageId);
+    return () => {
+      void receipt.then(id => {
+        if (id) return removeReaction(channel, msg.messageId, id);
+      });
+    };
   });
 
   // Counter for stdout reconnect escalation; reset on `reconnected`.
@@ -744,7 +734,7 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
   const preview = msg.content.length > 80 ? `${msg.content.slice(0, 80)}…` : msg.content;
   // Resolve scope (and underlying chat mode) once at intake — every
   // downstream consumer keys off these.
-  const resolvedMode = await chatModeCache.resolve(channel, msg.chatId);
+  const resolvedMode = msg.chatType === 'p2p' ? 'p2p' : await chatModeCache.resolve(channel, msg.chatId);
   // Feishu delivers a sizable fraction of topic-group message events without a
   // `thread_id` (notably the message that opens a new topic). We route topic
   // replies (`replyInThread`) and isolate per-topic session scope off it, so a
@@ -857,7 +847,7 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
     agent,
     activeRuns,
     sessionCatalog,
-    sessionCatalogIdentity: await commandSessionCatalogIdentity({
+    resolveSessionCatalogIdentity: () => commandSessionCatalogIdentity({
       msg: emsg,
       scope,
       mode: chatMode,
@@ -900,7 +890,20 @@ interface RunBatchDeps {
   activePolicyFingerprints: Map<string, string>;
   lastRunModelByScope: Map<string, string>;
   scope: string;
-  mode: ChatMode;
+}
+
+function fetchBatchQuotes(channel: LarkChannel, quoteTargets: string[]): Promise<QuotedContext[]> {
+  return readBatch(quoteTargets, async (targetId) => {
+    const q = await fetchQuotedContext(channel, targetId);
+    if (q) {
+      log.info('quote', 'fetched', {
+        messageId: targetId,
+        type: q.rawContentType,
+        contentChars: q.content.length,
+      });
+    }
+    return q;
+  });
 }
 
 async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
@@ -918,7 +921,6 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
     activePolicyFingerprints,
     lastRunModelByScope,
     scope,
-    mode,
   } = deps;
   if (batch.length === 0) return;
   const firstMsg = batch[0];
@@ -931,7 +933,21 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
   const resourceItems = batch.flatMap((m) =>
     m.resources.map((r) => ({ messageId: m.messageId, resource: r })),
   );
-  const attachments = await media.resolve(resourceItems, controls.profileConfig.attachments);
+  // Collect any reply-quote targets in the batch. Dedup so the same target
+  // quoted by multiple messages in one batch only fetches once. Filter out
+  // ids that are themselves in the batch — those are already in the prompt.
+  const batchIds = new Set(batch.map((m) => m.messageId));
+  const quoteTargets = [
+    ...new Set(
+      batch
+        .map(quotedMessageId)
+        .filter((id): id is string => Boolean(id) && !batchIds.has(id!)),
+    ),
+  ];
+  const [attachments, quotes] = await Promise.all([
+    media.resolve(resourceItems, controls.profileConfig.attachments),
+    fetchBatchQuotes(channel, quoteTargets),
+  ]);
   if (attachments.length > 0) {
     log.info('media', 'resolved', { count: attachments.length });
     for (const attachment of attachments) {
@@ -950,53 +966,6 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
   const attachmentNotice = renderAttachmentNotice(attachments);
   if (attachmentNotice) log.info('attachment', 'notice', { text: attachmentNotice });
 
-  // Collect any reply-quote targets in the batch. Dedup so the same target
-  // quoted by multiple messages in one batch only fetches once. Filter out
-  // ids that are themselves in the batch — those are already in the prompt.
-  const batchIds = new Set(batch.map((m) => m.messageId));
-  const quoteTargets = [
-    ...new Set(
-      batch
-        .map((m) => replyQuoteTargetForMessage(m, mode))
-        .filter((id): id is string => Boolean(id) && !batchIds.has(id!)),
-    ),
-  ];
-  const quotes: QuotedContext[] = [];
-  for (const targetId of quoteTargets) {
-    const q = await fetchQuotedContext(channel, targetId);
-    if (q) {
-      quotes.push(q);
-      log.info('quote', 'fetched', {
-        messageId: targetId,
-        type: q.rawContentType,
-        contentChars: q.content.length,
-      });
-    }
-  }
-
-  // Several attachments → also link them into a batch directory in the
-  // workspace. buildPrompt runs before startRunFlow resolves the cwd, so
-  // resolve it here with the same inputs. A convenience only: on failure the
-  // per-attachment paths are still in the prompt.
-  let attachmentBatch: LandedBatch | undefined;
-  try {
-    const wsReq = workspaces.cwdFor(scope) ?? controls.profileConfig.workspaces.default ?? '';
-    const ws = wsReq ? await resolveWorkingDirectory(wsReq) : undefined;
-    if (ws?.ok) {
-      attachmentBatch = await landAttachmentBatch(attachments, ws.cwdRealpath, controls.profileConfig.attachments);
-      if (attachmentBatch) {
-        log.info('attachment', 'batch-landed', {
-          dir: attachmentBatch.dir,
-          count: attachmentBatch.count,
-          linked: attachmentBatch.items.filter((i) => i.linked).length,
-        });
-      }
-    }
-  } catch (err) {
-    log.warn('attachment', 'batch-failed', { err: String(err) });
-    attachmentBatch = undefined;
-  }
-
   // Detect a model switch since this scope's last run. When resuming an
   // existing conversation the transcript still claims the old model, so tell
   // the (now-switched) agent its model changed — otherwise it keeps echoing
@@ -1011,19 +980,42 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
   const prevModel = lastRunModelByScope.get(scope);
   const modelSwitched = prevModel !== undefined && prevModel !== modelSelection;
   lastRunModelByScope.set(scope, modelSelection);
-  const extraInstructions = modelSwitched
-    ? [
+
+  // Only land files in the directory accepted by the run policy.
+  const preparePrompt = async (resuming: boolean, cwdRealpath: string) => {
+    const instructions: string[] = [];
+    if (modelSwitched) {
+      instructions.push(
         `用户刚把本会话使用的模型切换为「${modelLabel(agentKind, modelPref)}」。` +
           '之前的对话里可能提到别的模型,请以当前模型为准;若被问到你用的是什么模型,据此回答。',
-      ]
-    : undefined;
+      );
+    }
+    if (attachments.length > 0) {
+      try {
+        const landed = await landAttachmentBatch(attachments, cwdRealpath, controls.profileConfig.attachments);
+        if (landed) {
+          log.info('attachment', 'batch-landed', {
+            dir: landed.dir,
+            count: landed.count,
+            linked: landed.items.filter((i) => i.linked).length,
+          });
+          instructions.push(...batchInstructions(landed));
+        }
+      } catch (err) {
+        // Individual paths remain available when the optional batch directory fails.
+        log.warn('attachment', 'batch-failed', { err: String(err) });
+      }
+    }
 
-  const allInstructions = [...(extraInstructions ?? []), ...(attachmentBatch ? batchInstructions(attachmentBatch) : [])];
-  const composePrompt = (topicContext: QuotedContext[]) => {
-    const prompt = buildPrompt(
-      batch, attachments, quotes, topicContext, channel.botIdentity,
-      allInstructions.length > 0 ? allInstructions : undefined,
-    );
+    let topicContext: QuotedContext[] = [];
+    if (threadId && !resuming) {
+      topicContext = await fetchTopicContext(channel, threadId, {
+        maxMessages: 40,
+        excludeIds: new Set([...batchIds, ...quoteTargets]),
+      });
+      if (topicContext.length) log.info('topic', 'context-fetched', { scope, threadId, count: topicContext.length });
+    }
+    const prompt = buildPrompt(batch, attachments, quotes, topicContext, channel.botIdentity, instructions);
     log.info('prompt', 'built', {
       promptChars: prompt.length,
       quotes: quotes.length,
@@ -1032,29 +1024,17 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
     });
     return prompt;
   };
-  // Use the exact resume decision from startRunFlow, including cwd and policy.
-  const prompt = mode === 'topic' && threadId
-    ? async (resuming: boolean) => {
-        if (resuming) return composePrompt([]);
-        const history = await fetchTopicContext(channel, threadId, {
-          maxMessages: 40,
-          excludeIds: new Set([...batchIds, ...quoteTargets]),
-        });
-        if (history.length) log.info('topic', 'context-fetched', { scope, threadId, count: history.length });
-        return composePrompt(history);
-      }
-    : composePrompt([]);
 
   // For topic groups: thread the reply so it lands in the same topic as the
   // user's message. Otherwise the SDK posts at top level and the user's
   // topic discussion breaks visually.
   const sendOpts = {
     replyTo: lastMsg.messageId,
-    ...(mode === 'topic' && threadId ? { replyInThread: true } : {}),
+    ...(threadId ? { replyInThread: true } : {}),
   };
   log.info('flush', 'reply-target', {
     scope,
-    mode,
+    mode: threadId ? 'topic' : firstMsg.chatType,
     chatId,
     threadId,
     replyTo: sendOpts.replyTo,
@@ -1078,7 +1058,7 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
   const flow = await startRunFlow({
     scopeId: scope,
     scope: scopeContext,
-    prompt,
+    prompt: preparePrompt,
     attachments: attachments.map(toPolicyAttachment),
     access: accessDecision,
     capability,
@@ -1179,13 +1159,6 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
       }
     : {};
 
-  // For non-card modes Claude's output doesn't surface visually until either
-  // a first streamed token (markdown mode) or the whole run ends (text mode).
-  // Add a "Typing" reaction to the triggering message as an instant ack, but
-  // never let that outbound API call block agent event draining.
-  const reactionPromise =
-    cotEnabled || replyMode === 'card' ? undefined : addWorkingReaction(channel, lastMsg.messageId);
-
   try {
     if (cotEnabled) {
       const cotPublisher = new CotPublisher({
@@ -1243,24 +1216,27 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
       let cardCtrl:
         | { update(next: object | ((current: object) => object)): Promise<void> }
         | undefined;
-      const progress = createLazyProgressStream(scope, replyMode, () =>
-        channel.stream(
+      const progress = createLazyProgressStream(scope, replyMode, () => {
+        const openingState = isRetry(latestState.footer) ? latestState : initialState;
+        return channel.stream(
           chatId,
           {
             card: {
-              initial: renderCard(initialState, cardRenderOptions),
+              initial: renderCard(filterForPrefs(openingState), cardRenderOptions),
               producer: async (ctrl) => {
                 producerStarted = true;
                 if (progress.abandoned()) return;
                 cardCtrl = ctrl;
-                await ctrl.update(renderCard(filterForPrefs(latestState), cardRenderOptions));
+                if (latestState !== openingState) {
+                  await ctrl.update(renderCard(filterForPrefs(latestState), cardRenderOptions));
+                }
                 await renderDone;
               },
             },
           },
           sendOpts,
-        ),
-      );
+        );
+      });
       const renderDone = processAgentStream(
         handle,
         eventStream,
@@ -1269,9 +1245,10 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
         recordSession,
         async (state) => {
           latestState = state;
-          if (shouldOpenProgressStream(filterForPrefs(state))) progress.ensureOpen();
           if (cardCtrl) {
             await cardCtrl.update(renderCard(filterForPrefs(state), cardRenderOptions));
+          } else if (!progress.opened() && shouldOpenProgressStream(filterForPrefs(state))) {
+            progress.ensureOpen();
           }
         },
       );
@@ -1354,7 +1331,9 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
       if (!opening) return await deliver();
 
       const independent = codex && !!visible.finalText;
-      const body = renderText(visible);
+      // A late progress receipt only needs recall. Don't render a discarded frame.
+      abandoned = independent && !session.messageId;
+      const body = abandoned ? '' : renderText(visible);
       const finish = async () => {
         await opening;
         if (!session.messageId || abandoned) return false;
@@ -1369,17 +1348,12 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
 
       if (independent) {
         // 独立答案无需等待进度卡。未发出的卡不再发，迟到的回执只用于撤回。
-        abandoned = !session.messageId;
         void finish().then(complete).catch(onError);
         await deliver();
       } else {
         // 正文即答案，只有确定未写入才补发。已发出的卡慢写时让队列先继续。
         const result = finish();
-        let timer: ReturnType<typeof setTimeout>;
-        const timeout = new Promise<undefined>((resolve) => {
-          timer = setTimeout(() => resolve(undefined), streamTerminalGraceMs());
-        });
-        const written = await Promise.race([result, timeout]).finally(() => clearTimeout(timer));
+        const written = await withinStreamGrace(result);
         if (written !== undefined) {
           await complete(written);
         } else if (session.messageId) {
@@ -1419,7 +1393,6 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
     log.fail('stream', err);
   } finally {
     activePolicyFingerprints.delete(scope);
-    scheduleWorkingReactionCleanup(channel, lastMsg.messageId, reactionPromise);
   }
 }
 
@@ -1479,24 +1452,16 @@ function createLazyProgressStream(
   };
 }
 
-/**
- * Is there anything in this state that will still be on screen when the run
- * ends? Footer status lines ("正在思考…") don't count: the terminal event drops
- * them, so a stream opened for a footer alone can still finish empty — which is
- * the placeholder-then-recall churn we're avoiding.
- *
- * Terminal states don't count either. By then the stream has nothing left to
- * stream, and whatever the run produced goes out as a normal reply
- * (`sendFinalReply`, or the stream fallback) instead of a card that would be
- * created only to be finished a moment later.
- *
- * `state` must already be `filterForPrefs`-projected, and emptiness is measured
- * with `renderText` in both reply modes so it matches the rule
- * `recallIfEmptyStreamedReply` applies: a stream we open is one that survives.
- */
+function isRetry(type: AgentEvent['type'] | RunState['footer']): boolean {
+  return type === 'auth_retry' || type === 'service_retry';
+}
+
+// Open for visible content or an explicit retry, never for a routine footer.
+// Terminal-only answers go directly through the final reply path.
 function shouldOpenProgressStream(state: RunState): boolean {
   if (state.terminal !== 'running') return false;
-  return renderText({ ...state, footer: null }).trim() !== '';
+  // Preferences have already removed hidden tools. Skip rendering just to test emptiness.
+  return isRetry(state.footer) || state.blocks.some(block => block.kind === 'tool' || !!block.content.trim());
 }
 
 /**
@@ -1605,24 +1570,10 @@ async function sendFinalReply(input: {
     );
     requireMessageReceipt(result, 'card');
     log.info('outbound', 'sent', outboundLogFields(input, 'card', body, result));
-  } else if (input.replyMode === 'markdown') {
-    if (body.trim()) {
-      const result = await input.channel.send(
-        input.chatId,
-        { markdown: body },
-        input.sendOpts,
-      );
-      requireMessageReceipt(result, 'markdown');
-      log.info('outbound', 'sent', outboundLogFields(input, 'markdown', body, result));
-    }
-  } else if (body.trim()) {
-    const result = await input.channel.send(
-      input.chatId,
-      { markdown: body },
-      input.sendOpts,
-    );
-    requireMessageReceipt(result, 'text');
-    log.info('outbound', 'sent', outboundLogFields(input, 'text', body, result));
+  } else {
+    const result = await input.channel.send(input.chatId, { markdown: body }, input.sendOpts);
+    requireMessageReceipt(result, input.replyMode);
+    log.info('outbound', 'sent', outboundLogFields(input, input.replyMode, body, result));
   }
 }
 
@@ -1708,7 +1659,7 @@ async function processAgentStream(
   //
   // The watchdog re-arms when:
   //  - a tool_result drains the in-flight set to zero, OR
-  //  - any non-tool event arrives while the set is empty.
+  //  - a non-tool event other than an API retry arrives while the set is empty.
   let idleFired = false;
   let timer: NodeJS.Timeout | undefined;
   const inFlightTools = new Set<string>();
@@ -1745,7 +1696,12 @@ async function processAgentStream(
         inFlightTools.delete(evt.id);
         log.info('agent', 'tool-done', { inFlight: inFlightTools.size });
       }
-      armOrPauseIdle();
+      // API retries don't indicate progress or extend the idle deadline.
+      if (isRetry(evt.type)) {
+        if (state.footer === evt.type) continue;
+      } else {
+        armOrPauseIdle();
+      }
 
       if (evt.type === 'system') {
         recordSession(evt);
@@ -1772,11 +1728,10 @@ async function processAgentStream(
       if (state.footer !== prevFooter || state.terminal !== prevTerminal) {
         log.info('card', 'transition', { footer: state.footer, terminal: state.terminal });
       }
-      await flush(state);
-      // Stop iterating as soon as we have a terminal state. Some claude
-      // versions don't close stdout immediately after the result event, which
-      // would leave the for-await waiting forever otherwise.
+      // Flush the terminal frame once below, after disarming the idle timer.
+      // Don't wait for Claude to close stdout after its result.
       if (state.terminal !== 'running') break;
+      await flush(state);
     }
   } finally {
     if (timer) clearTimeout(timer);
@@ -1850,10 +1805,7 @@ async function awaitRenderAwareStream(input: {
   // usually just a card still being created (two API round trips), so give the
   // stream its grace window rather than replying immediately — an immediate
   // fallback would post the same answer twice once the stream catches up.
-  const terminal = await Promise.race([
-    streamResult,
-    delay(streamTerminalGraceMs()).then(() => undefined),
-  ]);
+  const terminal = await withinStreamGrace(streamResult);
 
   if (!terminal) {
     if (input.producerStarted()) {
@@ -1899,42 +1851,12 @@ async function runFallbackReply(
   }
 }
 
-function scheduleWorkingReactionCleanup(
-  channel: LarkChannel,
-  messageId: string,
-  reactionPromise: Promise<string | undefined> | undefined,
-): void {
-  if (!reactionPromise) return;
-
-  void (async () => {
-    const reactionResult = reactionPromise.then(
-      (reactionId) => ({ ok: true as const, reactionId }),
-      (err) => ({ ok: false as const, err }),
-    );
-    const settled = await Promise.race([
-      reactionResult,
-      delay(REACTION_CLEANUP_GRACE_MS).then(() => undefined),
-    ]);
-
-    if (!settled) {
-      log.warn('reaction', 'cleanup-deferred', {
-        messageId,
-        graceMs: REACTION_CLEANUP_GRACE_MS,
-      });
-      void reactionResult.then((result) => {
-        if (!result.ok || !result.reactionId) return;
-        void removeReaction(channel, messageId, result.reactionId);
-      });
-      return;
-    }
-
-    if (!settled.ok || !settled.reactionId) return;
-    await removeReaction(channel, messageId, settled.reactionId);
-  })();
-}
-
-function delay(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+function withinStreamGrace<T>(result: Promise<T>): Promise<T | undefined> {
+  let timer: ReturnType<typeof setTimeout>;
+  const timeout = new Promise<undefined>((resolve) => {
+    timer = setTimeout(() => resolve(undefined), streamTerminalGraceMs());
+  });
+  return Promise.race([result, timeout]).finally(() => clearTimeout(timer));
 }
 
 function buildPrompt(
@@ -2031,21 +1953,6 @@ function mergeMentions(batch: NormalizedMessage[]): BridgePromptMention[] {
     }
   }
   return out;
-}
-
-function replyQuoteTargetForMessage(
-  msg: NormalizedMessage,
-  mode: ChatMode,
-): string | undefined {
-  const replyTo = msg.replyToMessageId;
-  if (!replyTo) return undefined;
-
-  // Feishu topic messages use root_id/parent_id as the topic root anchor even
-  // for ordinary in-topic messages. Treat that as structure, not a quote.
-  if (mode === 'topic' && msg.threadId && msg.rootId && replyTo === msg.rootId) {
-    return undefined;
-  }
-  return replyTo;
 }
 
 function stripAttachmentRefs(text: string, fileKeys: string[]): string {

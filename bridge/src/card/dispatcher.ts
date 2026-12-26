@@ -123,7 +123,7 @@ export async function handleCardAction(deps: CardDispatchDeps): Promise<void> {
       chatMode: mode,
       sessions: deps.sessions,
       sessionCatalog: deps.sessionCatalog,
-      sessionCatalogIdentity: await commandSessionCatalogIdentity({
+      resolveSessionCatalogIdentity: () => commandSessionCatalogIdentity({
         msg,
         scope,
         mode,

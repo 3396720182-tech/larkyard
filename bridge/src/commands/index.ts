@@ -136,7 +136,7 @@ export interface CommandContext {
   chatMode: 'p2p' | 'group' | 'topic';
   sessions: SessionStore;
   sessionCatalog?: SessionCatalog;
-  sessionCatalogIdentity?: SessionCatalogIdentity;
+  resolveSessionCatalogIdentity?: () => Promise<SessionCatalogIdentity | undefined>;
   workspaces: WorkspaceStore;
   agent: AgentAdapter;
   activeRuns: ActiveRuns;
@@ -461,13 +461,9 @@ async function handleNew(args: string, ctx: CommandContext): Promise<void> {
     return handleNewChat(rawName, ctx);
   }
 
+  const identity = await ctx.resolveSessionCatalogIdentity?.();
   const wasRunning = ctx.activeRuns.interrupt(ctx.scope);
-  if (ctx.sessionCatalog && ctx.sessionCatalogIdentity) {
-    ctx.sessionCatalog.archiveActive({
-      ...ctx.sessionCatalogIdentity,
-      now: Date.now(),
-    });
-  }
+  if (identity) ctx.sessionCatalog?.archiveActive({ ...identity, now: Date.now() });
   ctx.sessions.clear(ctx.scope);
   await reply(ctx, wasRunning ? '已中断当前任务并开始新会话。' : '已开始新会话。');
 }
@@ -676,7 +672,7 @@ async function handleResume(args: string, ctx: CommandContext): Promise<void> {
   const n = Number.parseInt(sub, 10);
   const limit = Number.isFinite(n) && n > 0 && n <= 20 ? n : 5;
 
-  const cwd = selectedResumeCwd(ctx);
+  const cwd = effectiveWorkspaceCwd(ctx);
   if (!cwd) {
     await reply(ctx, '请先使用 /cd <path> 选择工作目录，再查看或恢复会话。');
     return;
@@ -687,8 +683,8 @@ async function handleResume(args: string, ctx: CommandContext): Promise<void> {
     return;
   }
 
+  const identity = await ctx.resolveSessionCatalogIdentity?.();
   if (ctx.controls.profileConfig.agentKind === 'codex') {
-    const identity = ctx.sessionCatalogIdentity;
     const entry =
       ctx.sessionCatalog && identity
         ? ctx.sessionCatalog.activeFor(identity)
@@ -724,7 +720,6 @@ async function handleResume(args: string, ctx: CommandContext): Promise<void> {
 
   const sessions = await listClaudeResumeHistory(ctx, cwd, limit);
   const currentSession = ctx.sessions.getRaw(ctx.scope);
-  const identity = ctx.sessionCatalogIdentity;
   const entries = sessions.map((s) => ({
     sessionId: identity
       ? issueResumeCandidate(identity, { sessionId: s.sessionId })
@@ -740,45 +735,31 @@ async function handleResume(args: string, ctx: CommandContext): Promise<void> {
 }
 
 async function applyResume(sessionId: string, ctx: CommandContext): Promise<void> {
-  if (ctx.sessionCatalog && ctx.sessionCatalogIdentity) {
-    const entry = ctx.sessionCatalog.activeFor(ctx.sessionCatalogIdentity);
-    const resolved = consumeResumeCandidate(sessionId, ctx.sessionCatalogIdentity);
+  const identity = await ctx.resolveSessionCatalogIdentity?.();
+  if (ctx.sessionCatalog && identity) {
+    const resolved = consumeResumeCandidate(sessionId, identity);
     if (resolved) {
       ctx.activeRuns.interrupt(ctx.scope);
-      if (ctx.sessionCatalogIdentity.agentId === 'codex') {
-        ctx.sessionCatalog.upsertActive({
-          scopeId: ctx.sessionCatalogIdentity.scopeId,
-          agentId: 'codex',
-          cwdRealpath: ctx.sessionCatalogIdentity.cwdRealpath,
-          policyFingerprint: ctx.sessionCatalogIdentity.policyFingerprint,
-          threadId: resolved.threadId!,
-        });
+      if (identity.agentId === 'codex') {
+        ctx.sessionCatalog.upsertActive({ ...identity, threadId: resolved.threadId! });
       } else {
-        ctx.sessionCatalog.upsertActive({
-          scopeId: ctx.sessionCatalogIdentity.scopeId,
-          agentId: 'claude',
-          cwdRealpath: ctx.sessionCatalogIdentity.cwdRealpath,
-          policyFingerprint: ctx.sessionCatalogIdentity.policyFingerprint,
-          sessionId: resolved.sessionId!,
-        });
-        ctx.sessions.set(ctx.scope, resolved.sessionId!, ctx.sessionCatalogIdentity.cwdRealpath);
+        ctx.sessionCatalog.upsertActive({ ...identity, sessionId: resolved.sessionId! });
+        ctx.sessions.set(ctx.scope, resolved.sessionId!, identity.cwdRealpath);
       }
       await reply(ctx, RESUME_APPLIED_REPLY);
       return;
     }
-    if (ctx.sessionCatalogIdentity.agentId === 'codex') {
+    if (identity.agentId === 'codex') {
       await reply(ctx, '当前上下文不可恢复这个会话，请先用 `/resume` 重新生成恢复候选。');
       return;
     }
-    const expected = entry?.sessionId;
+    const expected = ctx.sessionCatalog.activeFor(identity)?.sessionId;
     if (expected !== sessionId) {
       await reply(ctx, '当前上下文不可恢复这个会话，请重新选择当前工作区和权限策略下的会话。');
       return;
     }
     ctx.activeRuns.interrupt(ctx.scope);
-    if (ctx.sessionCatalogIdentity.agentId === 'claude') {
-      ctx.sessions.set(ctx.scope, sessionId, ctx.sessionCatalogIdentity.cwdRealpath);
-    }
+    ctx.sessions.set(ctx.scope, sessionId, identity.cwdRealpath);
     await reply(ctx, RESUME_APPLIED_REPLY);
     return;
   }
@@ -788,7 +769,7 @@ async function applyResume(sessionId: string, ctx: CommandContext): Promise<void
     return;
   }
 
-  const cwd = selectedResumeCwd(ctx);
+  const cwd = effectiveWorkspaceCwd(ctx);
   if (!cwd) {
     await reply(ctx, '请先使用 /cd <path> 选择工作目录，再查看或恢复会话。');
     return;
@@ -885,10 +866,6 @@ function effectiveWorkspaceCwd(ctx: CommandContext): string | undefined {
   return ctx.workspaces.cwdFor(ctx.scope) ?? ctx.controls.profileConfig.workspaces.default;
 }
 
-function selectedResumeCwd(ctx: CommandContext): string | undefined {
-  return effectiveWorkspaceCwd(ctx);
-}
-
 function runtimeAccessStatus(
   profileConfig: ProfileConfig,
 ): { label: string; value: string } {
@@ -943,10 +920,8 @@ async function handleStatus(_args: string, ctx: CommandContext): Promise<void> {
   const cwd = effectiveWorkspaceCwd(ctx);
   const sess = ctx.sessions.getRaw(ctx.scope);
   const isCodex = ctx.controls.profileConfig.agentKind === 'codex';
-  const catalogEntry =
-    isCodex && ctx.sessionCatalog && ctx.sessionCatalogIdentity
-      ? ctx.sessionCatalog.activeFor(ctx.sessionCatalogIdentity)
-      : undefined;
+  const identity = isCodex && ctx.sessionCatalog ? await ctx.resolveSessionCatalogIdentity?.() : undefined;
+  const catalogEntry = identity ? ctx.sessionCatalog?.activeFor(identity) : undefined;
   const card = statusCard({
     profileName: ctx.controls.profile,
     cwd,

@@ -13,8 +13,6 @@ import re
 import time
 from typing import Optional
 
-from . import skills
-
 CATS = ("media", "asset", "doc", "research", "sheet", "code", "other")
 CAT_TEXT = {"media": "生图生视频", "asset": "找素材", "doc": "写文档", "research": "查资料", "sheet": "做表格",
             "code": "写代码", "other": "其他"}
@@ -66,6 +64,7 @@ def skill_of_command(command: str, installed: Optional[list] = None) -> Optional
     first = command.strip().split(None, 1)[0].rsplit("/", 1)[-1] if command.strip() else ""
     if first in _READERS:
         return None
+    from . import skills
     names = set(skills.installed() if installed is None else installed)
     for r in {str(skills.root()), str(skills.root().resolve())}:
         for m in re.finditer(re.escape(r.rstrip("/")) + r"/current/skills/([a-z0-9][a-z0-9-]{0,39})/(scripts|bin)/",

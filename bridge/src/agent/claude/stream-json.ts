@@ -1,3 +1,4 @@
+import { redactDiagnosticText } from '../../core/logger';
 import type { AgentEvent } from '../types';
 
 interface ContentBlock {
@@ -12,12 +13,20 @@ interface ContentBlock {
   is_error?: boolean;
 }
 
-interface ClaudeRawEvent {
+export const CLAUDE_AUTH_ERROR = 'Claude 认证失败（HTTP 401），请检查登录状态或 API 密钥。';
+
+export interface ClaudeRawEvent {
   type?: string;
   subtype?: string;
   session_id?: string;
   cwd?: string;
   model?: string;
+  error?: string;
+  error_status?: number;
+  is_error?: boolean;
+  api_error_status?: number;
+  result?: string;
+  errors?: string[];
   message?: { content?: ContentBlock[] };
   usage?: {
     input_tokens?: number;
@@ -31,6 +40,12 @@ export function* translateEvent(raw: unknown): Generator<AgentEvent> {
   if (!raw || typeof raw !== 'object') return;
   const evt = raw as ClaudeRawEvent;
 
+  if (evt.type === 'system' && evt.subtype === 'api_retry') {
+    if (evt.error_status === 401) yield { type: 'auth_retry' };
+    if (evt.error_status === 503) yield { type: 'service_retry' };
+    return;
+  }
+
   if (evt.type === 'system' && evt.subtype === 'init') {
     yield {
       type: 'system',
@@ -42,6 +57,8 @@ export function* translateEvent(raw: unknown): Generator<AgentEvent> {
   }
 
   if (evt.type === 'assistant' && evt.message?.content) {
+    // Claude repeats the API error in result. Don't stream it as answer text.
+    if (evt.error) return;
     for (const block of evt.message.content) {
       if (block.type === 'text' && typeof block.text === 'string' && block.text) {
         yield { type: 'text', delta: block.text };
@@ -80,6 +97,17 @@ export function* translateEvent(raw: unknown): Generator<AgentEvent> {
         costUsd: evt.total_cost_usd,
       };
     }
+    // Even an API failure can have subtype "success".
+    if (evt.is_error) {
+      yield { type: 'error', message: resultError(evt), terminationReason: 'failed' };
+      return;
+    }
     yield { type: 'done', sessionId: evt.session_id, terminationReason: 'normal' };
   }
+}
+
+function resultError(evt: ClaudeRawEvent): string {
+  if (evt.api_error_status === 401) return CLAUDE_AUTH_ERROR;
+  if (evt.api_error_status === 404) return 'Claude 请求的资源未找到（HTTP 404），请检查模型名称、访问权限和接口地址。';
+  return redactDiagnosticText(evt.result || evt.errors?.[0] || 'Claude 执行失败');
 }

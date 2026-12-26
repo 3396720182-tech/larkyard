@@ -4,12 +4,13 @@ import { mkdir, readdir, rename, rm, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { LarkChannel, ResourceDescriptor } from '@larksuite/channel';
 import { paths } from '../config/paths';
+import { readBatch } from '../core/batch';
 import { log } from '../core/logger';
 import {
   normalizeAttachments,
   safeExtensionForMime,
   type AttachmentCandidate,
-  type AttachmentKind,
+  type UnsupportedMedia,
   type AttachmentPolicyOptions,
   type NormalizedAttachment,
 } from './attachment';
@@ -28,6 +29,9 @@ export interface ResourceRequest {
 export class MediaCache {
   private readonly channel: LarkChannel;
   private readonly rootDir: string;
+  // Intake and the pending batch share the same descriptor objects. Cancelling
+  // the batch releases them without a second queue or a cache expiry timer.
+  private readonly directFiles = new WeakMap<ResourceDescriptor, AttachmentCandidate>();
 
   constructor(channel: LarkChannel, rootDir: string = paths.mediaDir) {
     this.channel = channel;
@@ -37,65 +41,70 @@ export class MediaCache {
   async resolve(
     items: ResourceRequest[],
     options: MediaResolveOptions = {},
+    stage: 'direct' | 'batch' = 'batch',
   ): Promise<LocalAttachment[]> {
     if (items.length === 0) return [];
-    await mkdir(this.rootDir, { recursive: true });
-
-    const candidates: AttachmentCandidate[] = [];
-    for (const item of items) {
-      try {
-        const file = await this.resolveOne(item);
-        if (file) candidates.push(file);
-      } catch (err) {
-        log.fail('media', err, { fileKey: item.resource.fileKey });
+    const hasFiles = items.some(({ resource }) => resource.type === 'image' || resource.type === 'file');
+    if (hasFiles) await mkdir(this.rootDir, { recursive: true });
+    const candidates = await readBatch(items, async ({ messageId, resource }) => {
+      const kind = resource.type;
+      if (kind === 'sticker') {
+        log.info('media', 'skip', { reason: 'sticker', fileKey: resource.fileKey });
+        return;
       }
-    }
+      const source = {
+        source: 'lark' as const,
+        sourceMessageId: messageId,
+        sourceFileKey: resource.fileKey,
+        ...(resource.fileName ? { originalName: resource.fileName } : {}),
+      };
+      if (kind === 'audio' || kind === 'video') return { ...source, kind } satisfies UnsupportedMedia;
+      try {
+        const prior = this.directFiles.get(resource);
+        if (stage === 'batch' && prior?.sourceMessageId === messageId) {
+          this.directFiles.delete(resource);
+          // Cache eviction can run while the message waits behind an active turn.
+          const cached = await stat(prior.absPath).catch((err: NodeJS.ErrnoException) => {
+            if (err.code !== 'ENOENT') throw err;
+          });
+          if (cached) return prior;
+        }
+        const file = await this.download(messageId, resource.fileKey, kind);
+        const candidate = { ...source, kind, ...file } satisfies AttachmentCandidate;
+        if (stage === 'direct') this.directFiles.set(resource, candidate);
+        return candidate;
+      } catch (err) {
+        log.fail('media', err, { fileKey: resource.fileKey });
+      }
+    });
     const normalized = normalizeAttachments(candidates, options);
-    await removeRejectedResolvedFiles(normalized);
+    if (!hasFiles) return normalized;
+
+    // Different message resources can share one content-hash path.
+    const accepted = new Set<string>();
+    const rejected = new Set<string>();
+    for (const attachment of normalized) {
+      if (attachment.absPath === undefined) continue;
+      (attachment.decision === 'accepted' ? accepted : rejected).add(attachment.absPath);
+    }
+    for (const path of accepted) rejected.delete(path);
+    await Promise.all([...rejected].map((path) => rm(path, { force: true })));
     if (typeof options.cacheMaxBytes === 'number') {
-      await enforceCacheMaxBytes(
-        this.rootDir,
-        options.cacheMaxBytes,
-        new Set(
-          normalized
-            .filter((attachment) => attachment.decision === 'accepted')
-            .map((attachment) => attachment.absPath),
-        ),
-      );
+      await enforceCacheMaxBytes(this.rootDir, options.cacheMaxBytes, accepted);
     }
     return normalized;
   }
 
-  private async resolveOne(item: ResourceRequest): Promise<AttachmentCandidate | null> {
-    const { messageId, resource: r } = item;
-    if (r.type === 'sticker') {
-      log.info('media', 'skip', { reason: 'sticker', fileKey: r.fileKey });
-      return null;
-    }
-    const kind: AttachmentKind = r.type;
+  private async download(messageId: string, fileKey: string, kind: 'image' | 'file') {
     const tmpPath = join(
       this.rootDir,
       `.tmp-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}`,
     );
 
-    // downloadResourceToFile hits im.v1.messageResource.get under the hood —
-    // the endpoint required for resources that arrived in user messages. It
-    // maps image resources to 'image' and everything else (file/audio/video)
-    // to 'file'. We stream straight to disk (not via a full Buffer) because the
-    // size limit is only enforced after download: a large attachment would
-    // otherwise sit entirely in the JS heap before being rejected. It returns
-    // the server content-type so we can pick an accurate extension, falling
-    // back to defaultMime(kind) when absent.
-    const { contentType } = await this.channel.downloadResourceToFile(
-      messageId,
-      r.fileKey,
-      r.type === 'image' ? 'image' : 'file',
-      tmpPath,
-    );
-
-    const tmpStat = await stat(tmpPath);
+    // Stream to disk: size limits apply after download.
+    const { contentType, bytesWritten: size } = await this.channel.downloadResourceToFile(messageId, fileKey, kind, tmpPath);
     const hash = await hashFile(tmpPath);
-    const mime = contentType ?? defaultMime(kind);
+    const mime = contentType ?? (kind === 'image' ? 'image/png' : 'application/octet-stream');
     const ext = safeExtensionForMime(mime);
     const absPath = join(this.rootDir, `${hash}.${ext}`);
     try {
@@ -105,22 +114,8 @@ export class MediaCache {
     } catch {
       await rename(tmpPath, absPath);
     }
-    const candidate: AttachmentCandidate = {
-      absPath,
-      kind,
-      size: tmpStat.size,
-      mime,
-      hash,
-      source: 'lark',
-      sourceMessageId: messageId,
-      sourceFileKey: r.fileKey,
-      ...(r.fileName ? { originalName: r.fileName } : {}),
-    };
-    log.info('media', 'downloaded', {
-      path: candidate.absPath,
-      size: candidate.size,
-    });
-    return candidate;
+    log.info('media', 'downloaded', { path: absPath, size });
+    return { absPath, size, mime, hash };
   }
 }
 
@@ -149,19 +144,6 @@ export async function gcMediaCache(
     }
   }
   if (removed > 0) log.info('media', 'gc', { removed });
-}
-
-function defaultMime(kind: AttachmentKind): string {
-  switch (kind) {
-    case 'image':
-      return 'image/png';
-    case 'audio':
-      return 'audio/ogg';
-    case 'video':
-      return 'video/mp4';
-    default:
-      return 'application/octet-stream';
-  }
 }
 
 async function listFiles(root: string): Promise<string[]> {
@@ -206,12 +188,4 @@ async function enforceCacheMaxBytes(
     await rm(file.path, { force: true });
     total -= file.size;
   }
-}
-
-async function removeRejectedResolvedFiles(attachments: readonly NormalizedAttachment[]): Promise<void> {
-  await Promise.all(
-    attachments
-      .filter((attachment) => attachment.decision !== 'accepted')
-      .map((attachment) => rm(attachment.absPath, { force: true })),
-  );
 }

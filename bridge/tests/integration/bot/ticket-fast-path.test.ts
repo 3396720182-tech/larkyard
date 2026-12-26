@@ -90,8 +90,7 @@ async function fakeTicketCli(
 const fs = require('node:fs');
 const a = process.argv.slice(2);
 fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify(a) + '\\n');
-if (a[0] === 'lookup') { if (a[2] === 'om_ticket_card') { console.log('T0005'); process.exit(0); } setTimeout(() => process.exit(1), ${opts.slowLookupMs ?? 0}); return; }
-if (a[0] === 'send') { console.log('📨 已转给 T0005'); process.exit(0); }
+if (a[0] === 'reply') { if (a[2] === 'om_ticket_card') { console.log('T0005\\n📨 已转给 T0005'); process.exit(0); } setTimeout(() => process.exit(1), ${opts.slowLookupMs ?? 0}); return; }
 process.exit(2);
 `,
   );
@@ -119,6 +118,18 @@ function quoteReply(content: string, parentId = 'om_ticket_card'): NormalizedMes
 }
 
 describe('larkyard ticket fast path', () => {
+  it('does not route a topic root as a quoted ticket after group conversion', async () => {
+    const t = await fakeTicketCli();
+    withTicketEnv(t.bin);
+    const h = await createHarness({ chatMode: 'group' });
+    await startTestBridge(h);
+    await h.channel.handlers.message?.({ ...quoteReply('@Bridge 继续讨论'), threadId: 'omt_topic' });
+    await waitFor(() => h.agent.runOptions.length === 1);
+    expect(await t.calls()).toEqual([]);
+    expect(h.channel.fetchRawMessage).not.toHaveBeenCalled();
+    expect(h.agent.runOptions[0]?.prompt).toContain('"threadId":"omt_topic"');
+  });
+
   it('sends a follow-up on a quoted ticket card straight to the ticket, without running the session', async () => {
     const t = await fakeTicketCli();
     withTicketEnv(t.bin);
@@ -129,8 +140,7 @@ describe('larkyard ticket fast path', () => {
     await waitFor(() => h.channel.sent.length === 1, 5000);
 
     expect(await t.calls()).toEqual([
-      ['lookup', '--message', 'om_ticket_card'],
-      ['send', 'T0005', '--message', 'om_user_reply', '--text', '第二张改成竖版'],
+      ['reply', '--quote', 'om_ticket_card', '--message', 'om_user_reply', '--text=第二张改成竖版'],
     ]);
     expect(h.channel.sent[0]).toMatchObject({
       chatId: 'oc_topic_chat',
@@ -158,10 +168,10 @@ describe('larkyard ticket fast path', () => {
 
     await h.channel.handlers.message?.(quoteReply('@Bridge 这个怎么看', 'om_other'));
     await waitFor(() => h.agent.runOptions.length === 1, 5000);
-    expect(await t.calls()).toEqual([['lookup', '--message', 'om_other']]);
+    expect(await t.calls()).toEqual([['reply', '--quote', 'om_other', '--message', 'om_user_reply', '--text=这个怎么看']]);
   });
 
-  // 平台路线图 P0-9：SDK 不等上一条处理完就交下一条；引用回复要先跑一次 `ticket lookup`，
+  // 平台路线图 P0-9：SDK 不等上一条处理完就交下一条；引用回复要先查工单，
   // 原来紧跟着的普通消息会抢先入队，主会话读到的顺序和用户发的相反。
   it('keeps arrival order when an earlier quoted reply is still being looked up', async () => {
     const t = await fakeTicketCli({ slowLookupMs: 300 });

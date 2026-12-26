@@ -35,8 +35,8 @@ describe('attachment policy normalization', () => {
       candidate({ kind: 'image', mime: 'image/svg+xml', hash: 'svg' }),
       candidate({ kind: 'image', mime: 'application/octet-stream', hash: 'unknown' }),
       candidate({ kind: 'sticker', mime: 'image/webp', hash: 'sticker' }),
-      candidate({ kind: 'audio', mime: 'audio/ogg', hash: 'audio' }),
-      candidate({ kind: 'video', mime: 'video/mp4', hash: 'video' }),
+      { kind: 'audio', source: 'lark', sourceMessageId: 'om_1', sourceFileKey: 'audio' },
+      { kind: 'video', source: 'lark', sourceMessageId: 'om_1', sourceFileKey: 'video' },
     ]);
 
     expect(out.map((item) => [item.kind, item.decision, item.rejectionReason])).toEqual([

@@ -13,8 +13,6 @@ from typing import Callable, Dict, List
 
 from . import config, host, paradigms, perms, skills, worker
 
-NAMES = ("claude", "codex")
-
 
 class Executor:
     name = ""

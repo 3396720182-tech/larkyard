@@ -2,7 +2,7 @@ import { randomBytes } from 'node:crypto';
 import { lstat, mkdir, readdir, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { join, sep } from 'node:path';
 import { log } from '../core/logger';
-import { safeExtensionForMime, type NormalizedAttachment } from './attachment';
+import { safeExtensionForMime, type NormalizedFile, type SkippedMedia } from './attachment';
 
 /**
  * Attachment batches: when one message batch carries several attachments,
@@ -23,8 +23,8 @@ const REASON_TEXT: Record<string, string> = {
   'run-too-large': '本批总体积超限',
 };
 
-type BatchAttachment = Pick<
-  NormalizedAttachment,
+type BatchFile = Pick<
+  NormalizedFile,
   'decision' | 'rejectionReason' | 'path' | 'kind' | 'mime' | 'size' | 'originalName' | 'hash'
 >;
 
@@ -32,7 +32,7 @@ type BatchAttachment = Pick<
  * One line about attachments that were dropped, so a drop is never silent.
  * Empty when everything was accepted or only skip-type items were left out.
  */
-export function renderAttachmentNotice(attachments: readonly BatchAttachment[]): string {
+export function renderAttachmentNotice(attachments: readonly (BatchFile | SkippedMedia)[]): string {
   if (attachments.length === 0) return '';
   const accepted = attachments.filter((a) => a.decision === 'accepted');
   const rejected = attachments.filter(
@@ -54,7 +54,7 @@ export function renderAttachmentNotice(attachments: readonly BatchAttachment[]):
  * Link name for one attachment. The original name may contain `../` or path
  * separators; used as is it would land outside the workspace.
  */
-export function safeAttachmentName(index: number, a: Pick<BatchAttachment, 'originalName' | 'mime' | 'kind'>): string {
+export function safeAttachmentName(index: number, a: Pick<BatchFile, 'originalName' | 'mime' | 'kind'>): string {
   const raw = typeof a.originalName === 'string' ? a.originalName : '';
   let name = raw.split(/[\\/]/).pop() ?? '';
   // eslint-disable-next-line no-control-regex
@@ -89,12 +89,12 @@ export interface LandedBatch {
  * Returns undefined below the threshold — the caller keeps the per-file paths.
  */
 export async function landAttachmentBatch(
-  attachments: readonly BatchAttachment[],
+  attachments: readonly (BatchFile | SkippedMedia)[],
   cwdRealpath: string | undefined,
   cfg: { batchThreshold: number; batchKeep: number },
   now: Date = new Date(),
 ): Promise<LandedBatch | undefined> {
-  const accepted = attachments.filter((a) => a.decision === 'accepted');
+  const accepted = attachments.filter((a): a is BatchFile => a.decision === 'accepted');
   if (accepted.length < cfg.batchThreshold) return undefined;
   if (!cwdRealpath) return undefined;
   const root = join(cwdRealpath, ATTACHMENT_BATCH_DIR);

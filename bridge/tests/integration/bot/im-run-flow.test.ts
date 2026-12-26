@@ -1,6 +1,6 @@
 import { realpath } from 'node:fs/promises';
 import { join } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { claudeCapability } from '../../../src/agent/capability';
 import { ActiveRuns } from '../../../src/bot/active-runs';
 import { startRunFlow } from '../../../src/bot/run-flow';
@@ -21,11 +21,12 @@ afterEach(async () => {
 describe('IM run flow', () => {
   it('rejects missing cwd without falling back to the user home', async () => {
     const h = await createHarness();
+    const preparePrompt = vi.fn(async () => 'hello');
 
     const result = await startRunFlow({
       scopeId: 'chat-1',
       scope: { source: 'im', chatId: 'chat-1', actorId: 'ou_user' },
-      prompt: 'hello',
+      prompt: preparePrompt,
       attachments: [],
       access: { ok: true, reason: 'allowed-user' },
       capability: claudeCapability(h.profileConfig),
@@ -42,6 +43,7 @@ describe('IM run flow', () => {
         code: 'empty-requested-cwd',
       },
     });
+    expect(preparePrompt).not.toHaveBeenCalled();
     expect(h.agent.runOptions).toEqual([]);
   });
 
@@ -73,6 +75,7 @@ describe('IM run flow', () => {
       runId: 'run-1',
       cwd: workspaceRealpath,
       sessionId: 'sess-1',
+      initialAuthRetries: 2,
     });
   });
 
