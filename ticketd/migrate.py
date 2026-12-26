@@ -766,20 +766,11 @@ def _drop_fresh_install() -> None:
     update.write_state({"status": "unmigrated", "at": time.time()})
 
 
-def add_args(ap) -> None:
-    ap.add_argument("--dry-run", action="store_true", help="只列出要做的事，不改任何东西（在哪儿都能跑）")
-    ap.add_argument("--undo", action="store_true", help="按备份退回迁移前的样子")
-    ap.add_argument("--profile", default="", help="bridge 的 profile（默认取 ticketd 服务里的 LARK_CHANNEL_PROFILE）")
-    ap.add_argument("--yes", action="store_true", help=argparse.SUPPRESS)  # install.sh 已经确认过
-    ap.add_argument("--update-url", default="", help=argparse.SUPPRESS)
-    ap.add_argument("--channel", default="", help=argparse.SUPPRESS)
-    ap.add_argument("--installed-now", action="store_true", help=argparse.SUPPRESS)
-
-
 def main(argv=None) -> int:
     """python3 -m ticketd.migrate --check：install.sh --upgrade-existing 在安装之前用包里的代码只读检查。"""
+    from .cli import add_migrate_args
     ap = argparse.ArgumentParser(prog="python3 -m ticketd.migrate")
-    add_args(ap)
+    add_migrate_args(ap)
     ap.add_argument("--check", action="store_true")
     ap.add_argument("--target", default="")
     a = ap.parse_args(argv)

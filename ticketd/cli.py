@@ -6,7 +6,7 @@ import sys
 import time
 from pathlib import Path
 
-from . import card, config, core, db, executors, host, metrics, safefs, templates, usage, worker
+from . import config, core, db, host, safefs, templates, usage
 
 HEARTBEAT_STALE = 60
 
@@ -28,6 +28,16 @@ def _text(args, name: str) -> str:
     return value
 
 
+def add_migrate_args(ap) -> None:
+    ap.add_argument("--dry-run", action="store_true", help="只列出要做的事，不改任何东西（在哪儿都能跑）")
+    ap.add_argument("--undo", action="store_true", help="按备份退回迁移前的样子")
+    ap.add_argument("--profile", default="", help="bridge 的 profile（默认取 ticketd 服务里的 LARK_CHANNEL_PROFILE）")
+    ap.add_argument("--yes", action="store_true", help=argparse.SUPPRESS)  # install.sh 已经确认过
+    ap.add_argument("--update-url", default="", help=argparse.SUPPRESS)
+    ap.add_argument("--channel", default="", help=argparse.SUPPRESS)
+    ap.add_argument("--installed-now", action="store_true", help=argparse.SUPPRESS)
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="ticket", description="ticketd 工单命令")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -46,7 +56,7 @@ def build_parser() -> argparse.ArgumentParser:
     n.add_argument("--cat", help="大类（用量统计用，7 选 1：%s）；不给或认不出时本机按关键词判断" % " / ".join(
         "%s=%s" % (k, usage.CAT_TEXT[k]) for k in usage.CATS))
     n.add_argument("--project", help="归入哪个项目（项目名，或 none = 不归入；不给时按关键词和授权目录自动匹配）")
-    n.add_argument("--executor", choices=executors.NAMES,
+    n.add_argument("--executor", choices=core.EXECUTORS,
                    help="worker 用哪个 agent（默认 TICKETD_EXECUTOR，未设为 claude）")
 
     s = sub.add_parser("send", help="把用户追问转给工单")
@@ -156,8 +166,7 @@ def build_parser() -> argparse.ArgumentParser:
     br.add_argument("--dry-run", action="store_true", help="adopt：只列出要改的文件")
     br.add_argument("--undo", action="store_true", help="adopt：按备份原样退回")
     mg = sub.add_parser("migrate", help="把已有的就地安装（早期版本、clone）转成受管安装 + 打包的 bridge：[--dry-run | --undo]")
-    from . import migrate
-    migrate.add_args(mg)
+    add_migrate_args(mg)
     return p
 
 
@@ -328,6 +337,7 @@ def _stop_summary(con, t, verb: str) -> str:
         lines.append("想接着做：说「恢复 %s」，会用同一个会话继续" % t["id"])
     else:
         lines.append("你放开前不会继续；放开时说「继续 %s」" % t["id"])
+    from . import executors, worker
     lines.append("终端接管：%s" % executors.get(worker.executor_of(t)).takeover_hint(t))
     return "\n".join(lines)
 
@@ -370,12 +380,14 @@ def cmd_grant(con, a) -> str:
         return "已授权 %s 可写：%s" % (a.ticket, p)
     what = core.grant_net(con, a.ticket, local=a.local_net, socket=a.socket)
     out = "已授权 %s 使用%s" % (a.ticket, what)
+    from . import worker
     if worker.executor_of(core.get(con, a.ticket)) != "claude":
         out += "\n⚠️ 这是 Codex 单，Codex 的沙箱没有这个开关，授权不会生效"
     return out
 
 
 def cmd_ls(con, a) -> str:
+    from . import card
     rows = core.list_tickets(con)
     if not rows:
         return "（没有工单）"
@@ -416,6 +428,7 @@ def _log_tail(log: Path) -> list:
 
 def _status_lines(con, t) -> list:
     """和状态卡同一套口径：显示状态、阶段（worker 自述）、最近一步和最后动作（ticketd 观测）。"""
+    from . import card
     now = time.time()
     v = card.view(con, t, now)
     line = "%s  %s  状态：%s（%s）" % (t["id"], t["title"], t["state"], v["label"])
@@ -462,6 +475,7 @@ def doctor_checks(con, dm: bool = False, costs: bool = True) -> list:
                                                               "TICKETD_RUN", "TICKETD_PYTHON"):
             lines.append(("config", "⚠️ %s：只在当前环境里有，config.env 没有，守护进程看不到" % k))
     lines += [("workspace", x) for x in _workspace_drift()]
+    from . import metrics
     checked, mismatched = metrics.reconcile_costs(con) if costs else (0, [])
     if mismatched:
         lines.append(("costs", "❌ 成本账目有 %d 张单和原始记录对不上：%s" % (len(mismatched), "，".join(
@@ -563,6 +577,7 @@ def _sync_workspace_cmd(ws: Path) -> str:
 
 def _doctor_dm(con, timeout: float = 45.0):
     """守护进程视角的私信测试：只放一行占位收件人的消息，收件人和发送都由守护进程自己决定。"""
+    from . import metrics
     rid = metrics.send_owner(con, "🔧 ticket doctor 测试私信：守护进程按它自己的配置发出。收到即可，不用回复。")
     end = time.time() + timeout
     while time.time() < end:
@@ -663,7 +678,7 @@ def _confirm_yes(text: str) -> bool:
 
 
 def cmd_bridge(con, a) -> str:
-    from . import bridge
+    from . import bridge, metrics
     try:
         if a.action == "status":
             return "\n".join(bridge.status_lines(a.profile))
@@ -682,6 +697,7 @@ def cmd_bridge(con, a) -> str:
 
 
 def cmd_stats(con, a) -> str:
+    from . import metrics
     out = []
     if a.backfill:
         out.append("补了 %d 张老工单的成本" % metrics.backfill_costs(con))
@@ -713,6 +729,7 @@ def _ctx_text(con, t) -> str:
 
 
 def cmd_show(con, a) -> str:
+    from . import executors, worker
     t = core.get(con, a.ticket)
     log = Path(t["workdir"]) / "过程.log"
     tail = _log_tail(log)

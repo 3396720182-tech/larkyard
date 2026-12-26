@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -21,6 +22,20 @@ class CliTest(TicketdTestCase):
         e = dict(os.environ)
         e.update(env or {})
         return subprocess.run([TICKET] + list(args), capture_output=True, text=True, env=e)
+
+    def test_lookup_does_not_load_unrelated_command_modules(self):
+        # 独立进程还原 bridge 每次查单时的导入，不给机器速度设阈值。
+        code = """
+import sys
+from ticketd import cli
+rc = cli.main(['lookup', '--message', 'om_missing'])
+for name in ('card', 'console', 'worker', 'migrate', 'update', 'skills'):
+    if 'ticketd.' + name in sys.modules:
+        print(name)
+sys.exit(rc)
+"""
+        p = subprocess.run([sys.executable, "-B", "-c", code], cwd=REPO, capture_output=True, text=True)
+        self.assertEqual((p.returncode, p.stdout, p.stderr), (1, "", ""))
 
     def test_new_prints_ack_and_lookup(self):
         req = self.tmp / "req.txt"
