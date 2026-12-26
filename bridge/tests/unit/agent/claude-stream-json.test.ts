@@ -86,6 +86,12 @@ describe('Claude stream-json translator', () => {
     expect([...translateEvent({ type: 'result', session_id: 'sess-2' })][0]).not.toHaveProperty('threadId');
   });
 
+  it('translates only HTTP 401 retries, without forwarding provider details', () => {
+    const retry = { type: 'system', subtype: 'api_retry', error: 'provider detail' };
+    expect([...translateEvent({ ...retry, error_status: 401 })]).toEqual([{ type: 'auth_retry' }]);
+    expect([...translateEvent({ ...retry, error_status: 503 })]).toEqual([]);
+  });
+
   it.each([
     [401, 'authentication_failed', '认证失败'],
     [404, 'model_not_found', '模型'],

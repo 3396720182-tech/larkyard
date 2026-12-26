@@ -1236,24 +1236,27 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
       let cardCtrl:
         | { update(next: object | ((current: object) => object)): Promise<void> }
         | undefined;
-      const progress = createLazyProgressStream(scope, replyMode, () =>
-        channel.stream(
+      const progress = createLazyProgressStream(scope, replyMode, () => {
+        const openingState = latestState.footer === 'auth_retry' ? latestState : initialState;
+        return channel.stream(
           chatId,
           {
             card: {
-              initial: renderCard(initialState, cardRenderOptions),
+              initial: renderCard(filterForPrefs(openingState), cardRenderOptions),
               producer: async (ctrl) => {
                 producerStarted = true;
                 if (progress.abandoned()) return;
                 cardCtrl = ctrl;
-                await ctrl.update(renderCard(filterForPrefs(latestState), cardRenderOptions));
+                if (latestState !== openingState) {
+                  await ctrl.update(renderCard(filterForPrefs(latestState), cardRenderOptions));
+                }
                 await renderDone;
               },
             },
           },
           sendOpts,
-        ),
-      );
+        );
+      });
       const renderDone = processAgentStream(
         handle,
         eventStream,
@@ -1262,9 +1265,10 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
         recordSession,
         async (state) => {
           latestState = state;
-          if (shouldOpenProgressStream(filterForPrefs(state))) progress.ensureOpen();
           if (cardCtrl) {
             await cardCtrl.update(renderCard(filterForPrefs(state), cardRenderOptions));
+          } else if (!progress.opened() && shouldOpenProgressStream(filterForPrefs(state))) {
+            progress.ensureOpen();
           }
         },
       );
@@ -1474,9 +1478,10 @@ function createLazyProgressStream(
 
 /**
  * Is there anything in this state that will still be on screen when the run
- * ends? Footer status lines ("正在思考…") don't count: the terminal event drops
+ * ends? Routine status lines ("正在思考…") don't count: the terminal event drops
  * them, so a stream opened for a footer alone can still finish empty — which is
- * the placeholder-then-recall churn we're avoiding.
+ * the placeholder-then-recall churn we're avoiding. An authentication retry
+ * explains a potentially long wait and needs to be visible before any answer.
  *
  * Terminal states don't count either. By then the stream has nothing left to
  * stream, and whatever the run produced goes out as a normal reply
@@ -1489,6 +1494,7 @@ function createLazyProgressStream(
  */
 function shouldOpenProgressStream(state: RunState): boolean {
   if (state.terminal !== 'running') return false;
+  if (state.footer === 'auth_retry') return true;
   return renderText({ ...state, footer: null }).trim() !== '';
 }
 
@@ -1701,7 +1707,7 @@ async function processAgentStream(
   //
   // The watchdog re-arms when:
   //  - a tool_result drains the in-flight set to zero, OR
-  //  - any non-tool event arrives while the set is empty.
+  //  - a non-tool event other than an auth retry arrives while the set is empty.
   let idleFired = false;
   let timer: NodeJS.Timeout | undefined;
   const inFlightTools = new Set<string>();
@@ -1738,7 +1744,12 @@ async function processAgentStream(
         inFlightTools.delete(evt.id);
         log.info('agent', 'tool-done', { inFlight: inFlightTools.size });
       }
-      armOrPauseIdle();
+      // Authentication retries don't indicate progress or extend the idle deadline.
+      if (evt.type === 'auth_retry') {
+        if (state.footer === 'auth_retry') continue;
+      } else {
+        armOrPauseIdle();
+      }
 
       if (evt.type === 'system') {
         recordSession(evt);
@@ -1765,11 +1776,10 @@ async function processAgentStream(
       if (state.footer !== prevFooter || state.terminal !== prevTerminal) {
         log.info('card', 'transition', { footer: state.footer, terminal: state.terminal });
       }
-      await flush(state);
-      // Stop iterating as soon as we have a terminal state. Some claude
-      // versions don't close stdout immediately after the result event, which
-      // would leave the for-await waiting forever otherwise.
+      // Flush the terminal frame once below, after disarming the idle timer.
+      // Don't wait for Claude to close stdout after its result.
       if (state.terminal !== 'running') break;
+      await flush(state);
     }
   } finally {
     if (timer) clearTimeout(timer);

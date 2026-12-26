@@ -20,6 +20,7 @@ interface ClaudeRawEvent {
   cwd?: string;
   model?: string;
   error?: string;
+  error_status?: number;
   is_error?: boolean;
   api_error_status?: number;
   result?: string;
@@ -36,6 +37,11 @@ interface ClaudeRawEvent {
 export function* translateEvent(raw: unknown): Generator<AgentEvent> {
   if (!raw || typeof raw !== 'object') return;
   const evt = raw as ClaudeRawEvent;
+
+  if (evt.type === 'system' && evt.subtype === 'api_retry' && evt.error_status === 401) {
+    yield { type: 'auth_retry' };
+    return;
+  }
 
   if (evt.type === 'system' && evt.subtype === 'init') {
     yield {
