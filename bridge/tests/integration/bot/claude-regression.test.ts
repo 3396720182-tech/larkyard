@@ -32,7 +32,7 @@ describe('Claude IM regression boundaries', () => {
   });
 
   it('queues messages that arrive while a run is active and flushes them as the next batch', () => {
-    vi.useFakeTimers();
+    vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout'] });
     const flushed: Array<{ scope: string; batch: NormalizedMessage[] }> = [];
     const queue = new PendingQueue(600, (scope, batch) => flushed.push({ scope, batch }));
 
@@ -44,13 +44,43 @@ describe('Claude IM regression boundaries', () => {
     expect(flushed).toEqual([]);
 
     queue.unblock('chat-1');
-    vi.advanceTimersByTime(599);
-    expect(flushed).toEqual([]);
     vi.advanceTimersByTime(1);
 
     expect(flushed).toEqual([
       { scope: 'chat-1', batch: [msg('m-1', 'first'), msg('m-2', 'second')] },
     ]);
+  });
+
+  it('counts quiet time from the last follow-up, including time spent waiting for the previous run', () => {
+    vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout'] });
+    const flush = vi.fn();
+    const queue = new PendingQueue(600, flush);
+    queue.block('chat-1');
+    queue.push('chat-1', msg('m-1', 'first'));
+    vi.advanceTimersByTime(1000);
+    queue.push('chat-1', msg('m-2', 'second'));
+    vi.advanceTimersByTime(390);
+    queue.unblock('chat-1');
+    vi.advanceTimersByTime(209);
+    expect(flush).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(1);
+    expect(flush.mock.calls).toEqual([['chat-1', [msg('m-1', 'first'), msg('m-2', 'second')]]]);
+  });
+
+  it('keeps the normal quiet window when a message arrives after unblocking and supports cancellation', () => {
+    vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout'] });
+    const flush = vi.fn();
+    const queue = new PendingQueue(600, flush);
+    queue.block('chat-1');
+    queue.push('chat-1', msg('m-1', 'first'));
+    vi.advanceTimersByTime(500);
+    queue.unblock('chat-1');
+    queue.push('chat-1', msg('m-2', 'second'));
+    vi.advanceTimersByTime(599);
+    expect(flush).not.toHaveBeenCalled();
+    expect(queue.cancel('chat-1')).toHaveLength(2);
+    vi.advanceTimersByTime(600);
+    expect(flush).not.toHaveBeenCalled();
   });
 
   it('documents the private intake policy that drops @all and undirected group chatter', async () => {

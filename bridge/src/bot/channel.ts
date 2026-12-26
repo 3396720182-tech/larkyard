@@ -94,7 +94,6 @@ function streamTerminalGraceMs(): number {
   const n = Number(process.env.LARK_STREAM_TERMINAL_GRACE_MS);
   return Number.isFinite(n) && n > 0 ? n : DEFAULT_STREAM_TERMINAL_GRACE_MS;
 }
-const REACTION_CLEANUP_GRACE_MS = 1000;
 
 const BRIDGE_AGENT_INSTRUCTIONS = [
   '你在 bridge 进程中运行，普通 lark-cli 会继承 LARK_CHANNEL=1 并进入 bridge-bound 模式。',
@@ -299,10 +298,8 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
   const media = new MediaCache(channel, deps.appPaths?.mediaDir);
 
   // Pending → run handoff: while a run is active on a chat, block its pending
-  // queue so messages keep accumulating without flushing. When the run ends,
-  // unblock arms a fresh quiet-window timer. Net effect: at most one run per
-  // chat in flight, and everything sent during a run merges into the next
-  // batch (only flushed once 600ms of silence has passed *after* the run).
+  // queue so messages keep accumulating without flushing. The next batch
+  // waits for both the run to finish and 600ms of silence since the last push.
   const pending = new PendingQueue(DEBOUNCE_MS, (scope, batch) => {
     const firstMsg = batch[0];
     if (!firstMsg) return;
@@ -1355,11 +1352,7 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
       } else {
         // 正文即答案，只有确定未写入才补发。已发出的卡慢写时让队列先继续。
         const result = finish();
-        let timer: ReturnType<typeof setTimeout>;
-        const timeout = new Promise<undefined>((resolve) => {
-          timer = setTimeout(() => resolve(undefined), streamTerminalGraceMs());
-        });
-        const written = await Promise.race([result, timeout]).finally(() => clearTimeout(timer));
+        const written = await withinStreamGrace(result);
         if (written !== undefined) {
           await complete(written);
         } else if (session.messageId) {
@@ -1399,7 +1392,9 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
     log.fail('stream', err);
   } finally {
     activePolicyFingerprints.delete(scope);
-    scheduleWorkingReactionCleanup(channel, lastMsg.messageId, reactionPromise);
+    void reactionPromise?.then((id) => {
+      if (id) return removeReaction(channel, lastMsg.messageId, id);
+    });
   }
 }
 
@@ -1836,10 +1831,7 @@ async function awaitRenderAwareStream(input: {
   // usually just a card still being created (two API round trips), so give the
   // stream its grace window rather than replying immediately — an immediate
   // fallback would post the same answer twice once the stream catches up.
-  const terminal = await Promise.race([
-    streamResult,
-    delay(streamTerminalGraceMs()).then(() => undefined),
-  ]);
+  const terminal = await withinStreamGrace(streamResult);
 
   if (!terminal) {
     if (input.producerStarted()) {
@@ -1885,42 +1877,12 @@ async function runFallbackReply(
   }
 }
 
-function scheduleWorkingReactionCleanup(
-  channel: LarkChannel,
-  messageId: string,
-  reactionPromise: Promise<string | undefined> | undefined,
-): void {
-  if (!reactionPromise) return;
-
-  void (async () => {
-    const reactionResult = reactionPromise.then(
-      (reactionId) => ({ ok: true as const, reactionId }),
-      (err) => ({ ok: false as const, err }),
-    );
-    const settled = await Promise.race([
-      reactionResult,
-      delay(REACTION_CLEANUP_GRACE_MS).then(() => undefined),
-    ]);
-
-    if (!settled) {
-      log.warn('reaction', 'cleanup-deferred', {
-        messageId,
-        graceMs: REACTION_CLEANUP_GRACE_MS,
-      });
-      void reactionResult.then((result) => {
-        if (!result.ok || !result.reactionId) return;
-        void removeReaction(channel, messageId, result.reactionId);
-      });
-      return;
-    }
-
-    if (!settled.ok || !settled.reactionId) return;
-    await removeReaction(channel, messageId, settled.reactionId);
-  })();
-}
-
-function delay(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+function withinStreamGrace<T>(result: Promise<T>): Promise<T | undefined> {
+  let timer: ReturnType<typeof setTimeout>;
+  const timeout = new Promise<undefined>((resolve) => {
+    timer = setTimeout(() => resolve(undefined), streamTerminalGraceMs());
+  });
+  return Promise.race([result, timeout]).finally(() => clearTimeout(timer));
 }
 
 function buildPrompt(
