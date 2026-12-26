@@ -194,9 +194,10 @@ def _with_warning(out: str) -> str:
 
 def cmd_new(con, a) -> str:
     from . import projects
-    project, tied = projects.resolve(a.project, a.title, _text(a, "request"), a.note, a.grant)
+    request = _text(a, "request")
+    project, tied = projects.resolve(a.project, a.title, request, a.note, a.grant)
     tid = core.create_ticket(con, chat_id=a.chat, message_id=a.message, title=a.title, slug=a.slug,
-                             request_text=_text(a, "request"), ack_text=a.ack, note=a.note,
+                             request_text=request, ack_text=a.ack, note=a.note,
                              grant_paths=a.grant, sender=a.sender, executor=a.executor, cat=a.cat,
                              project=project)
     out = templates.ack_message(tid, a.title)

@@ -452,6 +452,26 @@ class CliProjectTest(TicketdTestCase):
         return self.run_cli("new", "--chat", "oc_1", "--message", msg, "--title", title, "--slug", "s" + msg[-1],
                             "--request", "x", "--ack", "a", *extra)
 
+    def test_new_stores_the_request_used_for_project_matching(self):
+        from unittest.mock import patch
+        from ticketd import cli, core, projects
+        source = self.tmp / "request.txt"
+        source.write_text("整理周报", encoding="utf-8")
+        args = cli.build_parser().parse_args([
+            "new", "--chat", "oc_1", "--message", "om_1", "--title", "整理", "--slug", "report",
+            "--request-file", str(source), "--ack", "开始",
+        ])
+
+        def match(project, title, request, note, grants):
+            self.assertEqual(request, "整理周报")
+            source.write_text("另一份请求", encoding="utf-8")
+            return "周报", []
+
+        with patch.object(projects, "resolve", side_effect=match):
+            cli.cmd_new(self.con, args)
+        ticket = core.get(self.con, "T0001")
+        self.assertEqual((ticket["project"], ticket["request_text"]), ("周报", "整理周报"))
+
     def test_new_ticket_records_project_and_ack_line(self):
         p = self.run_cli("project", "new", "控制台", "--keyword", "控制台")
         self.assertEqual(p.returncode, 0, p.stderr)
