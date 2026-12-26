@@ -4,6 +4,7 @@ import { mkdir, readdir, rename, rm, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { LarkChannel, ResourceDescriptor } from '@larksuite/channel';
 import { paths } from '../config/paths';
+import { readBatch } from '../core/batch';
 import { log } from '../core/logger';
 import {
   normalizeAttachments,
@@ -39,13 +40,13 @@ export class MediaCache {
     options: MediaResolveOptions = {},
   ): Promise<LocalAttachment[]> {
     if (items.length === 0) return [];
-    const candidates: (AttachmentCandidate | UnsupportedMedia)[] = [];
-    let cacheReady = false;
-    for (const { messageId, resource } of items) {
+    const hasFiles = items.some(({ resource }) => resource.type === 'image' || resource.type === 'file');
+    if (hasFiles) await mkdir(this.rootDir, { recursive: true });
+    const candidates = await readBatch(items, async ({ messageId, resource }) => {
       const kind = resource.type;
       if (kind === 'sticker') {
         log.info('media', 'skip', { reason: 'sticker', fileKey: resource.fileKey });
-        continue;
+        return;
       }
       const source = {
         source: 'lark' as const,
@@ -53,23 +54,16 @@ export class MediaCache {
         sourceFileKey: resource.fileKey,
         ...(resource.fileName ? { originalName: resource.fileName } : {}),
       };
-      if (kind === 'audio' || kind === 'video') {
-        candidates.push({ ...source, kind });
-        continue;
-      }
-      if (!cacheReady) {
-        await mkdir(this.rootDir, { recursive: true });
-        cacheReady = true;
-      }
+      if (kind === 'audio' || kind === 'video') return { ...source, kind } satisfies UnsupportedMedia;
       try {
         const file = await this.download(messageId, resource.fileKey, kind);
-        candidates.push({ ...source, kind, ...file });
+        return { ...source, kind, ...file } satisfies AttachmentCandidate;
       } catch (err) {
         log.fail('media', err, { fileKey: resource.fileKey });
       }
-    }
+    });
     const normalized = normalizeAttachments(candidates, options);
-    if (!cacheReady) return normalized;
+    if (!hasFiles) return normalized;
 
     // Different message resources can share one content-hash path.
     const accepted = new Set<string>();

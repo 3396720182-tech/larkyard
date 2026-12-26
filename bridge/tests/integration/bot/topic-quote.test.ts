@@ -166,6 +166,41 @@ describe('IM run preparation', () => {
 });
 
 describe('topic message quote handling', () => {
+  it('overlaps distinct quotes, drops failures and preserves first reference order', async () => {
+    const h = await createHarness({ chatMode: 'group', quotedMessages: {
+      om_a: '第一份材料', om_c: '第三份材料',
+    } });
+    await startTestBridge(h);
+    const fetch = h.channel.fetchRawMessage.getMockImplementation()!;
+    let active = 0;
+    let peak = 0;
+    const completed: string[] = [];
+    h.channel.fetchRawMessage.mockImplementation(async (id: string) => {
+      peak = Math.max(peak, ++active);
+      try {
+        if (id === 'om_a') await new Promise<void>((resolve) => setImmediate(resolve));
+        else await Promise.resolve();
+        if (id === 'om_b') throw new Error('unavailable');
+        completed.push(id);
+        return fetch(id);
+      } finally {
+        active--;
+      }
+    });
+    for (const [i, parentId] of ['om_a', 'om_b', 'om_c', 'om_a'].entries()) {
+      await h.channel.handlers.message?.(message({
+        messageId: `om_reply_${i}`, rootId: parentId, parentId, content: '整理材料',
+      }));
+    }
+    await waitFor(() => h.agent.runOptions.length === 1);
+    expect(peak).toBe(2);
+    expect(completed).toEqual(['om_c', 'om_a']);
+    expect(h.channel.fetchRawMessage).toHaveBeenCalledTimes(3);
+    const prompt = h.agent.runOptions[0]!.prompt;
+    expect(prompt).toContain('第一份材料');
+    expect(prompt.indexOf('第三份材料')).toBeGreaterThan(prompt.indexOf('第一份材料'));
+  });
+
   it('does not quote the topic root when a user directly mentions the bot inside the topic', async () => {
     const h = await createHarness();
 

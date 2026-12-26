@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
 import { mkdtemp, writeFile } from 'node:fs/promises';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { gcMediaCache, MediaCache } from '../../../src/media/cache.js';
 import { toPromptAttachment } from '../../../src/media/attachment.js';
 
@@ -160,6 +160,41 @@ describe('hash media attachment resolver', () => {
       rejectionReason: 'image-too-large',
     });
     await expect(stat(attachment!.absPath!)).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
+  it('downloads two at a time and applies limits in arrival order even if a download fails', async () => {
+    const root = await tempDir();
+    let active = 0;
+    let peak = 0;
+    let unblock!: () => void;
+    const first = new Promise<void>((resolve) => { unblock = resolve; });
+    const cache = new MediaCache({
+      async downloadResourceToFile(_id: string, key: string, _type: string, path: string) {
+        peak = Math.max(peak, ++active);
+        try {
+          if (key === 'img_1') await first;
+          await Promise.resolve();
+          if (key === 'img_2') throw new Error('unavailable');
+          await writeFile(path, key);
+          return { contentType: 'image/png', bytesWritten: key.length };
+        } finally {
+          active--;
+        }
+      },
+    } as never, root);
+    const pending = cache.resolve(['img_1', 'img_2', 'img_3'].map((fileKey) => ({
+      messageId: 'om_1', resource: { type: 'image', fileKey },
+    })), { maxCount: 1 });
+    try {
+      await vi.waitFor(() => expect(peak).toBe(2));
+    } finally {
+      unblock();
+    }
+    const result = await pending;
+    expect(result.map((a) => [a.sourceFileKey, a.decision])).toEqual([
+      ['img_1', 'accepted'], ['img_3', 'rejected'],
+    ]);
+    expect(await readFile(result[0]!.absPath!, 'utf8')).toBe('img_1');
   });
 });
 

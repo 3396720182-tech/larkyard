@@ -70,6 +70,7 @@ import { recordRunSessionEvent, startRunFlow } from './run-flow';
 import { commandSessionCatalogIdentity } from './session-catalog-identity';
 import { startKeepalive } from './keepalive';
 import { PendingQueue } from './pending-queue';
+import { readBatch } from '../core/batch';
 import { ProcessPool } from './process-pool';
 import { fetchQuotedContext, fetchTopicContext, quotedMessageId, type QuotedContext } from './quote';
 import { tryTicketFastPath } from '../larkyard/ticket-fast-path';
@@ -883,20 +884,18 @@ interface RunBatchDeps {
   scope: string;
 }
 
-async function fetchBatchQuotes(channel: LarkChannel, quoteTargets: string[]): Promise<QuotedContext[]> {
-  const quotes: QuotedContext[] = [];
-  for (const targetId of quoteTargets) {
+function fetchBatchQuotes(channel: LarkChannel, quoteTargets: string[]): Promise<QuotedContext[]> {
+  return readBatch(quoteTargets, async (targetId) => {
     const q = await fetchQuotedContext(channel, targetId);
     if (q) {
-      quotes.push(q);
       log.info('quote', 'fetched', {
         messageId: targetId,
         type: q.rawContentType,
         contentChars: q.content.length,
       });
     }
-  }
-  return quotes;
+    return q;
+  });
 }
 
 async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
