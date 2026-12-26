@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process';
 import type { LarkChannel, NormalizedMessage } from '@larksuite/channel';
+import { quotedMessageId } from '../bot/quote';
 import { log } from '../core/logger';
 
 export type Intent = 'stop' | 'hold' | 'continue' | 'approve' | 'restart' | 'followup';
@@ -186,14 +187,6 @@ export function createTicketRunner(bin: string, timeoutMs = 15_000): TicketRunne
     });
 }
 
-/** The message a reply quotes. In topic groups the topic root is structure, not a quote (same rule as the bridge). */
-function quotedMessageId(msg: NormalizedMessage, chatMode: string): string | undefined {
-  const replyTo = msg.replyToMessageId;
-  if (!replyTo) return undefined;
-  if (chatMode === 'topic' && msg.threadId && msg.rootId && replyTo === msg.rootId) return undefined;
-  return replyTo;
-}
-
 /**
  * Larkyard: handle a message that unambiguously belongs to a ticket without
  * starting the bridge session. Enabled only when LARKYARD_TICKET_BIN names the
@@ -215,7 +208,7 @@ export async function tryTicketFastPath(input: {
     {
       messageId: msg.messageId,
       content: msg.content.replace(/^(@\S+\s*)+/u, '').trim(),
-      quotedId: quotedMessageId(msg, input.chatMode),
+      quotedId: quotedMessageId(msg),
       hasResources: msg.resources.length > 0,
       groupChatId: input.chatMode === 'p2p' ? undefined : msg.chatId,
     },

@@ -71,7 +71,7 @@ import { commandSessionCatalogIdentity } from './session-catalog-identity';
 import { startKeepalive } from './keepalive';
 import { PendingQueue } from './pending-queue';
 import { ProcessPool } from './process-pool';
-import { fetchQuotedContext, fetchTopicContext, type QuotedContext } from './quote';
+import { fetchQuotedContext, fetchTopicContext, quotedMessageId, type QuotedContext } from './quote';
 import { tryTicketFastPath } from '../larkyard/ticket-fast-path';
 import { tryDirectGen } from '../larkyard/direct-gen';
 import { lookupMessageThreadId } from './thread-id';
@@ -316,20 +316,6 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
         msgId: firstMsg.messageId,
       });
       try {
-        const resolvedMode = await chatModeCache.resolve(channel, firstMsg.chatId);
-        // Feishu/Lark converted topic groups may still resolve as `group` from
-        // the chat info API/cache, while message events already carry threadId.
-        // Treat threadId as authoritative for IM messages so scope and replies
-        // stay isolated per topic.
-        const mode = firstMsg.threadId ? 'topic' : resolvedMode;
-        if (firstMsg.threadId && resolvedMode !== 'topic') {
-          chatModeCache.invalidate(firstMsg.chatId);
-          logThreadModeOverride({
-            chatId: firstMsg.chatId,
-            resolvedMode,
-            threadId: firstMsg.threadId,
-          });
-        }
         await runAgentBatch({
           channel,
           executor,
@@ -344,7 +330,6 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
           activePolicyFingerprints,
           lastRunModelByScope,
           scope,
-          mode,
         });
       } catch (err) {
         log.fail('flush', err);
@@ -743,7 +728,7 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
   const preview = msg.content.length > 80 ? `${msg.content.slice(0, 80)}…` : msg.content;
   // Resolve scope (and underlying chat mode) once at intake — every
   // downstream consumer keys off these.
-  const resolvedMode = await chatModeCache.resolve(channel, msg.chatId);
+  const resolvedMode = msg.chatType === 'p2p' ? 'p2p' : await chatModeCache.resolve(channel, msg.chatId);
   // Feishu delivers a sizable fraction of topic-group message events without a
   // `thread_id` (notably the message that opens a new topic). We route topic
   // replies (`replyInThread`) and isolate per-topic session scope off it, so a
@@ -899,7 +884,6 @@ interface RunBatchDeps {
   activePolicyFingerprints: Map<string, string>;
   lastRunModelByScope: Map<string, string>;
   scope: string;
-  mode: ChatMode;
 }
 
 async function fetchBatchQuotes(channel: LarkChannel, quoteTargets: string[]): Promise<QuotedContext[]> {
@@ -933,7 +917,6 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
     activePolicyFingerprints,
     lastRunModelByScope,
     scope,
-    mode,
   } = deps;
   if (batch.length === 0) return;
   const firstMsg = batch[0];
@@ -953,7 +936,7 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
   const quoteTargets = [
     ...new Set(
       batch
-        .map((m) => replyQuoteTargetForMessage(m, mode))
+        .map(quotedMessageId)
         .filter((id): id is string => Boolean(id) && !batchIds.has(id!)),
     ),
   ];
@@ -1021,7 +1004,7 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
     }
 
     let topicContext: QuotedContext[] = [];
-    if (mode === 'topic' && threadId && !resuming) {
+    if (threadId && !resuming) {
       topicContext = await fetchTopicContext(channel, threadId, {
         maxMessages: 40,
         excludeIds: new Set([...batchIds, ...quoteTargets]),
@@ -1043,11 +1026,11 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
   // topic discussion breaks visually.
   const sendOpts = {
     replyTo: lastMsg.messageId,
-    ...(mode === 'topic' && threadId ? { replyInThread: true } : {}),
+    ...(threadId ? { replyInThread: true } : {}),
   };
   log.info('flush', 'reply-target', {
     scope,
-    mode,
+    mode: threadId ? 'topic' : firstMsg.chatType,
     chatId,
     threadId,
     replyTo: sendOpts.replyTo,
@@ -2034,21 +2017,6 @@ function mergeMentions(batch: NormalizedMessage[]): BridgePromptMention[] {
     }
   }
   return out;
-}
-
-function replyQuoteTargetForMessage(
-  msg: NormalizedMessage,
-  mode: ChatMode,
-): string | undefined {
-  const replyTo = msg.replyToMessageId;
-  if (!replyTo) return undefined;
-
-  // Feishu topic messages use root_id/parent_id as the topic root anchor even
-  // for ordinary in-topic messages. Treat that as structure, not a quote.
-  if (mode === 'topic' && msg.threadId && msg.rootId && replyTo === msg.rootId) {
-    return undefined;
-  }
-  return replyTo;
 }
 
 function stripAttachmentRefs(text: string, fileKeys: string[]): string {

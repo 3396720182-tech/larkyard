@@ -4,8 +4,8 @@
  * The bridge turns off the SDK's per-chat queue (`safety.chatQueue.enabled:
  * false`) to run its own debounce, and the SDK then hands each message over
  * without waiting for the previous one. `intakeMessage` awaits several things
- * of uneven length before it pushes into the pending queue — the workspace
- * realpath/stat, the chat mode on a cold cache, the thread-id backfill, the
+ * of uneven length before it pushes into the pending queue — the group
+ * mode on a cold cache, the thread-id backfill, the
  * `ticket lookup` subprocess for quoted replies — so a later message could be
  * queued (or even flushed to the agent) ahead of an earlier one.
  *

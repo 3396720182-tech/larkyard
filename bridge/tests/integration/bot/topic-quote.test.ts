@@ -89,6 +89,19 @@ it('records the WebSocket handshake before requesting the app owner', async () =
 });
 
 describe('IM run preparation', () => {
+  it('uses the private message type without a chat.get before or after batching', async () => {
+    const h = await createHarness();
+    await startTestBridge(h);
+    const lookup = vi.spyOn(h.channel, 'getChatMode');
+    await h.channel.handlers.message?.({
+      ...message({ messageId: 'om_dm', rootId: 'om_dm', parentId: 'om_dm', content: '继续' }),
+      chatType: 'p2p',
+    });
+    await waitFor(() => h.agent.runOptions.length === 1);
+    expect(lookup).not.toHaveBeenCalled();
+    expect(h.channel.fetchRawMessage).not.toHaveBeenCalled();
+  });
+
   it('resolves the workspace only once for a plain message', async () => {
     const h = await createHarness({ chatMode: 'group' });
     await startTestBridge(h);
@@ -190,6 +203,7 @@ describe('topic message quote handling', () => {
 
     await startTestBridge(h);
 
+    const lookup = vi.spyOn(h.channel, 'getChatMode');
     await h.channel.handlers.message?.(
       message({
         messageId: 'om_converted_topic',
@@ -203,6 +217,7 @@ describe('topic message quote handling', () => {
 
     const prompt = h.agent.runOptions[0]?.prompt ?? '';
     expect(prompt).toContain('"threadId":"omt_converted_topic"');
+    expect(lookup).toHaveBeenCalledTimes(1);
     expect(prompt).not.toContain('<quoted_messages>');
     expect(h.channel.fetchRawMessage).not.toHaveBeenCalled();
     await waitFor(() => h.channel.streams.length === 1);

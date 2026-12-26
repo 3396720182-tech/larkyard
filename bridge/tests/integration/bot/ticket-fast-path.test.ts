@@ -119,6 +119,18 @@ function quoteReply(content: string, parentId = 'om_ticket_card'): NormalizedMes
 }
 
 describe('larkyard ticket fast path', () => {
+  it('does not route a topic root as a quoted ticket after group conversion', async () => {
+    const t = await fakeTicketCli();
+    withTicketEnv(t.bin);
+    const h = await createHarness({ chatMode: 'group' });
+    await startTestBridge(h);
+    await h.channel.handlers.message?.({ ...quoteReply('@Bridge 继续讨论'), threadId: 'omt_topic' });
+    await waitFor(() => h.agent.runOptions.length === 1);
+    expect(await t.calls()).toEqual([]);
+    expect(h.channel.fetchRawMessage).not.toHaveBeenCalled();
+    expect(h.agent.runOptions[0]?.prompt).toContain('"threadId":"omt_topic"');
+  });
+
   it('sends a follow-up on a quoted ticket card straight to the ticket, without running the session', async () => {
     const t = await fakeTicketCli();
     withTicketEnv(t.bin);
