@@ -37,6 +37,7 @@ describe('hash media attachment resolver', () => {
       absPath: join(root, `${hash}.png`),
       path: join(root, `${hash}.png`),
       hash,
+      size: bytes.length,
       mime: 'image/png',
       sourceMessageId: 'om_1',
       sourceFileKey: 'img_secret_key',

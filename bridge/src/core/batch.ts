@@ -4,6 +4,10 @@ export async function readBatch<T, R>(
   read: (item: T) => Promise<R | undefined>,
 ): Promise<R[]> {
   if (items.length === 0) return [];
+  if (items.length === 1) {
+    const result = await read(items[0]!);
+    return result === undefined ? [] : [result];
+  }
   const remaining = items.entries();
   const results: (R | undefined)[] = [];
   async function worker() {

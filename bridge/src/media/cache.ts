@@ -102,8 +102,7 @@ export class MediaCache {
     );
 
     // Stream to disk: size limits apply after download.
-    const { contentType } = await this.channel.downloadResourceToFile(messageId, fileKey, kind, tmpPath);
-    const tmpStat = await stat(tmpPath);
+    const { contentType, bytesWritten: size } = await this.channel.downloadResourceToFile(messageId, fileKey, kind, tmpPath);
     const hash = await hashFile(tmpPath);
     const mime = contentType ?? (kind === 'image' ? 'image/png' : 'application/octet-stream');
     const ext = safeExtensionForMime(mime);
@@ -115,8 +114,8 @@ export class MediaCache {
     } catch {
       await rename(tmpPath, absPath);
     }
-    log.info('media', 'downloaded', { path: absPath, size: tmpStat.size });
-    return { absPath, size: tmpStat.size, mime, hash };
+    log.info('media', 'downloaded', { path: absPath, size });
+    return { absPath, size, mime, hash };
   }
 }
 
