@@ -13,7 +13,9 @@ interface ContentBlock {
   is_error?: boolean;
 }
 
-interface ClaudeRawEvent {
+export const CLAUDE_AUTH_ERROR = 'Claude 认证失败（HTTP 401），请检查登录状态或 API 密钥。';
+
+export interface ClaudeRawEvent {
   type?: string;
   subtype?: string;
   session_id?: string;
@@ -104,7 +106,7 @@ export function* translateEvent(raw: unknown): Generator<AgentEvent> {
 }
 
 function resultError(evt: ClaudeRawEvent): string {
-  if (evt.api_error_status === 401) return 'Claude 认证失败（HTTP 401），请检查登录状态或 API 密钥。';
+  if (evt.api_error_status === 401) return CLAUDE_AUTH_ERROR;
   if (evt.api_error_status === 404) return 'Claude 请求的资源未找到（HTTP 404），请检查模型名称、访问权限和接口地址。';
   return redactDiagnosticText(evt.result || evt.errors?.[0] || 'Claude 执行失败');
 }

@@ -161,6 +161,7 @@ export async function startRunFlow(input: StartRunFlowInput): Promise<StartRunFl
               .filter((path): path is string => Boolean(path))
           : undefined,
       stopGraceMs: input.stopGraceMs,
+      initialAuthRetries: input.scope.source === 'im' && input.capability.agentId === 'claude' ? 2 : undefined,
       observability: input.observability,
     });
   } catch (err) {

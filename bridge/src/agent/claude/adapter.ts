@@ -16,7 +16,7 @@ import {
   type AgentRun,
   type AgentRunOptions,
 } from '../types';
-import { translateEvent } from './stream-json';
+import { CLAUDE_AUTH_ERROR, type ClaudeRawEvent, translateEvent } from './stream-json';
 
 export interface ClaudeAdapterOptions {
   binary?: string;
@@ -141,9 +141,9 @@ export class ClaudeAdapter implements AgentAdapter {
     // a value derived from preferences.
     const stopGraceMs = opts.stopGraceMs ?? 5000;
 
-    return {
+    const run: AgentRun = {
       runId: opts.runId,
-      events: createEventStream(child, stderrChunks, () => runtimeError),
+      events: createEventStream(child, stderrChunks, () => runtimeError, opts.initialAuthRetries, () => run.stop()),
       async stop() {
         if (child.exitCode !== null || child.signalCode !== null) return;
         log.info('agent', 'stop-sigterm', { pid: child.pid ?? null, graceMs: stopGraceMs });
@@ -183,6 +183,7 @@ export class ClaudeAdapter implements AgentAdapter {
         });
       },
     };
+    return run;
   }
 }
 
@@ -190,6 +191,8 @@ async function* createEventStream(
   child: ClaudeChild,
   stderrChunks: Buffer[],
   getError: () => Error | null,
+  initialAuthRetries: number | undefined,
+  stop: () => Promise<void>,
 ): AsyncGenerator<AgentEvent> {
   // If fork itself failed synchronously, child.pid is undefined. The 'error'
   // event (ENOENT etc.) fires in the next tick, so also check getError().
@@ -204,6 +207,7 @@ async function* createEventStream(
   }
 
   const rl = createInterface({ input: child.stdout, crlfDelay: Infinity });
+  let consecutive401 = 0;
   let sawStdout = false;
   let silentExitTimer: ReturnType<typeof setTimeout> | undefined;
   const closeSilentStdout = (): void => {
@@ -217,11 +221,24 @@ async function* createEventStream(
       sawStdout = true;
       const trimmed = line.trim();
       if (!trimmed) continue;
-      let parsed: unknown;
+      let parsed: ClaudeRawEvent;
       try {
         parsed = JSON.parse(trimmed);
       } catch {
         continue;
+      }
+      if (initialAuthRetries !== undefined) {
+        // api_retry is emitted after a failed request, before the next backoff.
+        if (parsed?.type === 'system' && parsed.subtype === 'api_retry') {
+          consecutive401 = parsed.error_status === 401 ? consecutive401 + 1 : 0;
+          if (consecutive401 > initialAuthRetries) {
+            await stop();
+            yield { type: 'error', message: CLAUDE_AUTH_ERROR, terminationReason: 'failed' };
+            return;
+          }
+        } else if (parsed?.type === 'assistant' || parsed?.type === 'user') {
+          initialAuthRetries = undefined;
+        }
       }
       yield* translateEvent(parsed);
     }

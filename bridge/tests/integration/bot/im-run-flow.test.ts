@@ -75,6 +75,7 @@ describe('IM run flow', () => {
       runId: 'run-1',
       cwd: workspaceRealpath,
       sessionId: 'sess-1',
+      initialAuthRetries: 2,
     });
   });
 
