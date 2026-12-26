@@ -9,7 +9,7 @@ import {
   normalizeAttachments,
   safeExtensionForMime,
   type AttachmentCandidate,
-  type AttachmentKind,
+  type UnsupportedMedia,
   type AttachmentPolicyOptions,
   type NormalizedAttachment,
 } from './attachment';
@@ -39,22 +39,43 @@ export class MediaCache {
     options: MediaResolveOptions = {},
   ): Promise<LocalAttachment[]> {
     if (items.length === 0) return [];
-    await mkdir(this.rootDir, { recursive: true });
-
-    const candidates: AttachmentCandidate[] = [];
-    for (const item of items) {
+    const candidates: (AttachmentCandidate | UnsupportedMedia)[] = [];
+    let cacheReady = false;
+    for (const { messageId, resource } of items) {
+      const kind = resource.type;
+      if (kind === 'sticker') {
+        log.info('media', 'skip', { reason: 'sticker', fileKey: resource.fileKey });
+        continue;
+      }
+      const source = {
+        source: 'lark' as const,
+        sourceMessageId: messageId,
+        sourceFileKey: resource.fileKey,
+        ...(resource.fileName ? { originalName: resource.fileName } : {}),
+      };
+      if (kind === 'audio' || kind === 'video') {
+        candidates.push({ ...source, kind });
+        continue;
+      }
+      if (!cacheReady) {
+        await mkdir(this.rootDir, { recursive: true });
+        cacheReady = true;
+      }
       try {
-        const file = await this.resolveOne(item);
-        if (file) candidates.push(file);
+        const file = await this.download(messageId, resource.fileKey, kind);
+        candidates.push({ ...source, kind, ...file });
       } catch (err) {
-        log.fail('media', err, { fileKey: item.resource.fileKey });
+        log.fail('media', err, { fileKey: resource.fileKey });
       }
     }
     const normalized = normalizeAttachments(candidates, options);
+    if (!cacheReady) return normalized;
+
     // Different message resources can share one content-hash path.
     const accepted = new Set<string>();
     const rejected = new Set<string>();
     for (const attachment of normalized) {
+      if (attachment.absPath === undefined) continue;
       (attachment.decision === 'accepted' ? accepted : rejected).add(attachment.absPath);
     }
     for (const path of accepted) rejected.delete(path);
@@ -65,36 +86,17 @@ export class MediaCache {
     return normalized;
   }
 
-  private async resolveOne(item: ResourceRequest): Promise<AttachmentCandidate | null> {
-    const { messageId, resource: r } = item;
-    if (r.type === 'sticker') {
-      log.info('media', 'skip', { reason: 'sticker', fileKey: r.fileKey });
-      return null;
-    }
-    const kind: AttachmentKind = r.type;
+  private async download(messageId: string, fileKey: string, kind: 'image' | 'file') {
     const tmpPath = join(
       this.rootDir,
       `.tmp-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}`,
     );
 
-    // downloadResourceToFile hits im.v1.messageResource.get under the hood —
-    // the endpoint required for resources that arrived in user messages. It
-    // maps image resources to 'image' and everything else (file/audio/video)
-    // to 'file'. We stream straight to disk (not via a full Buffer) because the
-    // size limit is only enforced after download: a large attachment would
-    // otherwise sit entirely in the JS heap before being rejected. It returns
-    // the server content-type so we can pick an accurate extension, falling
-    // back to defaultMime(kind) when absent.
-    const { contentType } = await this.channel.downloadResourceToFile(
-      messageId,
-      r.fileKey,
-      r.type === 'image' ? 'image' : 'file',
-      tmpPath,
-    );
-
+    // Stream to disk: size limits apply after download.
+    const { contentType } = await this.channel.downloadResourceToFile(messageId, fileKey, kind, tmpPath);
     const tmpStat = await stat(tmpPath);
     const hash = await hashFile(tmpPath);
-    const mime = contentType ?? defaultMime(kind);
+    const mime = contentType ?? (kind === 'image' ? 'image/png' : 'application/octet-stream');
     const ext = safeExtensionForMime(mime);
     const absPath = join(this.rootDir, `${hash}.${ext}`);
     try {
@@ -104,22 +106,8 @@ export class MediaCache {
     } catch {
       await rename(tmpPath, absPath);
     }
-    const candidate: AttachmentCandidate = {
-      absPath,
-      kind,
-      size: tmpStat.size,
-      mime,
-      hash,
-      source: 'lark',
-      sourceMessageId: messageId,
-      sourceFileKey: r.fileKey,
-      ...(r.fileName ? { originalName: r.fileName } : {}),
-    };
-    log.info('media', 'downloaded', {
-      path: candidate.absPath,
-      size: candidate.size,
-    });
-    return candidate;
+    log.info('media', 'downloaded', { path: absPath, size: tmpStat.size });
+    return { absPath, size: tmpStat.size, mime, hash };
   }
 }
 
@@ -148,19 +136,6 @@ export async function gcMediaCache(
     }
   }
   if (removed > 0) log.info('media', 'gc', { removed });
-}
-
-function defaultMime(kind: AttachmentKind): string {
-  switch (kind) {
-    case 'image':
-      return 'image/png';
-    case 'audio':
-      return 'audio/ogg';
-    case 'video':
-      return 'video/mp4';
-    default:
-      return 'application/octet-stream';
-  }
 }
 
 async function listFiles(root: string): Promise<string[]> {

@@ -5,6 +5,7 @@ import { createHash } from 'node:crypto';
 import { mkdtemp, writeFile } from 'node:fs/promises';
 import { afterEach, describe, expect, it } from 'vitest';
 import { gcMediaCache, MediaCache } from '../../../src/media/cache.js';
+import { toPromptAttachment } from '../../../src/media/attachment.js';
 
 const cleanups: Array<() => Promise<void>> = [];
 
@@ -42,7 +43,7 @@ describe('hash media attachment resolver', () => {
     });
     expect(attachment?.absPath).not.toContain('img_secret_key');
     expect(attachment?.absPath).not.toContain('private');
-    expect(await readFile(attachment!.absPath, 'utf8')).toBe('image-bytes');
+    expect(await readFile(attachment!.absPath!, 'utf8')).toBe('image-bytes');
   });
 
   it('hashes downloaded resources without reading the full file into memory', async () => {
@@ -50,6 +51,38 @@ describe('hash media attachment resolver', () => {
 
     expect(source).not.toContain('readFile(tmpPath)');
     expect(source).toContain('createReadStream(path)');
+  });
+
+  it('skips audio and video before downloading, preserving order and the image quota', async () => {
+    const root = await tempDir();
+    const downloads: string[] = [];
+    const cache = new MediaCache(fakeChannel(Buffer.from('image'), downloads), root);
+    const result = await cache.resolve([
+      { messageId: 'om_1', resource: { type: 'video', fileKey: 'vid_1' } },
+      { messageId: 'om_2', resource: { type: 'image', fileKey: 'img_2' } },
+      { messageId: 'om_3', resource: { type: 'audio', fileKey: 'aud_3' } },
+    ], { maxCount: 1 });
+
+    expect(downloads).toEqual(['img_2']);
+    const prompt = result.map(toPromptAttachment);
+    expect(prompt).toMatchObject([
+      { kind: 'video', sourceMessageId: 'om_1', decision: 'skipped', rejectionReason: 'unsupported-kind' },
+      { kind: 'image', sourceMessageId: 'om_2', decision: 'accepted' },
+      { kind: 'audio', sourceMessageId: 'om_3', decision: 'skipped', rejectionReason: 'unsupported-kind' },
+    ]);
+    expect(prompt[0]?.path).toBeUndefined();
+    expect(prompt[2]?.path).toBeUndefined();
+    expect(await readFile(prompt[1]!.path!, 'utf8')).toBe('image');
+  });
+
+  it('does not open the cache for a video-only message', async () => {
+    const root = join(await tempDir(), 'media');
+    const cache = new MediaCache(fakeChannel(Buffer.from('video')), root);
+    const result = await cache.resolve([
+      { messageId: 'om_1', resource: { type: 'video', fileKey: 'vid_1' } },
+    ], { cacheMaxBytes: 100 });
+    expect(result[0]?.decision).toBe('skipped');
+    await expect(stat(root)).rejects.toMatchObject({ code: 'ENOENT' });
   });
 
   it('garbage-collects old cache files by TTL', async () => {
@@ -88,7 +121,7 @@ describe('hash media attachment resolver', () => {
     );
 
     await expect(stat(oldPath)).rejects.toMatchObject({ code: 'ENOENT' });
-    await expect(stat(attachment!.absPath)).resolves.toMatchObject({ size: bytes.length });
+    await expect(stat(attachment!.absPath!)).resolves.toMatchObject({ size: bytes.length });
   });
 
   it('keeps an accepted image when a second copy exceeds the batch limit', async () => {
@@ -102,9 +135,9 @@ describe('hash media attachment resolver', () => {
 
     expect(first?.decision).toBe('accepted');
     expect(second).toMatchObject({
-      decision: 'rejected', rejectionReason: 'too-many-attachments', absPath: first!.absPath,
+      decision: 'rejected', rejectionReason: 'too-many-attachments', absPath: first!.absPath!,
     });
-    expect(await readFile(first!.absPath)).toEqual(bytes);
+    expect(await readFile(first!.absPath!)).toEqual(bytes);
   });
 
   it('removes current files that attachment policy rejects', async () => {
@@ -126,18 +159,19 @@ describe('hash media attachment resolver', () => {
       decision: 'rejected',
       rejectionReason: 'image-too-large',
     });
-    await expect(stat(attachment!.absPath)).rejects.toMatchObject({ code: 'ENOENT' });
+    await expect(stat(attachment!.absPath!)).rejects.toMatchObject({ code: 'ENOENT' });
   });
 });
 
-function fakeChannel(bytes: Buffer) {
+function fakeChannel(bytes: Buffer, downloads: string[] = []) {
   return {
     async downloadResourceToFile(
       _messageId: string,
-      _fileKey: string,
+      fileKey: string,
       _type: string,
       destPath: string,
     ) {
+      downloads.push(fileKey);
       await writeFile(destPath, bytes);
       return { contentType: 'image/png', bytesWritten: bytes.length };
     },
