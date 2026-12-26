@@ -5,6 +5,9 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { ClaudeAdapter } from '../../../src/agent/claude/adapter.js';
 import { translateEvent } from '../../../src/agent/claude/stream-json.js';
 import type { AgentEvent } from '../../../src/agent/types.js';
+import { initialState, reduce } from '../../../src/card/run-state.js';
+import { renderText } from '../../../src/card/text-renderer.js';
+import { renderCard } from '../../../src/card/run-renderer.js';
 
 describe('Claude stream-json translator', () => {
   it('translates system init metadata', () => {
@@ -81,6 +84,41 @@ describe('Claude stream-json translator', () => {
       { type: 'done', sessionId: 'sess-2', terminationReason: 'normal' },
     ]);
     expect([...translateEvent({ type: 'result', session_id: 'sess-2' })][0]).not.toHaveProperty('threadId');
+  });
+
+  it.each([
+    [401, 'authentication_failed', '认证失败'],
+    [404, 'model_not_found', '模型'],
+  ] as const)('reports HTTP %i once even if the result subtype is success', (status, error, reason) => {
+    const events = [
+      ...translateEvent({
+        type: 'assistant', error, api_error_status: status,
+        message: { content: [{ type: 'text', text: 'provider detail' }] },
+      }),
+      ...translateEvent({
+        type: 'result', subtype: 'success', is_error: true, api_error_status: status,
+        result: 'provider detail', usage: { input_tokens: 4 },
+      }),
+    ];
+    expect(events.map(e => e.type)).toEqual(['usage', 'error']);
+    const state = events.reduce(reduce, initialState);
+    expect(state.terminal).toBe('error');
+    for (const rendered of [renderText(state), JSON.stringify(renderCard(state))]) {
+      expect(rendered.split(String(status))).toHaveLength(2);
+      expect(rendered).toContain(reason);
+      expect(rendered).not.toContain('provider detail');
+    }
+  });
+
+  it('keeps a non-HTTP result error distinct from a failed tool call', () => {
+    expect([...translateEvent({ type: 'result', is_error: true, errors: ['session missing'] })]).toEqual([
+      { type: 'error', message: 'session missing', terminationReason: 'failed' },
+    ]);
+  });
+
+  it('redacts diagnostic details in other failed results', () => {
+    const [event] = translateEvent({ type: 'result', is_error: true, result: 'denied token=fixture' });
+    expect(event).toMatchObject({ type: 'error', message: 'denied token=[REDACTED]' });
   });
 
   it('ignores unknown, empty, and incomplete raw events', () => {
