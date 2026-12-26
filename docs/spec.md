@@ -482,6 +482,8 @@ ticket report --status ready|blocked|failed|dropped|waiting \
 
 ## 9. 验证
 
+对话性能调整按[飞书对话流畅性验收](fluency.md)记录客户端配对数据，单独核对最长无进展区间、失败与缺测。服务端计时只用于定位。
+
 前一步不通过，不进入下一步。
 
 - **V1 实测**：

@@ -23,6 +23,7 @@
    改了调度、沙箱、沙箱外执行或卡住处置，或者升级了 Claude Code，跑 `/usr/bin/python3 scripts/selftest.py`（真实 claude + 真实沙箱，不碰飞书，几分钟、几美分）。
 4. 新增配置项：加在 `ticketd/config.py`（经 `_env` 读取，自动支持 `config.env`），同步 `config.example.env` 和 README 的配置表。
 5. 用户可见的变化记到 `CHANGELOG.md`。
+6. 对话优化先按 [docs/fluency.md](docs/fluency.md) 定好目标组和基线，再做同题复测。没有真实客户端对照时只报告局部测量。
 
 ## bridge 源码（`bridge/`）
 
