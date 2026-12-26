@@ -91,6 +91,22 @@ describe('hash media attachment resolver', () => {
     await expect(stat(attachment!.absPath)).resolves.toMatchObject({ size: bytes.length });
   });
 
+  it('keeps an accepted image when a second copy exceeds the batch limit', async () => {
+    const root = await tempDir();
+    const bytes = Buffer.from('same-image');
+    const cache = new MediaCache(fakeChannel(bytes), root);
+    const [first, second] = await cache.resolve([
+      { messageId: 'om_1', resource: { type: 'image', fileKey: 'img_1' } },
+      { messageId: 'om_2', resource: { type: 'image', fileKey: 'img_2' } },
+    ], { maxCount: 1, cacheMaxBytes: bytes.length });
+
+    expect(first?.decision).toBe('accepted');
+    expect(second).toMatchObject({
+      decision: 'rejected', rejectionReason: 'too-many-attachments', absPath: first!.absPath,
+    });
+    expect(await readFile(first!.absPath)).toEqual(bytes);
+  });
+
   it('removes current files that attachment policy rejects', async () => {
     const root = await tempDir();
     const bytes = Buffer.from('oversized-image');

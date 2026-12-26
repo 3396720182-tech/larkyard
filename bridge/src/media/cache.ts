@@ -51,17 +51,16 @@ export class MediaCache {
       }
     }
     const normalized = normalizeAttachments(candidates, options);
-    await removeRejectedResolvedFiles(normalized);
+    // Different message resources can share one content-hash path.
+    const accepted = new Set<string>();
+    const rejected = new Set<string>();
+    for (const attachment of normalized) {
+      (attachment.decision === 'accepted' ? accepted : rejected).add(attachment.absPath);
+    }
+    for (const path of accepted) rejected.delete(path);
+    await Promise.all([...rejected].map((path) => rm(path, { force: true })));
     if (typeof options.cacheMaxBytes === 'number') {
-      await enforceCacheMaxBytes(
-        this.rootDir,
-        options.cacheMaxBytes,
-        new Set(
-          normalized
-            .filter((attachment) => attachment.decision === 'accepted')
-            .map((attachment) => attachment.absPath),
-        ),
-      );
+      await enforceCacheMaxBytes(this.rootDir, options.cacheMaxBytes, accepted);
     }
     return normalized;
   }
@@ -206,12 +205,4 @@ async function enforceCacheMaxBytes(
     await rm(file.path, { force: true });
     total -= file.size;
   }
-}
-
-async function removeRejectedResolvedFiles(attachments: readonly NormalizedAttachment[]): Promise<void> {
-  await Promise.all(
-    attachments
-      .filter((attachment) => attachment.decision !== 'accepted')
-      .map((attachment) => rm(attachment.absPath, { force: true })),
-  );
 }
