@@ -4,10 +4,11 @@ import { log } from '../core/logger';
 interface PendingEntry {
   messages: NormalizedMessage[];
   readyAt: number;
+  cleanup?: () => void;
   timer?: NodeJS.Timeout;
 }
 
-export type FlushHandler = (scope: string, batch: NormalizedMessage[]) => void;
+export type FlushHandler = (scope: string, batch: NormalizedMessage[]) => void | Promise<void>;
 
 /**
  * Per-scope debounce queue. `scope` is the session scope string (typically
@@ -27,7 +28,11 @@ export class PendingQueue {
   private readonly delayMs: number;
   private readonly onFlush: FlushHandler;
 
-  constructor(delayMs: number, onFlush: FlushHandler) {
+  constructor(
+    delayMs: number,
+    onFlush: FlushHandler,
+    private readonly onFirst?: (msg: NormalizedMessage) => (() => void) | undefined,
+  ) {
     this.delayMs = delayMs;
     this.onFlush = onFlush;
   }
@@ -36,7 +41,7 @@ export class PendingQueue {
     const readyAt = performance.now() + this.delayMs;
     let entry = this.map.get(scope);
     if (!entry) {
-      entry = { messages: [], readyAt };
+      entry = { messages: [], readyAt, cleanup: this.onFirst?.(msg) };
       this.map.set(scope, entry);
     } else {
       if (entry.timer) clearTimeout(entry.timer);
@@ -52,14 +57,12 @@ export class PendingQueue {
     if (!entry) return [];
     if (entry.timer) clearTimeout(entry.timer);
     this.map.delete(scope);
+    entry.cleanup?.();
     return entry.messages;
   }
 
   cancelAll(): void {
-    for (const entry of this.map.values()) {
-      if (entry.timer) clearTimeout(entry.timer);
-    }
-    this.map.clear();
+    for (const scope of this.map.keys()) this.cancel(scope);
     this.blocked.clear();
   }
 
@@ -88,14 +91,16 @@ export class PendingQueue {
     return setTimeout(() => this.flush(scope), delayMs);
   }
 
-  private flush(scope: string): void {
+  private async flush(scope: string): Promise<void> {
     const entry = this.map.get(scope);
     if (!entry) return;
     this.map.delete(scope);
     try {
-      this.onFlush(scope, entry.messages);
+      await this.onFlush(scope, entry.messages);
     } catch (err) {
       log.fail('queue', err, { scope, batchSize: entry.messages.length });
+    } finally {
+      entry.cleanup?.();
     }
   }
 }

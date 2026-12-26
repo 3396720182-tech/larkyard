@@ -40,8 +40,9 @@ export function* translateEvent(raw: unknown): Generator<AgentEvent> {
   if (!raw || typeof raw !== 'object') return;
   const evt = raw as ClaudeRawEvent;
 
-  if (evt.type === 'system' && evt.subtype === 'api_retry' && evt.error_status === 401) {
-    yield { type: 'auth_retry' };
+  if (evt.type === 'system' && evt.subtype === 'api_retry') {
+    if (evt.error_status === 401) yield { type: 'auth_retry' };
+    if (evt.error_status === 503) yield { type: 'service_retry' };
     return;
   }
 

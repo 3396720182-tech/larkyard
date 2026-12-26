@@ -230,6 +230,7 @@ function summaryText(state: RunState): string {
   if (state.terminal === 'idle_timeout') return '已超时';
   if (state.terminal === 'error') return '出错';
   if (state.terminal === 'done') return '已完成';
+  if (state.footer === 'service_retry') return '服务暂不可用，正在重试';
   if (state.footer === 'auth_retry') return '认证失败，正在重试';
   if (state.footer === 'tool_running') return '正在调用工具';
   if (state.footer === 'streaming') return '正在输出';

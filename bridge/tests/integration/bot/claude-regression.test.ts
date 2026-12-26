@@ -34,7 +34,7 @@ describe('Claude IM regression boundaries', () => {
   it('queues messages that arrive while a run is active and flushes them as the next batch', () => {
     vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout'] });
     const flushed: Array<{ scope: string; batch: NormalizedMessage[] }> = [];
-    const queue = new PendingQueue(600, (scope, batch) => flushed.push({ scope, batch }));
+    const queue = new PendingQueue(600, (scope, batch) => { flushed.push({ scope, batch }); });
 
     queue.block('chat-1');
     expect(queue.push('chat-1', msg('m-1', 'first'))).toBe(1);
@@ -49,6 +49,21 @@ describe('Claude IM regression boundaries', () => {
     expect(flushed).toEqual([
       { scope: 'chat-1', batch: [msg('m-1', 'first'), msg('m-2', 'second')] },
     ]);
+  });
+
+  it('cleans up each pending batch once on shutdown without flushing', () => {
+    vi.useFakeTimers();
+    const cleanup = vi.fn();
+    const flush = vi.fn();
+    const queue = new PendingQueue(600, flush, () => cleanup);
+    queue.block('chat-1');
+    queue.push('chat-1', msg('m-1', 'first'));
+    queue.push('chat-1', msg('m-2', 'more'));
+    queue.push('chat-2', msg('m-3', 'another'));
+    queue.cancelAll();
+    vi.runAllTimers();
+    expect(cleanup).toHaveBeenCalledTimes(2);
+    expect(flush).not.toHaveBeenCalled();
   });
 
   it('counts quiet time from the last follow-up, including time spent waiting for the previous run', () => {

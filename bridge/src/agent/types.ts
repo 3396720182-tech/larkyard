@@ -6,6 +6,7 @@ export type { ClaudePermissionMode } from '../config/permissions';
 export type AgentEvent =
   | { type: 'system'; sessionId?: string; threadId?: string; cwd?: string; model?: string }
   | { type: 'auth_retry' }
+  | { type: 'service_retry' }
   | { type: 'text'; delta: string }
   | { type: 'final_text'; content: string }
   | { type: 'thinking'; delta: string }

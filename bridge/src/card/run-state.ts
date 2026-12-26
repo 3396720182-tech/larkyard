@@ -18,6 +18,7 @@ export const footerLabels = {
   thinking: '🧠 正在思考',
   tool_running: '🧰 正在调用工具',
   streaming: '✍️ 正在输出',
+  service_retry: '⚠️ Claude 服务暂不可用（HTTP 503），正在重试',
   auth_retry: '⚠️ Claude 认证失败（HTTP 401），正在重试',
 };
 export type FooterStatus = keyof typeof footerLabels | null;
@@ -51,7 +52,8 @@ function closeStreamingText(blocks: Block[]): Block[] {
 export function reduce(state: RunState, evt: AgentEvent): RunState {
   switch (evt.type) {
     case 'auth_retry':
-      return { ...state, footer: 'auth_retry' };
+    case 'service_retry':
+      return { ...state, footer: evt.type };
 
     case 'text': {
       const last = state.blocks[state.blocks.length - 1];

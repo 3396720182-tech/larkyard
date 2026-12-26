@@ -305,7 +305,7 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
     const firstMsg = batch[0];
     if (!firstMsg) return;
     pending.block(scope);
-    void withTrace({ chatId: firstMsg.chatId }, async () => {
+    return withTrace({ chatId: firstMsg.chatId }, async () => {
       log.info('flush', 'start', {
         scope,
         batchSize: batch.length,
@@ -336,6 +336,14 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
         log.info('flush', 'end');
       }
     });
+  }, (msg) => {
+    if (getCotMessages(controls.cfg) !== 'off' || getMessageReplyMode(controls.cfg) === 'card') return;
+    const receipt = addWorkingReaction(channel, msg.messageId);
+    return () => {
+      void receipt.then(id => {
+        if (id) return removeReaction(channel, msg.messageId, id);
+      });
+    };
   });
 
   // Counter for stdout reconnect escalation; reset on `reconnected`.
@@ -1151,13 +1159,6 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
       }
     : {};
 
-  // For non-card modes Claude's output doesn't surface visually until either
-  // a first streamed token (markdown mode) or the whole run ends (text mode).
-  // Add a "Typing" reaction to the triggering message as an instant ack, but
-  // never let that outbound API call block agent event draining.
-  const reactionPromise =
-    cotEnabled || replyMode === 'card' ? undefined : addWorkingReaction(channel, lastMsg.messageId);
-
   try {
     if (cotEnabled) {
       const cotPublisher = new CotPublisher({
@@ -1216,7 +1217,7 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
         | { update(next: object | ((current: object) => object)): Promise<void> }
         | undefined;
       const progress = createLazyProgressStream(scope, replyMode, () => {
-        const openingState = latestState.footer === 'auth_retry' ? latestState : initialState;
+        const openingState = isRetry(latestState.footer) ? latestState : initialState;
         return channel.stream(
           chatId,
           {
@@ -1330,7 +1331,9 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
       if (!opening) return await deliver();
 
       const independent = codex && !!visible.finalText;
-      const body = renderText(visible);
+      // A late progress receipt only needs recall. Don't render a discarded frame.
+      abandoned = independent && !session.messageId;
+      const body = abandoned ? '' : renderText(visible);
       const finish = async () => {
         await opening;
         if (!session.messageId || abandoned) return false;
@@ -1345,7 +1348,6 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
 
       if (independent) {
         // 独立答案无需等待进度卡。未发出的卡不再发，迟到的回执只用于撤回。
-        abandoned = !session.messageId;
         void finish().then(complete).catch(onError);
         await deliver();
       } else {
@@ -1391,9 +1393,6 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
     log.fail('stream', err);
   } finally {
     activePolicyFingerprints.delete(scope);
-    void reactionPromise?.then((id) => {
-      if (id) return removeReaction(channel, lastMsg.messageId, id);
-    });
   }
 }
 
@@ -1453,26 +1452,16 @@ function createLazyProgressStream(
   };
 }
 
-/**
- * Is there anything in this state that will still be on screen when the run
- * ends? Routine status lines ("正在思考…") don't count: the terminal event drops
- * them, so a stream opened for a footer alone can still finish empty — which is
- * the placeholder-then-recall churn we're avoiding. An authentication retry
- * explains a potentially long wait and needs to be visible before any answer.
- *
- * Terminal states don't count either. By then the stream has nothing left to
- * stream, and whatever the run produced goes out as a normal reply
- * (`sendFinalReply`, or the stream fallback) instead of a card that would be
- * created only to be finished a moment later.
- *
- * `state` must already be `filterForPrefs`-projected, and emptiness is measured
- * with `renderText` in both reply modes so it matches the rule
- * `recallIfEmptyStreamedReply` applies: a stream we open is one that survives.
- */
+function isRetry(type: AgentEvent['type'] | RunState['footer']): boolean {
+  return type === 'auth_retry' || type === 'service_retry';
+}
+
+// Open for visible content or an explicit retry, never for a routine footer.
+// Terminal-only answers go directly through the final reply path.
 function shouldOpenProgressStream(state: RunState): boolean {
   if (state.terminal !== 'running') return false;
-  if (state.footer === 'auth_retry') return true;
-  return renderText({ ...state, footer: null }).trim() !== '';
+  // Preferences have already removed hidden tools. Skip rendering just to test emptiness.
+  return isRetry(state.footer) || state.blocks.some(block => block.kind === 'tool' || !!block.content.trim());
 }
 
 /**
@@ -1581,24 +1570,10 @@ async function sendFinalReply(input: {
     );
     requireMessageReceipt(result, 'card');
     log.info('outbound', 'sent', outboundLogFields(input, 'card', body, result));
-  } else if (input.replyMode === 'markdown') {
-    if (body.trim()) {
-      const result = await input.channel.send(
-        input.chatId,
-        { markdown: body },
-        input.sendOpts,
-      );
-      requireMessageReceipt(result, 'markdown');
-      log.info('outbound', 'sent', outboundLogFields(input, 'markdown', body, result));
-    }
-  } else if (body.trim()) {
-    const result = await input.channel.send(
-      input.chatId,
-      { markdown: body },
-      input.sendOpts,
-    );
-    requireMessageReceipt(result, 'text');
-    log.info('outbound', 'sent', outboundLogFields(input, 'text', body, result));
+  } else {
+    const result = await input.channel.send(input.chatId, { markdown: body }, input.sendOpts);
+    requireMessageReceipt(result, input.replyMode);
+    log.info('outbound', 'sent', outboundLogFields(input, input.replyMode, body, result));
   }
 }
 
@@ -1684,7 +1659,7 @@ async function processAgentStream(
   //
   // The watchdog re-arms when:
   //  - a tool_result drains the in-flight set to zero, OR
-  //  - a non-tool event other than an auth retry arrives while the set is empty.
+  //  - a non-tool event other than an API retry arrives while the set is empty.
   let idleFired = false;
   let timer: NodeJS.Timeout | undefined;
   const inFlightTools = new Set<string>();
@@ -1721,9 +1696,9 @@ async function processAgentStream(
         inFlightTools.delete(evt.id);
         log.info('agent', 'tool-done', { inFlight: inFlightTools.size });
       }
-      // Authentication retries don't indicate progress or extend the idle deadline.
-      if (evt.type === 'auth_retry') {
-        if (state.footer === 'auth_retry') continue;
+      // API retries don't indicate progress or extend the idle deadline.
+      if (isRetry(evt.type)) {
+        if (state.footer === evt.type) continue;
       } else {
         armOrPauseIdle();
       }
