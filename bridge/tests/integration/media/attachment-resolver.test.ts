@@ -6,14 +6,16 @@ import { mkdtemp, writeFile } from 'node:fs/promises';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { gcMediaCache, MediaCache } from '../../../src/media/cache.js';
 import { toPromptAttachment } from '../../../src/media/attachment.js';
+import { tryDirectGen } from '../../../src/larkyard/direct-gen.js';
+import type { NormalizedMessage } from '@larksuite/channel';
 
 const cleanups: Array<() => Promise<void>> = [];
 
-describe('hash media attachment resolver', () => {
-  afterEach(async () => {
-    await Promise.all(cleanups.splice(0).map((cleanup) => cleanup()));
-  });
+afterEach(async () => {
+  await Promise.all(cleanups.splice(0).map((cleanup) => cleanup()));
+});
 
+describe('hash media attachment resolver', () => {
   it('downloads message resources into content-hash paths without original names or file keys', async () => {
     const root = await tempDir();
     const bytes = Buffer.from('image-bytes');
@@ -195,6 +197,52 @@ describe('hash media attachment resolver', () => {
       ['img_1', 'accepted'], ['img_3', 'rejected'],
     ]);
     expect(await readFile(result[0]!.absPath!, 'utf8')).toBe('img_1');
+  });
+});
+
+describe('direct generation handing a reference image back to the main session', () => {
+  async function declined() {
+    const downloads: string[] = [];
+    const media = new MediaCache(fakeChannel(Buffer.from('reference'), downloads), await tempDir());
+    const resource = { type: 'image', fileKey: 'img_ref' } as const;
+    const msg = { messageId: 'om_ref', chatId: 'oc_1', senderId: 'ou_owner',
+      content: '/图 改成横版', resources: [resource] } as unknown as NormalizedMessage;
+    const run = vi.fn(async (_args: string[]) => ({ code: 1, stdout: '', stderr: '' }));
+    expect(await tryDirectGen({ msg, media, bin: 'ticket', run })).toBe(false);
+    const args = run.mock.calls[0]![0];
+    expect(args.at(-2)).toBe('--resource');
+    return { media, downloads, path: args.at(-1)!, item: { messageId: msg.messageId, resource } };
+  }
+
+  it('hands the original file to the pending batch once', async () => {
+    const { media, downloads, item, path } = await declined();
+    const [file] = await media.resolve([item]);
+    expect(file).toMatchObject({ decision: 'accepted', absPath: path });
+    expect(downloads).toEqual(['img_ref']);
+    await media.resolve([item]);
+    expect(downloads).toHaveLength(2);
+  });
+
+  it('reuses the same download but reapplies the combined batch limit', async () => {
+    const { media, downloads, item, path } = await declined();
+    const batch = await media.resolve([
+      { messageId: 'om_earlier', resource: { type: 'image', fileKey: 'img_first' } }, item,
+    ], { maxCount: 1 });
+    expect(downloads).toEqual(['img_ref', 'img_first']);
+    expect(batch[0]?.decision).toBe('accepted');
+    expect(batch[1]).toMatchObject({ decision: 'rejected', rejectionReason: 'too-many-attachments' });
+    expect(await readFile(path, 'utf8')).toBe('reference');
+  });
+
+  it('fetches an evicted file again and never shares a download across messages', async () => {
+    const { media, downloads, item, path } = await declined();
+    await media.resolve([{ ...item, messageId: 'om_other' }]);
+    expect(downloads).toHaveLength(2);
+    await rm(path);
+    const [file] = await media.resolve([item]);
+    expect(downloads).toHaveLength(3);
+    expect(file?.decision).toBe('accepted');
+    expect(await readFile(path, 'utf8')).toBe('reference');
   });
 });
 

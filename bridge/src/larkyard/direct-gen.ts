@@ -75,7 +75,7 @@ export async function tryDirectGen(input: {
   if (msg.resources.length && input.media) {
     try {
       const got = await input.media.resolve(msg.resources.map((r) => ({ messageId: msg.messageId, resource: r })),
-        input.attachments ?? {});
+        input.attachments, 'direct');
       for (const a of got) if (a.decision === 'accepted' && a.absPath) args.push('--resource', a.absPath);
     } catch (err) {
       log.warn('intake', 'larkyard-direct-media-failed', { err: String(err) });

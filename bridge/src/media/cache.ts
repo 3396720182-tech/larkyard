@@ -29,6 +29,9 @@ export interface ResourceRequest {
 export class MediaCache {
   private readonly channel: LarkChannel;
   private readonly rootDir: string;
+  // Intake and the pending batch share the same descriptor objects. Cancelling
+  // the batch releases them without a second queue or a cache expiry timer.
+  private readonly directFiles = new WeakMap<ResourceDescriptor, AttachmentCandidate>();
 
   constructor(channel: LarkChannel, rootDir: string = paths.mediaDir) {
     this.channel = channel;
@@ -38,6 +41,7 @@ export class MediaCache {
   async resolve(
     items: ResourceRequest[],
     options: MediaResolveOptions = {},
+    stage: 'direct' | 'batch' = 'batch',
   ): Promise<LocalAttachment[]> {
     if (items.length === 0) return [];
     const hasFiles = items.some(({ resource }) => resource.type === 'image' || resource.type === 'file');
@@ -56,8 +60,19 @@ export class MediaCache {
       };
       if (kind === 'audio' || kind === 'video') return { ...source, kind } satisfies UnsupportedMedia;
       try {
+        const prior = this.directFiles.get(resource);
+        if (stage === 'batch' && prior?.sourceMessageId === messageId) {
+          this.directFiles.delete(resource);
+          // Cache eviction can run while the message waits behind an active turn.
+          const cached = await stat(prior.absPath).catch((err: NodeJS.ErrnoException) => {
+            if (err.code !== 'ENOENT') throw err;
+          });
+          if (cached) return prior;
+        }
         const file = await this.download(messageId, resource.fileKey, kind);
-        return { ...source, kind, ...file } satisfies AttachmentCandidate;
+        const candidate = { ...source, kind, ...file } satisfies AttachmentCandidate;
+        if (stage === 'direct') this.directFiles.set(resource, candidate);
+        return candidate;
       } catch (err) {
         log.fail('media', err, { fileKey: resource.fileKey });
       }
