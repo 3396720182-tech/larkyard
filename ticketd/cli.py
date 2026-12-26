@@ -38,7 +38,7 @@ def add_migrate_args(ap) -> None:
     ap.add_argument("--installed-now", action="store_true", help=argparse.SUPPRESS)
 
 
-def build_parser() -> argparse.ArgumentParser:
+def build_parser(command: str = "") -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="ticket", description="ticketd 工单命令")
     sub = p.add_subparsers(dest="cmd", required=True)
 
@@ -72,6 +72,10 @@ def build_parser() -> argparse.ArgumentParser:
     reply.add_argument("--quote", required=True)
     reply.add_argument("--message", required=True)
     reply.add_argument("--text", required=True)
+
+    # 高频命令已完整注册。总帮助、未知命令和其余入口仍构造整棵命令树。
+    if command in sub.choices:
+        return p
 
     dg = sub.add_parser("direct", help="直出（bridge 调）：被标记的人带指令的生成请求，原样交给网关（openspec direct-gen）")
     dg.add_argument("--message", required=True)
@@ -800,7 +804,8 @@ def _check_project_result(workdir: str, archive: str) -> None:
 
 
 def main(argv=None) -> int:
-    args = build_parser().parse_args(argv)
+    argv = sys.argv[1:] if argv is None else argv
+    args = build_parser(argv[0] if argv else "").parse_args(argv)
     con = None
     spool = os.environ.get("TICKETD_SPOOL")
     try:

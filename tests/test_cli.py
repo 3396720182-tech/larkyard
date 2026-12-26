@@ -80,6 +80,25 @@ sys.exit(rc)
         self.assertEqual(p.returncode, 2)
         self.assertIn("错误", p.stderr)
 
+    def test_fast_commands_skip_unrelated_parsers_and_keep_their_help(self):
+        from contextlib import redirect_stdout
+        from io import StringIO
+        from unittest.mock import patch
+        from ticketd import cli
+
+        full = cli.build_parser()
+        for command in ("new", "send", "lookup", "reply"):
+            with self.subTest(command=command):
+                expected = StringIO()
+                with redirect_stdout(expected), self.assertRaises(SystemExit):
+                    full.parse_args([command, "--help"])
+                actual = StringIO()
+                with patch.object(cli, "add_migrate_args", side_effect=AssertionError("加载了迁移命令")), \
+                        redirect_stdout(actual), self.assertRaises(SystemExit) as done:
+                    cli.main([command, "--help"])
+                self.assertEqual(done.exception.code, 0)
+                self.assertEqual(actual.getvalue(), expected.getvalue())
+
     def test_report_uses_env_ticket(self):
         self.run_cli("new", "--chat", "oc_1", "--message", "om_9", "--title", "t", "--slug", "s",
                      "--request", "x", "--ack", "a")
