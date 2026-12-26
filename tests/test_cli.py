@@ -50,6 +50,30 @@ sys.exit(rc)
         p = self.run_cli("lookup", "--message", "om_nope")
         self.assertEqual((p.returncode, p.stdout.strip()), (1, ""))
 
+    def test_reply_matches_send_and_deduplicates_the_message(self):
+        from ticketd import core
+        ticket = self.new_ticket()
+        core.hold(self.con, ticket)
+        for _ in range(2):
+            p = self.run_cli("reply", "--quote", "om_1", "--message", "om_2", "--text=--补充一行")
+            self.assertEqual((p.returncode, p.stdout, p.stderr),
+                             (0, ticket + "\n已转给 " + ticket + "（暂停中，放开后处理）\n", ""))
+        rows = self.con.execute("SELECT ticket_id, text FROM inputs WHERE kind='followup'").fetchall()
+        self.assertEqual([tuple(r) for r in rows], [(ticket, "--补充一行")])
+
+    def test_reply_distinguishes_lookup_miss_from_refused_followup(self):
+        from ticketd import core
+        ticket = self.new_ticket()
+        core.stop(self.con, ticket)
+        for quote in ("om_unknown", "om_1"):
+            p = self.run_cli("reply", "--quote", quote, "--message", "om_2", "--text=追问")
+            if quote == "om_unknown":
+                self.assertEqual((p.returncode, p.stdout, p.stderr), (1, "", ""))
+            else:
+                self.assertEqual((p.returncode, p.stdout), (2, ticket + "\n"))
+                self.assertIn("已停止", p.stderr)
+        self.assertIsNone(core.lookup(self.con, "om_2"))
+
     def test_errors_exit_2(self):
         p = self.run_cli("new", "--chat", "oc_1", "--message", "om_9", "--title", "t", "--slug", "s",
                          "--request", "x", "--ack", "a", "--note", "字" * 31)

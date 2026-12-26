@@ -127,10 +127,24 @@ export async function routeTicketMessage(
   }
   // Grant requests always go to the bridge session, even for a ticket reply.
   if (!msg.quotedId || isGrantRequest(msg.content)) return undefined;
+  const intent = classifyIntent(msg.content);
+  if (intent === 'followup') {
+    const result = await run(['reply', '--quote', msg.quotedId, '--message', msg.messageId, `--text=${msg.content}`]);
+    if (!result) return undefined;
+    const { code, stdout, stderr } = result;
+    if (code === 1 && !stdout && !stderr) return undefined;
+    // After rollback, current/bin/ticket may be older than the running bridge.
+    // Only argparse rejecting the subcommand proves that no write was attempted.
+    const unsupported = code === 2 && !stdout &&
+      /^ticket: error: argument cmd: invalid choice: 'reply'(?: |$)/m.test(stderr);
+    if (!unsupported) {
+      const [ticket = '', ...lines] = stdout.split('\n');
+      return outcome(ticket.trim(), 'send', { code, stdout: lines.join('\n'), stderr });
+    }
+  }
   const found = await run(['lookup', '--message', msg.quotedId]);
   if (!found || found.code !== 0) return undefined;
   const ticket = found.stdout.trim();
-  const intent = classifyIntent(msg.content);
   if (intent !== 'followup') {
     const cmd = CONTROL_COMMAND[intent];
     const done = await run([cmd, ticket]);
@@ -160,8 +174,8 @@ function outcome(ticket: string, action: string, r: TicketResult): FastPathOutco
 
 /**
  * Default runner: spawn the `ticket` CLI. Resolves undefined when it cannot be
- * started or does not finish within timeoutMs (the hung process is killed) —
- * the caller then leaves the message to the bridge session.
+ * started. A killed follow-up may already have been written, so report the
+ * interruption instead of handing it to the session again.
  */
 export function createTicketRunner(bin: string, timeoutMs = 15_000): TicketRunner {
   return (args) =>
@@ -176,14 +190,17 @@ export function createTicketRunner(bin: string, timeoutMs = 15_000): TicketRunne
         resolve(r);
       };
       const child = spawn(bin, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+      const interrupted = () => done(args[0] === 'reply' || args[0] === 'send'
+        ? { code: -1, stdout, stderr: '未能确认追问是否已转交，请查看工单状态。' }
+        : undefined);
       const timer = setTimeout(() => {
         child.kill('SIGKILL');
-        done(undefined);
+        interrupted();
       }, timeoutMs);
       child.stdout.setEncoding('utf8').on('data', (d: string) => (stdout += d));
       child.stderr.setEncoding('utf8').on('data', (d: string) => (stderr += d));
       child.on('error', () => done(undefined));
-      child.on('close', (code) => done(code === null ? undefined : { code, stdout, stderr }));
+      child.on('close', (code) => code === null ? interrupted() : done({ code, stdout, stderr }));
     });
 }
 

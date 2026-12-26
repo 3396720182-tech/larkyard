@@ -68,6 +68,11 @@ def build_parser() -> argparse.ArgumentParser:
     lk = sub.add_parser("lookup", help="按消息 id 查工单")
     lk.add_argument("--message", required=True)
 
+    reply = sub.add_parser("reply", help="按引用消息查单并转交追问（bridge 用，首行输出工单号）")
+    reply.add_argument("--quote", required=True)
+    reply.add_argument("--message", required=True)
+    reply.add_argument("--text", required=True)
+
     dg = sub.add_parser("direct", help="直出（bridge 调）：被标记的人带指令的生成请求，原样交给网关（openspec direct-gen）")
     dg.add_argument("--message", required=True)
     dg.add_argument("--chat", required=True)
@@ -230,10 +235,20 @@ def cmd_project(con, a) -> str:
 
 
 def cmd_send(con, a) -> str:
-    core.send_followup(con, a.ticket, a.message, _text(a, "text"))
-    if core.get(con, a.ticket)["state"] == "held":
-        return _with_warning("已转给 %s（暂停中，放开后处理）" % a.ticket)
-    return _with_warning("已转给 %s" % a.ticket)
+    return _send(con, a.ticket, a.message, _text(a, "text"))
+
+
+def cmd_reply(con, a) -> str:
+    ticket = _lookup(con, a.quote)
+    print(ticket, flush=True)  # 命中后即使转交被拒，bridge 也能定位工单。
+    return _send(con, ticket, a.message, a.text)
+
+
+def _send(con, ticket: str, message: str, text: str) -> str:
+    core.send_followup(con, ticket, message, text)
+    if core.get(con, ticket)["state"] == "held":
+        return _with_warning("已转给 %s（暂停中，放开后处理）" % ticket)
+    return _with_warning("已转给 %s" % ticket)
 
 
 def cmd_board(con, a) -> str:
@@ -255,7 +270,11 @@ def cmd_example(con, a) -> str:
 
 
 def cmd_lookup(con, a) -> str:
-    tid = core.lookup(con, a.message)
+    return _lookup(con, a.message)
+
+
+def _lookup(con, message: str) -> str:
+    tid = core.lookup(con, message)
     if not tid:
         raise LookupMiss()
     return tid
@@ -749,7 +768,8 @@ def cmd_show(con, a) -> str:
 
 
 COMMANDS = {
-    "new": cmd_new, "send": cmd_send, "lookup": cmd_lookup, "direct": cmd_direct, "report": cmd_report,
+    "new": cmd_new, "send": cmd_send, "lookup": cmd_lookup, "reply": cmd_reply,
+    "direct": cmd_direct, "report": cmd_report,
     "stop": cmd_stop, "hold": cmd_hold, "release": cmd_release, "restart": cmd_restart, "approve": cmd_approve, "grant": cmd_grant,
     "project": cmd_project, "ls": cmd_ls, "board": cmd_board, "hello": cmd_hello, "example": cmd_example, "show": cmd_show, "stats": cmd_stats, "doctor": cmd_doctor,
     "telemetry": cmd_telemetry, "update": cmd_update, "enroll": cmd_enroll, "console": cmd_console, "diag": cmd_diag,

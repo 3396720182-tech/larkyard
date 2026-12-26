@@ -6,7 +6,7 @@
  * without waiting for the previous one. `intakeMessage` awaits several things
  * of uneven length before it pushes into the pending queue — the group
  * mode on a cold cache, the thread-id backfill, the
- * `ticket lookup` subprocess for quoted replies — so a later message could be
+ * ticket subprocess for quoted replies — so a later message could be
  * queued (or even flushed to the agent) ahead of an earlier one.
  *
  * `run(key, task)` chains tasks per key: a task starts once the previous task
